@@ -1943,6 +1943,7 @@ mod tests {
             output_tokens,
             chunk_tokens,
             cached_tokens: None,
+            choice: None,
             image_count: 0,
             video_count: 0,
             audio_count: 0,

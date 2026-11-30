@@ -46,6 +46,7 @@ mod admission;
 mod cancellation;
 mod conditional_bypass;
 mod handoff;
+mod parallel_sampling;
 mod query;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
@@ -462,45 +463,7 @@ impl
         // do not turn an advisory worker lookup into conditional local execution.
         let query_only = req.get_annotation_value("query_instance_id").is_some();
 
-        // Hot path: an active router with a published binding never takes the
-        // target lock. Anything else is resolved from one locked snapshot.
-        if self.lifecycle_state() != PrefillLifecycleState::Active {
-            match self.activation_snapshot() {
-                // Activation completed between the lock-free read and the snapshot:
-                // continue through the prefill path below.
-                ActivationSnapshot::Active(_) => {}
-                // Model admission gates on the registered worker topology, which counts
-                // a prefill worker as live the moment it registers. This router only
-                // learns the matching target then, and its binding is built
-                // asynchronously. Until that build completes the namespace is already
-                // selectable, so forwarding the request would hand a decode-only worker
-                // an aggregated request it cannot run (`bootstrap_info is required for
-                // disaggregated decode`). Fail closed with a migratable error instead:
-                // the retry layer re-dispatches and the client sees a retryable 503
-                // rather than a backend failure.
-                ActivationSnapshot::Pending if !query_only => {
-                    tracing::debug!(
-                        request_id = %request_id,
-                        model_name = %self.model_name,
-                        namespace = %self.namespace,
-                        "Prefill router target is still activating; rejecting request instead of \
-                         forwarding it to decode without a prefill hop"
-                    );
-                    return Err(prefill_activation_pending_error(
-                        &self.model_name,
-                        &self.namespace,
-                    ));
-                }
-                // Query-only previews never reach the engine. Otherwise no prefill
-                // target was ever set (aggregated-capable deployment) or every prefill
-                // worker left (target cleared): route directly to the backend.
-                ActivationSnapshot::Pending | ActivationSnapshot::Untargeted => {
-                    return next.generate(context.map(|_| req)).await;
-                }
-            }
-        }
-
-        if query_only {
+        if query_only || !self.should_route_through_prefill(&request_id)? {
             return next.generate(context.map(|_| req)).await;
         }
 
@@ -807,6 +770,40 @@ fn independent_prefill_context(
 }
 
 impl PrefillRouter {
+    /// Reject pending activation before starting asynchronous work.
+    fn should_route_through_prefill(&self, request_id: &str) -> Result<bool> {
+        // Active requests avoid the target lock; the binding is rechecked at dispatch.
+        if self.lifecycle_state() == PrefillLifecycleState::Active {
+            return Ok(true);
+        }
+        match self.activation_snapshot() {
+            ActivationSnapshot::Active(_) => Ok(true),
+            // Discovery admits the worker before its prefill binding finishes
+            // building. A decode-only worker cannot serve this gap as aggregated.
+            ActivationSnapshot::Pending => {
+                tracing::debug!(
+                    request_id,
+                    model_name = %self.model_name,
+                    namespace = %self.namespace,
+                    "Prefill router target is still activating; rejecting request instead of \
+                     forwarding it to decode without a prefill hop"
+                );
+                Err(prefill_activation_pending_error(
+                    &self.model_name,
+                    &self.namespace,
+                ))
+            }
+            ActivationSnapshot::Untargeted => Ok(false),
+        }
+    }
+
+    pub(crate) fn with_parallel_sampling(
+        self: &Arc<Self>,
+        card: &dynamo_model_card::model_card::ModelDeploymentCard,
+    ) -> Arc<parallel_sampling::ParallelSampling> {
+        Arc::new(parallel_sampling::ParallelSampling::new(self.clone(), card))
+    }
+
     pub(crate) fn conditional_disagg_enabled(&self) -> bool {
         self.conditional_disagg_policy.is_enabled()
     }
@@ -1037,6 +1034,7 @@ mod tests {
     #[derive(Default)]
     struct CountingDecodeHost {
         requests: AtomicUsize,
+        expected_request: Option<(String, u8, i64)>,
     }
 
     #[async_trait]
@@ -1047,6 +1045,17 @@ mod tests {
             &self,
             request: SingleIn<PreprocessedRequest>,
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            if let Some((id, n, seed)) = &self.expected_request {
+                assert_eq!(request.id(), id.as_str());
+                assert_eq!(request.sampling_options.n, Some(*n));
+                assert_eq!(request.sampling_options.seed, Some(*seed));
+                assert!(
+                    !request
+                        .annotations
+                        .iter()
+                        .any(|annotation| annotation == BYPASS_REMOTE_PREFILL_ANNOTATION)
+                );
+            }
             self.requests.fetch_add(1, Ordering::Relaxed);
             Ok(ResponseStream::new(
                 Box::pin(stream::empty()),
@@ -1136,6 +1145,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_target_rejects_parallel_sampling_before_returning_a_stream() {
+        let router = fresh_decode_router();
+        mark_target_pending(&router);
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test");
+        card.worker_type = Some(crate::worker_type::WorkerType::Decode);
+        card.runtime_config.runtime_data.insert(
+            dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY
+                .into(),
+            serde_json::json!(true),
+        );
+        let operator = router.with_parallel_sampling(&card);
+        let host = Arc::new(CountingDecodeHost::default());
+        let mut request = inference_request();
+        request.sampling_options.n = Some(4);
+
+        let error = operator
+            .generate(SingleIn::new(request), host.clone())
+            .await
+            .expect_err("pending activation must fail before an HTTP stream can start");
+
+        assert!(match_error_chain(
+            error.as_ref(),
+            &[ErrorType::WorkerUnavailable],
+            &[],
+        ));
+        assert_eq!(host.requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn untargeted_router_still_passes_through() {
         let router = fresh_decode_router();
         assert!(matches!(
@@ -1148,6 +1186,39 @@ mod tests {
             .generate(SingleIn::new(inference_request()), host.clone())
             .await
             .expect("no target means plain passthrough");
+        assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn untargeted_parallel_sampling_preserves_the_original_request() {
+        let router = fresh_decode_router();
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test");
+        card.worker_type = Some(crate::worker_type::WorkerType::Decode);
+        card.runtime_config.runtime_data.insert(
+            dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY
+                .into(),
+            serde_json::json!(true),
+        );
+        let host = Arc::new(CountingDecodeHost {
+            expected_request: Some(("untargeted-n4".to_string(), 4, 42)),
+            ..Default::default()
+        });
+        let mut request = inference_request();
+        request.sampling_options.n = Some(4);
+        request.sampling_options.seed = Some(42);
+        request
+            .annotations
+            .push(BYPASS_REMOTE_PREFILL_ANNOTATION.to_string());
+        let request =
+            Context::with_id_and_metadata(request, "untargeted-n4".to_string(), Default::default());
+
+        router
+            .with_parallel_sampling(&card)
+            .generate(request, host.clone())
+            .await
+            .expect("untargeted parallel sampling must pass through unchanged")
+            .collect::<Vec<_>>()
+            .await;
         assert_eq!(host.requests.load(Ordering::Relaxed), 1);
     }
 

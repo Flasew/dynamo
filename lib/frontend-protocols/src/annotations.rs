@@ -27,6 +27,9 @@ pub struct LLMMetricAnnotation {
     pub output_tokens: usize,
     pub chunk_tokens: usize,
     pub cached_tokens: Option<usize>,
+    /// Routing identity of this chunk's independently dispatched sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<std::sync::Arc<crate::worker::timing::ChoiceRoutingData>>,
     /// Number of `image_url` content parts in the request (0 for text-only).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub image_count: usize,

@@ -1460,6 +1460,26 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn backend_conversion_preserves_choice_worker_attribution() {
+        let engine: LLMEngineOutput = serde_json::from_value(serde_json::json!({
+            "token_ids": [7], "index": 1,
+            "routing_data": {"choice": {
+                "index": 1,
+                "worker_id": {
+                    "prefill_worker_id": 10, "prefill_dp_rank": 1,
+                    "decode_worker_id": 20, "decode_dp_rank": 2
+                },
+                "prefill_worker_type": "prefill", "decode_worker_type": "decode"
+            }}
+        }))
+        .unwrap();
+        let expected = engine.routing_data.clone();
+        let output = backend_output(Annotated::from_data(engine)).data.unwrap();
+        assert_eq!(output.index, Some(1));
+        assert_eq!(output.routing_data, expected);
+    }
+
+    #[test]
     fn decoder_params_share_prompt_and_preserve_request_copy_on_write() {
         let mut request = jailing_request(2);
         request.token_ids = Arc::new(vec![1, 2, 3]);
