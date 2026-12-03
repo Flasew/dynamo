@@ -268,3 +268,9 @@ the Guard serves the preserved cache to the other engine, the response matches,
 the KVCR transfer metrics increase, and the selected active HCA carries the
 transfer. With `DYNAMO_UCX_NET_DEVICES=all`, each measured container must expose
 exactly one active RDMA port; its counters are read independently.
+
+## Independent duplicate cleanup PoC
+
+The [async move example](async_move/README.md) runs aggregated TP1 workers with
+KVCR PR #196, an opt-in occupancy-based move policy, a two-worker mechanism
+check and a remote AgentX comparison client.

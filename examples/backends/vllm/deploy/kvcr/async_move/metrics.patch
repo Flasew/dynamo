@@ -1,0 +1,142 @@
+diff --git a/src/kvcr/backends/local_dram.py b/src/kvcr/backends/local_dram.py
+index 5674ae0..6fc47d5 100644
+--- a/src/kvcr/backends/local_dram.py
++++ b/src/kvcr/backends/local_dram.py
+@@ -1111,6 +1111,12 @@ class _LocalDram:
+             ):
+                 raise RuntimeError(f"local DRAM delivery state lost for {key!r}")
+             if copy.success:
++                handler = self._kvcr._invalidation_handler
++                for location in residency.slots:
++                    old_key = handler.reclaimed_slots.get(location)
++                    if old_key is not None and old_key != key:
++                        handler.reused_slot_hits += 1
++                        del handler.reclaimed_slots[location]
+                 self._kvcr._record_access((key,))
+             self._pools._release_claim(key, residency)
+             if op is not None:
+diff --git a/src/kvcr/backends/remote_fw_dram.py b/src/kvcr/backends/remote_fw_dram.py
+index f7e8a81..cf04e98 100644
+--- a/src/kvcr/backends/remote_fw_dram.py
++++ b/src/kvcr/backends/remote_fw_dram.py
+@@ -154,6 +154,8 @@ class _RemoteFWDram:
+         # Progress-thread state: G2 control and outbound events.
+         self._received_control: deque[tuple[bytes, float]] = deque()
+         self._undecodable_logged = False
++        # Written only by the progress thread. get_stats snapshots the cumulative count.
++        self.move_submitted_bytes = 0
+         self._pending_local_sources: list[tuple[_SourceWriteOp, tuple[str, ...]]] = []
+         self._progress_outbound: list[object] = []
+         self._progress_metrics: list[tuple[str, str, int | float, tuple[str, ...]]] = []
+@@ -533,9 +535,11 @@ class _RemoteFWDram:
+                 self._apply_progress_update(item)
+             elif isinstance(item, _Invalidate):
+                 # The destination holds these keys; drop eligible local copies.
+-                self._kvcr._invalidation_handler.submit(
+-                    item.keys, key_layout=item.key_layout
+-                )
++                handler = self._kvcr._invalidation_handler
++                marked = handler.submit(item.keys, key_layout=item.key_layout)
++                # In the PoC only the destination's complete-hit path uses this
++                # peer message. Reactive policy emits kv.fetch without eviction.
++                handler.duplicate_hits.update(marked)
+             elif isinstance(item, _KeysToFetch):
+                 self._kvcr._independent_hint_handler.requested(item)
+             else:
+diff --git a/src/kvcr/backends/remote_ops.py b/src/kvcr/backends/remote_ops.py
+index 4305f33..e701f05 100644
+--- a/src/kvcr/backends/remote_ops.py
++++ b/src/kvcr/backends/remote_ops.py
+@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Any
+ import msgspec
+ 
+ from .. import _nvtx
+-from ..runtime.core import TRANSFER_BLOCKS_METRIC, UNSERVED_BLOCKS_METRIC, logger
++from ..runtime.core import (
++    TRANSFER_BLOCKS_METRIC,
++    UNSERVED_BLOCKS_METRIC,
++    logger,
++)
+ from ..runtime.progress import (
+     _FAILED_RESULT,
+     _SUCCESS_RESULT,
+@@ -616,6 +620,7 @@ class _SourceWriteOp(_RemoteOp):
+     completed_indices: tuple[int, ...] = ()
+     route: tuple[str, int] = ("", 0)
+     nvtx_state: _NvtxState | None = None
++    independent_move: bool = False
+     # Pending move keys; unacknowledged keys are reopened at completion.
+     moving: tuple[BlockKey, ...] = ()
+     # None means copy; else the keys to evict by layout, set at source preparation.
+@@ -751,6 +756,10 @@ class _SourceWriteOp(_RemoteOp):
+                 self.transfer_id = transfer_id
+                 if submitted:
+                     self.state = _SourceWriteState.WRITING
++                    if self.independent_move:
++                        backend.move_submitted_bytes += backend._kvcr._descriptor_bytes(
++                            chain.from_iterable(self.src_descriptors)
++                        )
+                 else:
+                     self._enter_cancel_pending(Reason.TRANSFER_FAILED)
+                 result = "success" if submitted else "failed"
+diff --git a/src/kvcr/backends/remote_sources.py b/src/kvcr/backends/remote_sources.py
+index 26e29d4..5f6d5b1 100644
+--- a/src/kvcr/backends/remote_sources.py
++++ b/src/kvcr/backends/remote_sources.py
+@@ -354,6 +354,7 @@ class _RemoteSources:
+             source_keys=completed_keys,
+             src_descriptors=tuple(selected_sources),
+             completed_indices=tuple(completed_indices),
++            independent_move=source_pin.move and source_pin.g2_only,
+             moving=source_pin.moving,
+             evictions=evictions if source_pin.evict_on_finish else None,
+             failure_reason=failure_reason,
+diff --git a/src/kvcr/runtime/core.py b/src/kvcr/runtime/core.py
+index da8547e..3863024 100644
+--- a/src/kvcr/runtime/core.py
++++ b/src/kvcr/runtime/core.py
+@@ -1076,6 +1076,9 @@ class _KVCRCore:
+             resources = {
+                 "block_records": len(self._block_record_map),
+                 "in_flight_ops": self._outstanding_operations,
++                "poc_move_submitted": self._remote_fw_dram.move_submitted_bytes,
++                "poc_duplicate_bytes_reclaimed": self._invalidation_handler.reclaimed_bytes,
++                "poc_reused_slot_hits": self._invalidation_handler.reused_slot_hits,
+                 "framework_pins": len(self._framework_pin_keys),
+                 "pinned_keys": sum(map(len, self._framework_pin_keys.values())),
+                 # Progress owns the table; its length is one atomic read.
+diff --git a/src/kvcr/runtime/invalidation.py b/src/kvcr/runtime/invalidation.py
+index d682eee..49c98c8 100644
+--- a/src/kvcr/runtime/invalidation.py
++++ b/src/kvcr/runtime/invalidation.py
+@@ -19,6 +19,10 @@ class _InvalidationHandler:
+ 
+     def __init__(self, core: "_KVCRCore") -> None:
+         self._core = core
++        self.duplicate_hits: set[BlockKey] = set()
++        self.reclaimed_slots: dict[tuple[str, int], BlockKey] = {}
++        self.reclaimed_bytes = 0
++        self.reused_slot_hits = 0
+         # The layout the destination holds; None means unrestricted removal.
+         self._pending: dict[
+             BlockKey, tuple["_BlockRecord", tuple[str, ...] | None]
+@@ -106,6 +110,8 @@ class _InvalidationHandler:
+         core = self._core
+         pools = core._local_dram._pools
+         # Clear intent before callbacks can redeposit this key or poll again.
++        was_duplicate = key in self.duplicate_hits
++        self.duplicate_hits.discard(key)
+         del self._pending[key]
+         self._dirty.pop(key, None)
+         record.pending_invalidation = False
+@@ -116,6 +122,10 @@ class _InvalidationHandler:
+             return False
+         if drop:
+             pools._drop(key)
++            if was_duplicate:
++                self.reclaimed_bytes += pools._size_bytes(local)
++                for location in local.slots:
++                    self.reclaimed_slots[location] = key
+             return True
+         pools._publish_source(key, local)
+         if local.retention_claims or local.source_readers:

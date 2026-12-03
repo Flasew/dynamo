@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+ARG VLLM_IMAGE=vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+FROM rust:1.96.1-bookworm@sha256:d99f7b31f49909348dc59b51f3c95d1efded1701ffb222f095aaab7de3c4abd8 AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake libclang-dev libhwloc-dev libprotobuf-dev libssl-dev libudev-dev \
+    pkg-config protobuf-compiler python3-dev python3-venv && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /venv && /venv/bin/pip install 'maturin[patchelf]==1.9.6'
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY .cargo .cargo
+COPY lib lib
+COPY examples/router/custom-policy-example examples/router/custom-policy-example
+COPY deploy/inference-gateway deploy/inference-gateway
+ARG CARGO_BUILD_JOBS=8
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/lib/bindings/python/target \
+    cd lib/bindings/python && PATH="/venv/bin:$PATH" /venv/bin/maturin build --locked --release --features kv-indexer,select-service --out /wheels
+COPY . .
+RUN /venv/bin/pip wheel --no-deps . -w /wheels
+ARG KVCR_REF=dcce44cb1eddd9d9f9cd841d57cdfe3145a4e98c
+RUN git init /kvcr && git -C /kvcr fetch --depth=1 https://github.com/Flasew/kvcr.git "${KVCR_REF}" \
+ && git -C /kvcr checkout --detach FETCH_HEAD && test "$(git -C /kvcr rev-parse HEAD)" = "${KVCR_REF}" \
+ && git -C /kvcr apply /src/examples/backends/vllm/deploy/kvcr/async_move/metrics.patch \
+ && /venv/bin/pip wheel --no-deps /kvcr -w /wheels
+
+FROM ${VLLM_IMAGE}
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 libhwloc15 libudev1 && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /wheels /wheels
+RUN python3 -c 'from importlib.metadata import version; print("\n".join(n+"=="+version(n) for n in ("torch","numpy","protobuf","nixl","grpcio")))' > /tmp/base-constraints.txt \
+ && python3 -m pip install --no-cache-dir --find-links https://pypi.nvidia.com/aisimulate/ --constraint /tmp/base-constraints.txt /wheels/*.whl && rm -rf /wheels
+COPY examples/common/*.sh /opt/poc/examples/common/
+COPY examples/backends/vllm/deploy/kvcr/async_move /opt/poc/examples/backends/vllm/deploy/kvcr/async_move/
+WORKDIR /opt/poc/examples/backends/vllm/deploy/kvcr/async_move
+RUN python3 check_image.py
+ENTRYPOINT []
+CMD ["bash","serve.sh"]
