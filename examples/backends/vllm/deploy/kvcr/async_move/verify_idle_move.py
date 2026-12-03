@@ -37,12 +37,22 @@ SIZE = 4096
 PREFIX = (0, 1, 2)
 TAIL = (1, 2)
 NEW = (3, 4)
-KEYS = [BlockKey(hashlib.sha256(bytes([i])).digest()) for i in range(5)]
+# vLLM OffloadKey is the digest followed by the big-endian cache group index.
+DIGESTS = [hashlib.sha256(bytes([i])).digest() for i in range(5)]
+KEYS = [BlockKey(digest + bytes(4)) for digest in DIGESTS]
 
 
-class KeyAdapter:
+class NativeKeyAdapter:
     def encode_to_router(self, key):
-        return int.from_bytes(key[:8], "big")
+        return int.from_bytes(key[-12:-4], "big")
+
+
+def key_adapter():
+    if os.environ.get("PROOF_VLLM_ADAPTER") == "1":
+        from vllm.v1.kv_offload.tiering.kvcr.manager import _VllmKeyAdapter
+
+        return _VllmKeyAdapter()
+    return NativeKeyAdapter()
 
 
 def envelope(action, indices, **payload):
@@ -56,7 +66,7 @@ def envelope(action, indices, **payload):
                 "action_version": "1.0",
                 "payload": {
                     "block_hashes": [
-                        KeyAdapter().encode_to_router(KEYS[i]) for i in indices
+                        key_adapter().encode_to_router(KEYS[i]) for i in indices
                     ],
                     **payload,
                 },
@@ -83,7 +93,7 @@ class TransferStats:
 
 
 def pattern(i):
-    return KEYS[i] * (SIZE // len(KEYS[i]))
+    return DIGESTS[i] * (SIZE // len(DIGESTS[i]))
 
 
 def worker(pipe, capacity):
@@ -119,7 +129,7 @@ def worker(pipe, capacity):
             framework_control=channel,
             inventory_sink=on_inventory,
             stats_factory=TransferStats,
-            key_adapter=KeyAdapter(),
+            key_adapter=key_adapter(),
         ),
         KVCRBackendConfigs(
             framework_regions=[
@@ -244,7 +254,7 @@ def run(parent_check, patched_metrics):
         b, destination = stack.enter_context(start_worker(6))
         workers = []
         publishers = []
-        adapter = KeyAdapter()
+        adapter = key_adapter()
         for name, client, ctrl, slots in (
             ("A", a, source, 3),
             ("B", b, destination, 6),
@@ -413,8 +423,7 @@ def run(parent_check, patched_metrics):
             rpc(b, "deliver", [NEW[-1]])
             positive, final = rpc(a, "stats")
             assert (
-                final["poc_move_submitted"] == SIZE
-                and positive["source_write"] == SIZE
+                final["poc_move_submitted"] == SIZE and positive["source_write"] == SIZE
             ), positive
             assert final["poc_duplicate_bytes_reclaimed"] == len(TAIL) * SIZE
             metric_result = {
@@ -451,5 +460,13 @@ if __name__ == "__main__":
         action="store_true",
         help="Verify deployment image metrics and a positive-payload move.",
     )
+    parser.add_argument(
+        "--vllm-adapter",
+        action="store_true",
+        help="Use the installed server's actual vLLM key adapter on both workers.",
+    )
     args = parser.parse_args()
+    if args.vllm_adapter:
+        os.environ["PROOF_VLLM_ADAPTER"] = "1"
+        os.environ["VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES"] = "1"
     print(json.dumps(run(args.parent_check, args.patched_metrics), indent=2))

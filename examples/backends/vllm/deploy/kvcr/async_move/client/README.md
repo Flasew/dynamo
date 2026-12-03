@@ -64,42 +64,19 @@ On the server, use `measure.py` from the `async_move` directory (inside the serv
 
 ```bash
 export RUN_DIR=/path/to/this/arm
-snap=(--workers 8 --system-base "${SYSTEM_PORT_BASE:-9010}" --observer "$RUN_DIR/observer.json")
+snap=(--workers 8 --system-base "${SYSTEM_PORT_BASE:-9010}" --observer "$RUN_DIR/observer.json"
+      --prime-endpoint "$ENDPOINT" --model "$MODEL" --wait 900 --settle 15)
 python measure.py snapshot "${snap[@]}" --output "$RUN_DIR/before.json"
 ```
 
-If the startup snapshot times out waiting for the PoC gauges, send one identical short readiness inference to each worker in each arm, then retry. The file-discovery deployment publishes each decimal backend instance ID in a model card. Use the served model name in `MODEL` and a prompt and output shorter than a complete block.
-
-```bash
-mapfile -t worker_ids < <(python3 - "$RUN_DIR" <<'PYIDS'
-import json, sys
-from pathlib import Path
-cards = Path(sys.argv[1]) / "discovery/v1/mdc"
-ids = set()
-for path in cards.glob("*"):
-    if path.is_file() and not path.name.startswith("."):
-        card = json.loads(path.read_text())
-        if card.get("type") == "Model" and card.get("endpoint") == "generate":
-            ids.add(card["instance_id"])
-for worker_id in sorted(ids):
-    print(worker_id)
-PYIDS
-)
-test "${#worker_ids[@]}" -eq "${N_WORKERS:-8}" || exit 1
-for id in "${worker_ids[@]}"; do
-  python3 -c 'import json, sys
-print(json.dumps({"model":sys.argv[1], "prompt":[42], "max_tokens":1, "temperature":0,
-                  "nvext":{"backend_instance_id":int(sys.argv[2])}}))' "$MODEL" "$id" |
-    curl --fail-with-body -sS "$ENDPOINT/v1/completions" -H 'Content-Type: application/json' --data-binary @-
-done
-```
+The snapshot helper waits for each model card next to the observer under `discovery/v1/mdc` and for the frontend to advertise the served model. It targets each distinct backend ID with a one-token prompt and requests one output token to publish worker metrics. Run the same probe in both snapshots in both arms.
 
 After the client finishes and drains, let worker metrics publish before taking the second snapshot. Copy the client's `client-summary.json` beside these files and run the report. For deployments with different ports/hosts, replace `--workers` and `--system-base` with a repeated `--url http://worker-host:system-port/metrics` for each TP1 worker.
 
 ```bash
-python measure.py snapshot "${snap[@]}" --settle 15 --output "$RUN_DIR/after.json"
+python measure.py snapshot "${snap[@]}" --output "$RUN_DIR/after.json"
 python measure.py report --before "$RUN_DIR/before.json" --after "$RUN_DIR/after.json" \
     --client "$RUN_DIR/client-summary.json" > "$RUN_DIR/report.json"
 ```
 
-The report sums per-worker deltas. All three cumulative PoC state gauges must be present on every worker. KVCR publishes the local and remote delivery counters on first use. A missing delivery series gives a null total with the affected URLs. Zero means the named series was present in both snapshots on every worker. `move_payload_bytes_submitted` counts KV payload bytes submitted to the data transport, excluding control frames. `reused_slot_hits` counts successful local deliveries from a different key subsequently resident in a reclaimed slot, once per marked slot. Pressure samples and hints are interval deltas. Duplication peaks are per owner since observer startup and can occur at different times. An owner that never received an event has unknown residency. If metrics are published only on an engine step, repeat the short readiness inference on every worker after the workload and before taking the final snapshot. Apply the same procedure to both arms and record it with the result.
+The report sums per-worker deltas. All three cumulative PoC state gauges must be present on every worker. KVCR publishes the local and remote delivery counters on first use. A missing delivery series gives a null total with the affected URLs. Zero means the named series was present in both snapshots on every worker. `move_payload_bytes_submitted` counts KV payload bytes submitted to the data transport, excluding control frames. `reused_slot_hits` counts successful local deliveries from a different key subsequently resident in a reclaimed slot, once per marked slot. Pressure samples and hints are interval deltas. Duplication peaks are per owner since observer startup and can occur at different times. An owner that never received an event has unknown residency.

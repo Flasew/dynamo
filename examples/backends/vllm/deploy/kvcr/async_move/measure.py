@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from prometheus_client.parser import text_string_to_metric_families
 
@@ -47,6 +47,7 @@ OBS_COUNTS = (
 
 def scrape(url):
     totals = {}
+    series = {}
     with urlopen(url, timeout=5) as response:
         metrics = response.read().decode()
     for family in text_string_to_metric_families(metrics):
@@ -55,6 +56,14 @@ def scrape(url):
                 if sample.name == name and sample.labels.get(label) == value:
                     if not math.isfinite(sample.value) or sample.value < 0:
                         raise ValueError(f"Invalid {key} sample at {url}")
+                    # Dynamo may expose both its registry and the vLLM
+                    # multiprocess collector on the same metrics endpoint.
+                    identity = sample.name, tuple(sorted(sample.labels.items()))
+                    if identity in series:
+                        if series[identity] != sample.value:
+                            raise ValueError(f"Conflicting samples for {key} at {url}")
+                        continue
+                    series[identity] = sample.value
                     totals[key] = totals.get(key, 0) + sample.value
     for required in (
         "duplicate_bytes_reclaimed",
@@ -68,6 +77,55 @@ def scrape(url):
     return {key: totals.get(key) for key in METRICS}
 
 
+def prime(args, worker_count):
+    """Wait for registered TP1 workers and send each a sub-block readiness probe."""
+    cards = args.observer.parent / "discovery/v1/mdc"
+    endpoint = args.prime_endpoint.rstrip("/")
+    deadline = time.monotonic() + args.wait
+    while True:
+        try:
+            ids = set()
+            for path in cards.glob("*"):
+                if path.name.startswith(".") or not path.is_file():
+                    continue
+                card = json.loads(path.read_text())
+                if (
+                    card.get("type") == "Model"
+                    and card.get("endpoint") == "generate"
+                    and card["card_json"]["display_name"] == args.model
+                ):
+                    ids.add(card["instance_id"])
+            if len(ids) != worker_count:
+                raise ValueError(
+                    f"Found {len(ids)} of {worker_count} worker IDs for {args.model}"
+                )
+            with urlopen(endpoint + "/v1/models", timeout=5) as res:
+                if args.model not in {m["id"] for m in json.load(res)["data"]}:
+                    raise ValueError(f"Frontend has not registered {args.model}")
+            break
+        except (OSError, ValueError) as exc:
+            if time.monotonic() >= deadline:
+                raise SystemExit(f"Readiness timeout: {exc}") from exc
+            time.sleep(1)
+    for worker_id in sorted(ids):
+        body = {
+            "model": args.model,
+            "prompt": [42],
+            "max_tokens": 1,
+            "temperature": 0,
+            "nvext": {"backend_instance_id": worker_id},
+        }
+        req = Request(
+            endpoint + "/v1/completions",
+            json.dumps(body).encode(),
+            {"Content-Type": "application/json"},
+        )
+        with urlopen(req, timeout=min(60, max(1, deadline - time.monotonic()))) as res:
+            if not json.load(res).get("choices"):
+                raise ValueError(f"No completion from worker {worker_id}")
+    return sorted(ids)
+
+
 def snapshot(args):
     urls = args.url or [
         f"http://127.0.0.1:{args.system_base + 2 + i}/metrics"
@@ -77,6 +135,7 @@ def snapshot(args):
         raise ValueError("Supply distinct metrics URLs, one per worker")
     if args.output.exists():
         raise ValueError(f"Choose a new snapshot path: {args.output}")
+    primed = prime(args, len(urls)) if args.prime_endpoint else []
     time.sleep(args.settle)
     deadline = time.monotonic() + args.wait
     while True:
@@ -97,7 +156,12 @@ def snapshot(args):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x") as dst:
         json.dump(
-            {"timestamp": time.time(), "workers": workers, "observer": observer},
+            {
+                "timestamp": time.time(),
+                "workers": workers,
+                "observer": observer,
+                "primed_worker_ids": primed,
+            },
             dst,
             indent=2,
         )
@@ -120,6 +184,8 @@ def report(args):
     ]
     if after["timestamp"] <= before["timestamp"]:
         raise ValueError("Snapshots are out of order")
+    if before.get("primed_worker_ids", []) != after.get("primed_worker_ids", []):
+        raise ValueError("Primed backend IDs changed between snapshots")
     for section in ("workers", "observer"):
         if before[section].keys() != after[section].keys():
             raise ValueError(f"{section} identities changed between snapshots")
@@ -177,7 +243,14 @@ def main():
     snap.add_argument("--observer", type=Path, required=True)
     snap.add_argument("--output", type=Path, required=True)
     snap.add_argument(
-        "--wait", type=int, default=60, help="seconds to retry uninitialized metrics"
+        "--prime-endpoint", help="Dynamo HTTP origin for per-worker readiness requests"
+    )
+    snap.add_argument("--model", help="served model for --prime-endpoint")
+    snap.add_argument(
+        "--wait",
+        type=int,
+        default=60,
+        help="readiness and metric publication timeouts in seconds",
     )
     snap.add_argument(
         "--settle",
@@ -190,6 +263,10 @@ def main():
         out.add_argument("--" + flag, type=Path, required=True)
     args = parser.parse_args()
     if args.action == "snapshot":
+        if bool(args.prime_endpoint) != bool(args.model):
+            parser.error("Supply --prime-endpoint and --model together")
+        if args.wait < 0 or args.settle < 0:
+            parser.error("wait and settle must be nonnegative")
         snapshot(args)
     else:
         report(args)

@@ -41,6 +41,7 @@ launch_arm() {
     local arm=$1
     docker run -d --name "kvcr-move-$arm" --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all --network host \
       --shm-size 32g --ulimit memlock=-1 --ulimit stack=67108864 \
+      -e UCX_TLS="${UCX_TLS:-tcp,sm,self,cuda_copy}" \
       -v kvcr-poc-models:/models -e HF_HOME=/models \
       -v "$RESULTS:/results" -e RUN_DIR="/results/$arm" \
       -e GPU_IDS -e DYN_HTTP_PORT -e MOVE_POLICY="$arm" "$IMAGE"

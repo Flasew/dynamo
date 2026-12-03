@@ -3,9 +3,9 @@
 Run the proof inside the PoC server image on a Linux host with a working NIXL UCX backend. The proof uses registered host DRAM for both the mock framework buffers and the real KVCR pools. It needs loopback TCP and shared memory. On a GPU host the UCX plugin also requires CUDA memory support.
 
 ```bash
-docker run --rm --gpus all --shm-size=1g \
+docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all --shm-size=1g --ulimit memlock=-1 \
   -e UCX_TLS=tcp,sm,self,cuda_copy \
-  "$IMAGE" python3 verify_idle_move.py --patched-metrics
+  "$IMAGE" python3 verify_idle_move.py --patched-metrics --vllm-adapter
 ```
 
 **Observed results on KVCR `dcce44cb1e`.** The standalone Dynamo observer received inventory through two ZMQ subscriptions. Each publisher used the native worker's actual managed-DRAM inventory callbacks and added metadata for a known three-block prefix. Both workers held all three complete 4,096-byte blocks. Worker A had three slots and worker B had six. The observer used its normal control socket to send a move to A for the last two blocks. Both framework threads remained idle until A's inventory callback reported removal of both blocks.
@@ -22,31 +22,73 @@ docker run --rm --gpus all --shm-size=1g \
 
 The unavailable-peer case observes A retrying a TCP connection to a local port without a KVCR peer. A still serves a local read. A subsequent request-scoped `kv.fetch` has a remote source, which calibrates the native byte counter with a known nonzero result. The test clears its framework output buffer before each delivery.
 
-The same proof passed with the deployment metrics patch. It observed `poc_duplicate_bytes_reclaimed=8192` and `poc_reused_slot_hits=2`. A separate forced destination miss measured 4,096 bytes in both the move-specific submitted-byte counter and the completed native write counter. Reuse means a new key was successfully delivered from a slot previously freed by duplicate cleanup. An impact on workload latency requires the policy comparison.
+The instrumented proof passed on a host with NIXL 1.5.0 and in a clean PoC image built from the pinned vLLM base, using its real vLLM 0.34.0 key adapter, NIXL 1.5.2 and Torch 2.14.0. The clean native run used image ID `sha256:f17c3fcda957df1a5e0b15bad752a276a242e0272af283cddeb05ee0a7bcbc33` and no source mounts. It observed `poc_duplicate_bytes_reclaimed=8192` and `poc_reused_slot_hits=2`. A separate forced destination miss measured 4,096 bytes in both the move-specific submitted-byte counter and the completed native write counter. Reuse means a new key was successfully delivered from a slot previously freed by duplicate cleanup. An impact on workload latency requires the policy comparison.
 
 ## Reproduce the parent control
 
 From the Dynamo checkout, clone both KVCR revisions on the host. Use the same runtime image's native dependencies in both runs. The source overrides below replace Python KVCR only. The head run uses the original PR without the metrics patch.
 
 ```bash
-git clone https://github.com/Flasew/kvcr "$PWD/kvcr-proof-head"
-git -C kvcr-proof-head checkout --detach dcce44cb1eddd9d9f9cd841d57cdfe3145a4e98c
-git -C kvcr-proof-head worktree add --detach "$PWD/kvcr-proof-parent" 72e2356081ba5fa250ef32c3e7f39869b3f1f514
-docker run --rm --gpus all --shm-size=1g \
-  -v "$PWD/kvcr-proof-head:/reference:ro" -e PYTHONPATH=/reference/src \
+export PROOF_ROOT=$(mktemp -d)
+git clone https://github.com/Flasew/kvcr "$PROOF_ROOT/head"
+git -C "$PROOF_ROOT/head" checkout --detach dcce44cb1eddd9d9f9cd841d57cdfe3145a4e98c
+git -C "$PROOF_ROOT/head" worktree add --detach "$PROOF_ROOT/parent" 72e2356081ba5fa250ef32c3e7f39869b3f1f514
+docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all --shm-size=1g --ulimit memlock=-1 \
+  -v "$PROOF_ROOT/head:/reference:ro" -e PYTHONPATH=/reference/src \
   -e UCX_TLS=tcp,sm,self,cuda_copy "$IMAGE" python3 verify_idle_move.py
-docker run --rm --gpus all --shm-size=1g \
-  -v "$PWD/kvcr-proof-parent:/reference:ro" -e PYTHONPATH=/reference/src \
+docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all --shm-size=1g --ulimit memlock=-1 \
+  -v "$PROOF_ROOT/parent:/reference:ro" -e PYTHONPATH=/reference/src \
   -e UCX_TLS=tcp,sm,self,cuda_copy "$IMAGE" python3 verify_idle_move.py --parent-check
 ```
 
 The immediate parent emitted zero idle removals during the one-second observation window. All three source blocks remained queryable in managed DRAM. These native checks ran in a Python 3.12 host environment with NIXL 1.5.0, `PYTHONPATH` pointing to each tested source tree and Dynamo's Python components, and the UCX transport shown above.
 
-## Live inference after an unreachable move
-
-Run this inside the serving container or the same network namespace as both workers. Start with an idle deployment and run it separately from the timed comparison. The script subscribes to the configured workers, requests a fresh token sequence and matches a complete KVCR-owned store event to that sequence. It sends the observed worker a move to an unserved loopback port, observes a source connection attempt, then checks that the same worker completes another generation with identical greedy output. This uses the frontend's streamed worker attribution.
+The full KVCR unit suite passed on both the original head and the instrumented head, with 996 passed and 2 skipped on each. The skipped cases require a hugetlbfs mount and Linux `SO_PEERPIDFD`. To rerun from the checkout above with a Python 3.12 KVCR development environment and host IPC access:
 
 ```bash
-python3 verify_unreachable.py --workers "$RUN_DIR/workers.json" \
-  --endpoint "http://127.0.0.1:${DYN_HTTP_PORT:-8000}" --model "${SERVED_MODEL:-$MODEL}"
+(cd "$PROOF_ROOT/head" && PYTHONPATH=src python -m pytest -q -rs tests/unit)
+git -C "$PROOF_ROOT/head" worktree add --detach "$PROOF_ROOT/instrumented" dcce44cb1e
+git -C "$PROOF_ROOT/instrumented" apply "$PWD/examples/backends/vllm/deploy/kvcr/async_move/metrics.patch"
+(cd "$PROOF_ROOT/instrumented" && PYTHONPATH=src python -m pytest -q -rs tests/unit)
 ```
+
+## Two model-serving workers
+
+Start a fresh, disposable two-worker deployment for these tests. The idle-move script directs real completion requests to each TP1 worker, issues one decision using the production policy, then clears both workers' GPU prefix caches and primary connector caches to force reads from KVCR DRAM. Run it separately from any timed workload. The observer launched by `serve.sh` should remain in observation-only mode.
+
+Build `$IMAGE` as in the [deployment instructions](README.md). The commands below select the two physical GPUs with `PROOF_GPUS`, then refer to them inside the container as device 0 and 1. Use free server, system, event and control ports.
+
+```bash
+export PROOF_GPUS=${PROOF_GPUS:-0,1}
+export DYN_HTTP_PORT=${DYN_HTTP_PORT:-8000} SYSTEM_PORT_BASE=${SYSTEM_PORT_BASE:-9010}
+export EVENT_PORT_BASE=${EVENT_PORT_BASE:-23080} CONTROL_PORT_BASE=${CONTROL_PORT_BASE:-23280}
+export MODEL=${MODEL:-Qwen/Qwen3-4B-Instruct-2507}
+export SERVED_MODEL=${SERVED_MODEL:-$MODEL}
+docker run -d --name kvcr-proof --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES="$PROOF_GPUS" \
+  --network host --shm-size 16g --ulimit memlock=-1 --ulimit stack=67108864 \
+  -v kvcr-poc-models:/models -e HF_HOME=/models -e GPU_IDS=0,1 -e MOVE_POLICY=off \
+  -e MANAGED_SLOTS=32 -e EAGER=1 -e RUN_DIR=/tmp/proof -e UCX_TLS=tcp,sm,self,cuda_copy \
+  -e MODEL -e SERVED_MODEL -e DYN_HTTP_PORT -e SYSTEM_PORT_BASE -e EVENT_PORT_BASE -e CONTROL_PORT_BASE "$IMAGE"
+origin="http://127.0.0.1:$DYN_HTTP_PORT"
+docker exec kvcr-proof python3 measure.py snapshot --workers 2 --system-base "$SYSTEM_PORT_BASE" \
+  --observer /tmp/proof/observer.json --output /tmp/proof/ready.json \
+  --prime-endpoint "$origin" --model "$SERVED_MODEL" --wait 1200
+docker exec kvcr-proof python3 verify_unreachable.py --workers /tmp/proof/workers.json \
+  --endpoint "$origin" --model "$SERVED_MODEL"
+docker exec kvcr-proof python3 verify_live_move.py --workers /tmp/proof/workers.json \
+  --endpoint "$origin" --model "$SERVED_MODEL" --system-base "$SYSTEM_PORT_BASE"
+docker stop kvcr-proof
+```
+
+The tests passed with Qwen3-4B-Instruct-2507 on two A100 80 GB GPUs. The unreachable-peer check matched a generated prompt to a complete, KVCR-owned source block by token IDs. It observed the source retry a TCP connection to the unavailable destination. The same worker then completed another streamed request with identical greedy output.
+
+For the idle move, the two workers received concurrent requests for a common prefix, producing 30 complete, 16-token blocks in both 32-slot managed DRAM pools. Once generation finished, the policy selected the last two duplicate blocks at the 85% occupancy threshold. Source removal events and destination inventory confirmed that A released the two hashes and B retained both.
+
+| Metric delta | Observed |
+| --- | ---: |
+| Duplicate bytes reclaimed at A | 4,718,592 |
+| Move payload bytes submitted, both workers | 0 |
+| New blocks subsequently delivered from A's reclaimed slots | 2 |
+| Original prefix blocks delivered from B's local managed DRAM | 30 |
+
+Both post-clear HTTP responses matched the saved greedy outputs. The metrics scraper counts each Prometheus metric name and label set once because this vLLM/Dynamo combination exposes some series twice. Conflicting values for the same series invalidate a snapshot.
