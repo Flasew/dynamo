@@ -22,7 +22,7 @@ docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all --shm-size=1g --u
 
 The unavailable-peer case observes A retrying a TCP connection to a local port without a KVCR peer. A still serves a local read. A subsequent request-scoped `kv.fetch` has a remote source, which calibrates the native byte counter with a known nonzero result. The test clears its framework output buffer before each delivery.
 
-The instrumented proof passed on a host with NIXL 1.5.0 and in a clean PoC image built from the pinned vLLM base, using its real vLLM 0.34.0 key adapter, NIXL 1.5.2 and Torch 2.14.0. The clean native run used image ID `sha256:f17c3fcda957df1a5e0b15bad752a276a242e0272af283cddeb05ee0a7bcbc33` and no source mounts. It observed `poc_duplicate_bytes_reclaimed=8192` and `poc_reused_slot_hits=2`. A separate forced destination miss measured 4,096 bytes in both the move-specific submitted-byte counter and the completed native write counter. Reuse means a new key was successfully delivered from a slot previously freed by duplicate cleanup. An impact on workload latency requires the policy comparison.
+The instrumented proof passed on a host with NIXL 1.5.0 and in a clean PoC image built from the pinned vLLM base, using its real vLLM 0.34.0 key adapter, NIXL 1.5.2 and Torch 2.14.0. The clean native run used image ID `sha256:94c13728ea226773dca3e854ed5f057509898fe90b5f17f0d464cf5d41bf4d88` and no source mounts. It observed `poc_duplicate_bytes_reclaimed=8192` and `poc_reused_slot_hits=2`. A separate forced destination miss measured 4,096 bytes in both the move-specific submitted-byte counter and the completed native write counter. Reuse means a new key was successfully delivered from a slot previously freed by duplicate cleanup. An impact on workload latency requires the policy comparison.
 
 ## Reproduce the parent control
 
@@ -76,11 +76,13 @@ docker exec kvcr-proof python3 measure.py snapshot --workers 2 --system-base "$S
 docker exec kvcr-proof python3 verify_unreachable.py --workers /tmp/proof/workers.json \
   --endpoint "$origin" --model "$SERVED_MODEL"
 docker exec kvcr-proof python3 verify_live_move.py --workers /tmp/proof/workers.json \
-  --endpoint "$origin" --model "$SERVED_MODEL" --system-base "$SYSTEM_PORT_BASE"
+  --endpoint "$origin" --model "$SERVED_MODEL" --system-base "$SYSTEM_PORT_BASE" --seed 42
 docker stop kvcr-proof
 ```
 
-The tests passed with Qwen3-4B-Instruct-2507 on two A100 80 GB GPUs. The unreachable-peer check matched a generated prompt to a complete, KVCR-owned source block by token IDs. It observed the source retry a TCP connection to the unavailable destination. The same worker then completed another streamed request with identical greedy output.
+The proof uses synthetic token IDs and defaults to prompt seed 42. It prints the seed before issuing requests. Reproduce another seed on a fresh deployment. On a post-clear output mismatch the assertion identifies the worker and prompt, prints the greedy text before and after restoration, and includes the measured counters.
+
+Tests ran with Qwen3-4B-Instruct-2507 on two A100 80 GB GPUs. The unreachable-peer check matched a generated prompt to a complete, KVCR-owned source block by token IDs. It observed the source retry a TCP connection to the unavailable destination. The same worker then completed another streamed request with identical greedy output.
 
 For the idle move, the two workers received concurrent requests for a common prefix, producing 30 complete, 16-token blocks in both 32-slot managed DRAM pools. Once generation finished, the policy selected the last two duplicate blocks at the 85% occupancy threshold. Source removal events and destination inventory confirmed that A released the two hashes and B retained both.
 
@@ -91,4 +93,10 @@ For the idle move, the two workers received concurrent requests for a common pre
 | New blocks subsequently delivered from A's reclaimed slots | 2 |
 | Original prefix blocks delivered from B's local managed DRAM | 30 |
 
-Both post-clear HTTP responses matched the saved greedy outputs. The metrics scraper counts each Prometheus metric name and label set once because this vLLM/Dynamo combination exposes some series twice. Conflicting values for the same series invalidate a snapshot.
+On the image used for the eight-worker comparison, two independent runs with predeclared prompt seeds 42 and 43 each produced the table above. In both trials B's original prefix and A's newly admitted blocks reproduced the saved greedy text after the cache clear.
+
+An earlier trial with unseeded synthetic prompts reclaimed the same 4,718,592 bytes, submitted zero move payload and delivered both of A's new blocks locally. A's post-clear text differed from its initial generation. That assertion ended the trial before B's read. The original verifier did not save the prompt seed or text. The cause of this specific difference remains undetermined. The native byte-for-byte checks and the two reproducible HTTP trials passed.
+
+In a separate control with the move policy off, we compared four greedy output token IDs before and after clearing the primary caches for 32 fresh two-block prompts (seed 20261203). Both workers delivered 32 blocks each from local managed DRAM. All four output tokens matched on 31 prompts and differed on one. The run issued zero moves. A greedy-output difference can therefore occur during this restore test with the move policy off as well.
+
+The metrics scraper counts each Prometheus metric name and label set once because this vLLM/Dynamo combination exposes some series twice. Conflicting values for the same series invalidate a snapshot.

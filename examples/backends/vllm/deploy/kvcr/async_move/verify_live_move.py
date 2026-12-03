@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import random
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -43,6 +44,7 @@ async def worker_ids(target, clear=None):
 
 
 def run(args):
+    print(f"Live move proof seed={args.seed}", file=sys.stderr, flush=True)
     os.environ.setdefault("DYN_FILE_KV", str(args.workers.parent / "discovery"))
     workers = [Worker(**row) for row in json.loads(args.workers.read_text())]
     ids = asyncio.run(worker_ids(args.generate))
@@ -55,7 +57,7 @@ def run(args):
     size = workers[0].block_size
     if size != workers[1].block_size:
         raise ValueError("expected identical TP1 cache geometry")
-    rng = random.SystemRandom()
+    rng = random.Random(args.seed)
 
     def prompt(n):
         return [rng.randrange(1000, 3000) for _ in range(n * size + 1)]
@@ -109,7 +111,10 @@ def run(args):
         prefix = prompt(30)
         with ThreadPoolExecutor(2) as executor:
             seeded = list(executor.map(lambda ident: generate(prefix, ident), ids))
-        assert seeded[0] == seeded[1]
+        assert seeded[0] == seeded[1], (
+            f"Initial generation differs across workers, seed={args.seed}, "
+            f"worker {ids[0]}={seeded[0]!r}, worker {ids[1]}={seeded[1]!r}"
+        )
 
         a, b = pools
         deadline = time.monotonic() + 20
@@ -162,8 +167,9 @@ def run(args):
             ):
                 break
         asyncio.run(worker_ids(args.generate, clear=ids))
-        assert generate(new, source_id) == new_output
-        assert generate(prefix, target_id) == seeded[0]
+        # Run both reads so diagnostics include both workers even on a mismatch.
+        new_restored = generate(new, source_id)
+        prefix_restored = generate(prefix, target_id)
         deadline = time.monotonic() + 30
         while True:
             after = {name: scrape(url) for name, url in urls.items()}
@@ -172,6 +178,7 @@ def run(args):
                 return (after[owner][key] or 0) - (before[owner][key] or 0)
 
             result = {
+                "seed": args.seed,
                 "duplicate_bytes_reclaimed": change(
                     a.worker.owner, "duplicate_bytes_reclaimed"
                 ),
@@ -191,6 +198,16 @@ def run(args):
                     result["duplicate_bytes_reclaimed"] > 0
                     and result["move_payload_bytes"] == 0
                 ), result
+                mismatches = []
+                for stage, expected, actual in (
+                    ("A new blocks after clear", new_output, new_restored),
+                    ("B original prefix after clear", seeded[0], prefix_restored),
+                ):
+                    if actual != expected:
+                        mismatches.append(
+                            f"{stage}: before={expected!r}, after={actual!r}"
+                        )
+                assert not mismatches, f"{'; '.join(mismatches)}, metrics={result}"
                 return result
             assert time.monotonic() < deadline, result
             time.sleep(0.5)
@@ -201,6 +218,7 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=Path, required=True)
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--seed", type=int, default=42, help="synthetic prompt seed")
     parser.add_argument("--system-base", type=int, default=9010)
     parser.add_argument("--generate", default="dynamo.backend.generate")
     print(json.dumps(run(parser.parse_args()), indent=2))
