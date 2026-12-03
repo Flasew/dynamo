@@ -6,6 +6,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from importlib.metadata import version
@@ -24,6 +25,29 @@ def positive(value):
     if number < 1:
         raise argparse.ArgumentTypeError("must be positive")
     return number
+
+
+def profiling_drain(log_path):
+    # AIPerf 0.13.0's JSON counts completed requests. The phase log also
+    # accounts for in-flight credits cancelled when the duration expires.
+    if log_path.is_file():
+        with log_path.open() as log:
+            for line in log:
+                match = re.search(
+                    r"Phase profiling \(profiling\) complete \| "
+                    r"completed=[\d,]+, cancelled=([\d,]+), errors=[\d,]+ \|",
+                    line,
+                )
+                if match:
+                    return {
+                        "profiling_requests_cancelled": int(match[1].replace(",", "")),
+                        "profiling_grace_period_timeout": "grace_period_timeout=True"
+                        in line,
+                    }
+    return {
+        "profiling_requests_cancelled": None,
+        "profiling_grace_period_timeout": None,
+    }
 
 
 def main():
@@ -177,6 +201,7 @@ def main():
         "output_tokens_per_second": throughput.get("avg"),
         "successful_requests": result.get("request_count", {}).get("avg", 0),
         "request_errors": result.get("error_request_count", {}).get("avg", 0),
+        **profiling_drain(output / "logs" / "aiperf.log"),
         "skipped_context_overflows": result.get(
             "skipped_context_overflow_count", {}
         ).get("avg", 0),

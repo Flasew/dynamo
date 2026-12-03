@@ -54,7 +54,7 @@ python agentx.py "${common[@]}" --concurrency 32 --duration 900 \
 cat "$CLIENT_DATA"/runs/{off,on}/client-summary.json
 ```
 
-Concurrency 32 is the total across eight workers. Each output directory must be new. `client-summary.json` contains p90 TTFT with its unit, aggregate output tokens/s, successful requests, request errors and skipped context overflows. `profile_export_aiperf.json` and per-request exports retain the full results, scenario validity and warmup metrics. Report unsuccessful or incomplete runs alongside their diagnostics.
+Concurrency 32 is the total across eight workers. Each output directory must be new. `client-summary.json` contains p90 TTFT with its unit, aggregate output tokens/s, successful requests, request errors and skipped context overflows. It also reads the profiling phase completion record in `logs/aiperf.log` for cancelled requests and whether the drain grace period expired. Both fields are null if the record is missing. Report cancellations alongside request errors. `profile_export_aiperf.json` and per-request exports retain the full results, scenario validity and warmup metrics.
 
 Pair each client summary with the server observations from the same interval. Record observed eligible duplicate blocks/bytes, pressure samples, bytes of eligible copies actually released after a destination hit, and actual move payload bytes. An acknowledged hint gives neither byte count. Track a subsequent prefix admission into space freed at the source and a later hit on that newly admitted prefix to demonstrate reuse. Total prefix-cache hits alone cannot establish that link. Report sparse duplication, lack of pressure, missing counters, or unobserved reuse explicitly. Keep all local run outputs out of the repository.
 
