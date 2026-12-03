@@ -9,6 +9,9 @@ These examples deploy two aggregated vLLM workers on separate GPU nodes and
 use KVCR as a secondary KV-cache tier over RDMA. Both variants use one
 KVCR-capable Dynamo vLLM runtime image for every process.
 
+The [async move PoC](async_move/README.md) builds a single-node deployment of
+KVCR PR #196 for idle duplicate cleanup and includes a remote AgentX client.
+
 ## Prerequisites
 
 - Two Kubernetes nodes with one NVIDIA GPU each and the allocatable RDMA

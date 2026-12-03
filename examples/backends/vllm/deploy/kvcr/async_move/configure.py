@@ -61,13 +61,14 @@ def configure(root: Path, count: int) -> None:
         event_config = {
             "publisher": "zmq",
             "topic": topic,
-            "endpoint": f"tcp://{host}:{events}",
+            # vLLM binds wildcard addresses and connects to named hosts.
+            "endpoint": f"tcp://*:{events}",
             "enable_kv_cache_events": True,
         }
         workers.append(
             {
                 "owner": owner,
-                "events": event_config["endpoint"],
+                "events": f"tcp://{host}:{events}",
                 "topic": topic,
                 "control": f"tcp://{host}:{control}",
                 "layout": layout,

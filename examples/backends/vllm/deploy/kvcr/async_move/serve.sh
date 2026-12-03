@@ -13,7 +13,7 @@ else
 fi
 export MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072} DTYPE=${DTYPE:-bfloat16} BLOCK_SIZE=${BLOCK_SIZE:-16}
 export MANAGED_SLOTS=${MANAGED_SLOTS:-256} CPU_OFFLOAD_BYTES=${CPU_OFFLOAD_BYTES:-1073741824}
-export ADVERTISE_HOST=${ADVERTISE_HOST:-$(hostname -i | awk '{print $1}')}
+export ADVERTISE_HOST=${ADVERTISE_HOST:-$(hostname -I | awk '{print $1}')}
 export EVENT_PORT_BASE=${EVENT_PORT_BASE:-23080} CONTROL_PORT_BASE=${CONTROL_PORT_BASE:-23280}
 export DYN_HTTP_PORT=${DYN_HTTP_PORT:-8000} DYN_HTTP_HOST=${DYN_HTTP_HOST:-0.0.0.0}
 system_base=${SYSTEM_PORT_BASE:-9010}
@@ -37,6 +37,8 @@ esac
 print_launch_banner "Aggregated TP1 with managed KVCR DRAM" "$MODEL" "$DYN_HTTP_PORT"
 python3 -m dynamo.kv_state_agent.duplicate_move --workers "$RUN_DIR/workers.json" \
     --metrics-file "$RUN_DIR/observer.json" --pressure "${PRESSURE:-0.85}" "${opts[@]}" >"$RUN_DIR/controller.log" 2>&1 &
+# Observer failure leaves inference running. Group shutdown still signals it.
+disown "$!"
 DYN_SYSTEM_PORT=$((system_base+1)) python3 -m dynamo.kv_state_agent \
     --max-slots "${#gpus[@]}" >"$RUN_DIR/state.log" 2>&1 &
 python3 -m dynamo.frontend >"$RUN_DIR/frontend.log" 2>&1 &

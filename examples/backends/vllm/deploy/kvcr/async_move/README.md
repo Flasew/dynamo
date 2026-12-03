@@ -11,10 +11,10 @@ git clone --branch poc/kvcr-async-move --single-branch https://github.com/Flasew
 cd dynamo
 export POC=examples/backends/vllm/deploy/kvcr/async_move
 export IMAGE=${IMAGE:-dynamo-kvcr-move:local}
-docker build --ulimit nofile=65536:65536 --build-arg CARGO_BUILD_JOBS=8 \
+docker build --network=host --ulimit nofile=65536:65536 --build-arg CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}" \
   -t "$IMAGE" -f "$POC/Dockerfile" .
 docker run --rm "$IMAGE" python3 check_image.py
-docker run --rm --gpus all --shm-size 1g --ulimit memlock=-1 -e UCX_TLS=tcp,sm,self,cuda_copy "$IMAGE" python3 verify_idle_move.py --patched-metrics
+docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all --shm-size 1g --ulimit memlock=-1 -e UCX_TLS=tcp,sm,self,cuda_copy "$IMAGE" python3 verify_idle_move.py --patched-metrics --vllm-adapter
 ```
 
 | Component | Source |
@@ -25,6 +25,8 @@ docker run --rm --gpus all --shm-size 1g --ulimit memlock=-1 -e UCX_TLS=tcp,sm,s
 | Adapter | The deployment example's `fed7de909f894fbee0c45130376aed2e2c9bf0d3` uses `encode` and `decode`. PR #196 calls `encode_to_router` to populate its hash index. v0.34.0 supplies this interface. The image check compares the installed manager file with the release source and exercises a real offload key and advertised control endpoint. |
 
 `VLLM_IMAGE` is a Docker build argument. A replacement must satisfy the image checks. Keep the built image identical for both arms and record its ID using `docker image inspect --format '{{.Id}}' "$IMAGE"`. [Original deployment example](https://github.com/ai-dynamo/dynamo/tree/656d0b0254bb57ec842906e922188dc529f8ba8e/examples/backends/vllm/deploy/kvcr) · [KVCR PR](https://github.com/ai-dynamo/kvcr/pull/196) · [vLLM release adapter](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/kv_offload/tiering/kvcr/manager.py)
+
+The clean build and adapter check passed with Dynamo and its bindings at 1.8.0, KVCR 0.2.1, Torch 2.14.0, NIXL 1.5.2 and the base image's NCCL 2.31.2. We used `CARGO_BUILD_JOBS=48` for that build. The pinned vLLM base ships OpenTelemetry 1.40.0 although its vLLM package metadata requires 1.45.1 or newer. The inference and KVCR checks used tracing disabled.
 
 ## Start a comparison arm
 
@@ -37,7 +39,7 @@ export RESULTS=${RESULTS:-"$HOME/kvcr-move-results"}
 mkdir -p "$RESULTS"
 launch_arm() {
     local arm=$1
-    docker run -d --name "kvcr-move-$arm" --gpus all --network host \
+    docker run -d --name "kvcr-move-$arm" --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all --network host \
       --shm-size 32g --ulimit memlock=-1 --ulimit stack=67108864 \
       -v kvcr-poc-models:/models -e HF_HOME=/models \
       -v "$RESULTS:/results" -e RUN_DIR="/results/$arm" \
