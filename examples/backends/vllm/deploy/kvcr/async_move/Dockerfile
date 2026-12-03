@@ -39,6 +39,10 @@ RUN NCCL_VERSION="$(python3 -c 'from importlib.metadata import version; print(ve
 COPY examples/common/*.sh /opt/poc/examples/common/
 COPY examples/backends/vllm/deploy/kvcr/async_move /opt/poc/examples/backends/vllm/deploy/kvcr/async_move/
 WORKDIR /opt/poc/examples/backends/vllm/deploy/kvcr/async_move
+# The release adapter predates PR #196's lazily emitted unserved-block counter.
+RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+ && echo "893ab4334f738a25e011c4c1a6fc041e02a9bd24c730aa78fed7bb0451b4f74a  vllm/v1/kv_offload/tiering/kvcr/manager.py" | sha256sum -c - \
+ && patch --fuzz=0 -p1 < /opt/poc/examples/backends/vllm/deploy/kvcr/async_move/vllm-telemetry.patch
 RUN python3 check_image.py
 ENTRYPOINT []
 CMD ["bash","serve.sh"]
