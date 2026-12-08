@@ -3,7 +3,7 @@
 
 //! Spill process-local prefill G2 into a compatible decode pool on booked prefill requests.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -21,6 +21,8 @@ use serde::Deserialize;
 const PREFILL: usize = 0;
 const DECODE: usize = 1;
 const MAX_BATCH: usize = 8;
+const RECENT_BOOKINGS: usize = 64;
+const MAX_PREFIX_BLOCKS: usize = 512;
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
@@ -42,6 +44,9 @@ struct Config {
     min_readback_tokens: usize,
     #[serde(default = "default_enable_moves")]
     enable_moves: bool,
+    // Opt into the original pressure-only PoC for its isolated positive controls.
+    #[serde(default)]
+    stage_on_first_use: bool,
 }
 
 impl Config {
@@ -70,6 +75,8 @@ struct State {
     children: BTreeMap<(Option<u64>, u64), u64>,
     edges: BTreeMap<u64, (Option<u64>, u64)>,
     planned: Vec<u64>,
+    // (Canonical local hashes, prefix shared with a different recent booking.)
+    recent: VecDeque<(Vec<u64>, usize)>,
 }
 
 impl State {
@@ -177,14 +184,13 @@ impl State {
         }
     }
 
-    // Walk root-first on the event-reader thread. A carrier can use any leading
-    // part of the planned batch while keeping its ancestors available at decode.
+    // Duplicates free prefill slots without needing spare decode slots. Verify
+    // that the whole ancestry is already usable at decode, including the root.
     fn plan(&mut self, config: &Config) {
         self.planned.clear();
         let src = &self.pools[PREFILL].resident;
         let dst = &self.pools[DECODE].resident;
         if !config.enable_moves
-            || dst.len() >= config.decode_ceiling()
             || src.len() < config.prefill.capacity_blocks - config.prefill.capacity_blocks / 5
         {
             return;
@@ -201,20 +207,99 @@ impl State {
             if dst.contains(&hash) {
                 if src.contains(&hash) && duplicates.len() < MAX_BATCH {
                     duplicates.push(hash);
+                    if !config.stage_on_first_use && duplicates.len() == MAX_BATCH {
+                        break;
+                    }
                 }
-            } else {
-                if !src.contains(&hash) {
-                    continue;
-                }
+            } else if config.stage_on_first_use && src.contains(&hash) {
                 self.planned.push(hash);
                 if self.planned.len() == MAX_BATCH {
                     return;
                 }
+            } else {
+                continue;
             }
             stack.extend(children(Some(hash)));
         }
-        let remaining = MAX_BATCH - self.planned.len();
-        self.planned.extend(duplicates.into_iter().take(remaining));
+        self.planned
+            .extend(duplicates.into_iter().take(MAX_BATCH - self.planned.len()));
+    }
+
+    fn remember_booking(&mut self, prompt: &[u64]) {
+        if prompt.is_empty() || self.recent.back().is_some_and(|(last, _)| last == prompt) {
+            return;
+        }
+        // Identical inputs can be retries. Require a different booked sequence
+        // sharing the prefix, as in a subsequent turn that extends an earlier one.
+        let shared = self
+            .recent
+            .iter()
+            .filter(|(old, _)| old != prompt)
+            .map(|(old, _)| old.iter().zip(prompt).take_while(|(a, b)| a == b).count())
+            .max()
+            .unwrap_or(0);
+        if self.recent.len() == RECENT_BOOKINGS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((prompt.to_vec(), shared));
+    }
+
+    fn stage_reused_prefix(&self, config: &Config, prompt: &[u64]) -> Vec<u64> {
+        let src = &self.pools[PREFILL].resident;
+        let dst = &self.pools[DECODE].resident;
+        let free = config.decode_ceiling().saturating_sub(dst.len());
+        if free == 0 {
+            return Vec::new();
+        }
+        let needed = config
+            .min_readback_tokens
+            .div_ceil(config.block_size)
+            .max(1);
+        // A newer turn might have just renewed its own prefix. Skip those
+        // before probing inventory, and try a few alternatives if a path went cold.
+        let candidates = self
+            .recent
+            .iter()
+            .rev()
+            .filter(|(booking, shared)| {
+                *shared >= needed && !prompt.starts_with(&booking[..*shared])
+            })
+            .take(4);
+        for (booking, shared) in candidates {
+            let mut spare = free;
+            let mut parent = None;
+            let mut same_prefix = true;
+            let mut remote = 0;
+            let mut stage = Vec::new();
+            for (i, local) in booking[..*shared].iter().enumerate() {
+                let Some(&hash) = self.children.get(&(parent, *local)) else {
+                    break;
+                };
+                same_prefix &= prompt.get(i) == Some(local);
+                if !dst.contains(&hash) {
+                    if !src.contains(&hash) || spare == 0 || same_prefix {
+                        break;
+                    }
+                    spare -= 1;
+                    remote += 1;
+                    if stage.len() < MAX_BATCH {
+                        stage.push(hash);
+                    }
+                } else if !src.contains(&hash) {
+                    remote += 1;
+                }
+                parent = Some(hash);
+                // Only stage a leading wave when this single observed chain can
+                // reach the readback cutoff within the available decode headroom.
+                if remote >= needed && stage.len() == MAX_BATCH {
+                    break;
+                }
+            }
+            if remote >= needed && !stage.is_empty() {
+                return stage;
+            }
+        }
+        Vec::new()
     }
 
     fn book(
@@ -230,12 +315,16 @@ impl State {
         {
             return None;
         }
+        let prompt = &prompt[..prompt.len().min(MAX_PREFIX_BLOCKS)];
+        if config.enable_moves && !config.stage_on_first_use {
+            self.remember_booking(prompt);
+        }
         let src = &self.pools[PREFILL].resident;
         let dst = &self.pools[DECODE].resident;
         // KVCR checks these external hashes against this request's actual engine keys.
         let mut parent = None;
         let mut fetch = Vec::new();
-        let mut uses_planned = false;
+        let mut eligible = self.planned.clone();
         for local_hash in prompt {
             let Some(&hash) = self.children.get(&(parent, *local_hash)) else {
                 break;
@@ -246,7 +335,7 @@ impl State {
                 }
                 fetch.push(hash);
             }
-            uses_planned |= self.planned.contains(&hash);
+            eligible.retain(|&candidate| candidate != hash);
             parent = Some(hash);
         }
         // Price an actual read against its remote blocks. A staging batch can serve
@@ -268,13 +357,9 @@ impl State {
                 .into(),
             ));
         }
-        if uses_planned || self.planned.is_empty() {
-            return None;
-        }
-        // Keep 25% of decode G2 available for the decode worker's own deposits.
-        let ceiling = config.decode_ceiling();
-        let batch = MAX_BATCH.min(ceiling.saturating_sub(dst.len()));
-        if batch == 0 {
+        if !config.enable_moves
+            || src.len() < config.prefill.capacity_blocks - config.prefill.capacity_blocks / 5
+        {
             return None;
         }
         if let Some((submitted, hashes)) = &self.pending
@@ -283,7 +368,20 @@ impl State {
         {
             return None;
         }
-        let hashes = self.planned[..self.planned.len().min(batch)].to_vec();
+        let hashes = if config.stage_on_first_use {
+            if eligible.len() != self.planned.len() {
+                return None;
+            }
+            eligible.truncate(config.decode_ceiling().saturating_sub(dst.len()));
+            eligible
+        } else if !eligible.is_empty() {
+            eligible
+        } else {
+            self.stage_reused_prefix(config, prompt)
+        };
+        if hashes.is_empty() {
+            return None;
+        }
         if let Some((_, old_hashes)) = self.pending.take() {
             for hash in old_hashes {
                 self.forget_if_unused(hash);

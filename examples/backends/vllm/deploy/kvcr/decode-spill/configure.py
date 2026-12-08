@@ -17,6 +17,8 @@ def configure(root: Path) -> None:
         if minimum < 0:
             raise ValueError("MIN_READBACK_TOKENS must be nonnegative")
         parameters["min_readback_tokens"] = minimum
+    if os.environ.get("MOVE_POLICY") == "pressure":
+        parameters["stage_on_first_use"] = True
     if os.environ.get("MOVE_POLICY") == "readback":
         parameters["enable_moves"] = False
     for index, role in enumerate(("prefill", "decode")):

@@ -45,15 +45,19 @@ done
 python3 "$here/configure.py" "$RUN_DIR"
 policy_args=()
 case "${MOVE_POLICY:-on}" in
-    on|readback) policy_args+=(--router-policy-config "$RUN_DIR/policy.json") ;;
+    on|pressure|readback) policy_args+=(--router-policy-config "$RUN_DIR/policy.json") ;;
     off) ;;
-    *) echo 'MOVE_POLICY must be on, readback or off' >&2; exit 2 ;;
+    *) echo 'MOVE_POLICY must be on, pressure, readback or off' >&2; exit 2 ;;
 esac
 GPU_MEM_ARGS=$(build_vllm_gpu_mem_args)
 read -ra mem_args <<< "$GPU_MEM_ARGS"
 print_launch_banner "KVCR prefill and decode (TP$TP_SIZE)" "$MODEL" "$DYN_HTTP_PORT" "Logs and configuration: $RUN_DIR"
 trap dynamo_exit_trap EXIT
 DYN_SYSTEM_PORT=$system_port python3 -m dynamo.frontend --router-mode kv "${policy_args[@]}" >"$RUN_DIR/frontend.log" 2>&1 &
+execution_args=()
+if [[ ${ENFORCE_EAGER:-1} == 1 ]]; then
+    execution_args+=(--enforce-eager)
+fi
 roles=(prefill decode)
 for i in 0 1; do
     role=${roles[i]}
@@ -64,12 +68,12 @@ for i in 0 1; do
         python3 -m dynamo.vllm --disaggregation-mode "$role" \
         --model "$MODEL" --tensor-parallel-size "$TP_SIZE" --dtype bfloat16 \
         --block-size "$BLOCK_SIZE" --enable-prefix-caching --disable-hybrid-kv-cache-manager \
-        --max-model-len "$MAX_MODEL_LEN" --enforce-eager "${mem_args[@]}" \
+        --max-model-len "$MAX_MODEL_LEN" "${execution_args[@]}" "${mem_args[@]}" \
         --kv-transfer-config "$(cat "$RUN_DIR/$role-transfer.json")" \
         --kv-events-config "$(cat "$RUN_DIR/$role-events.json")" >"$RUN_DIR/$role.log" 2>&1 &
 done
 # A completely idle decode worker publishes no event until it processes a block.
 # A one-shot local probe lets the observer establish sequence zero before spilling.
-DYN_SYSTEM_PORT=0 timeout 600 python3 "$here/worker_probe.py" >"$RUN_DIR/decode-primer.log" 2>&1
+DYN_SYSTEM_PORT=0 timeout "${STARTUP_TIMEOUT:-600}" python3 "$here/worker_probe.py" >"$RUN_DIR/decode-primer.log" 2>&1
 touch "$RUN_DIR/decode-ready"
 wait_any_exit

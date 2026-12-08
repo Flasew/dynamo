@@ -4,7 +4,9 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dynamo_kv_router::plugins::experimental::booking_hint::compute_block_hash_for_seq;
+use dynamo_kv_router::plugins::experimental::booking_hint::{
+    BookingHintCallback, KvHintAction, compute_block_hash_for_seq,
+};
 use dynamo_kv_router::plugins::request_classifier::{
     RequestClassifierContext, RouterPluginRegistry,
 };
@@ -24,8 +26,11 @@ fn managed(kind: &str, hashes: &[u64]) -> Value {
            "block_hashes": hashes})
 }
 
-#[test]
-fn booked_source_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() {
+fn setup(
+    capacities: [usize; 2],
+    stage_on_first_use: bool,
+    min_readback_tokens: usize,
+) -> ([zmq::Socket; 2], BookingHintCallback) {
     let ctx = zmq::Context::new();
     let sources = [0, 1].map(|_| {
         let s = ctx.socket(zmq::XPUB).unwrap();
@@ -36,11 +41,10 @@ fn booked_source_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() 
     let pool = |i: usize| {
         json!({
             "events": sources[i].get_last_endpoint().unwrap().unwrap(), "topic": "events",
-            "control": format!("tcp://pool-{i}:1234"), "capacity_blocks": if i == 0 {5} else {12}
+            "control": format!("tcp://pool-{i}:1234"), "capacity_blocks": capacities[i]
         })
     };
-    let config =
-        json!({"block_size": 16, "min_readback_tokens": 32, "prefill": pool(0), "decode": pool(1)});
+    let config = json!({"block_size": 16, "min_readback_tokens": min_readback_tokens, "stage_on_first_use": stage_on_first_use, "prefill": pool(0), "decode": pool(1)});
     let mut registry = RouterPluginRegistry::default();
     dynamo_router_policies::register(&mut registry).unwrap();
     let classifier = registered_classifier(
@@ -54,6 +58,12 @@ fn booked_source_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() 
     for publisher in &sources {
         assert_eq!(publisher.recv_bytes(0).unwrap(), b"\x01events");
     }
+    (sources, book)
+}
+
+#[test]
+fn pressure_only_control_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() {
+    let (sources, book) = setup([5, 12], true, 32);
     let prefill = "tcp://pool-0:1234";
     let decode = "tcp://pool-1:1234";
     let await_action = || {
@@ -146,4 +156,195 @@ fn booked_source_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() 
     // with a usable prefix even though the orphan sorts first by external hash.
     publish(&sources[0], 2, vec![managed("BlockRemoved", &[2]), orphan]);
     assert_eq!(await_action(), json!([3]));
+}
+
+fn prompt(blocks: &[u32]) -> Vec<u64> {
+    let tokens = blocks
+        .iter()
+        .flat_map(|&token| [token; 16])
+        .collect::<Vec<_>>();
+    compute_block_hash_for_seq(&tokens, 16, Default::default())
+        .into_iter()
+        .map(|h| h.0)
+        .collect()
+}
+
+fn await_hint(book: &BookingHintCallback, carrier: &[u64]) -> KvHintAction {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(action) = book("tcp://pool-0:1234", carrier) {
+            return action;
+        }
+        assert!(Instant::now() < deadline, "no hint for the booked prefill");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn default_cleans_duplicates_at_capacity_then_only_stages_an_observed_reused_prefix() {
+    let (s, book) = setup([5, 8], false, 32);
+    let prefill = "tcp://pool-0:1234";
+    publish(
+        &s[0],
+        0,
+        vec![
+            managed("BlockStored", &[1, 2, 3]),
+            managed("BlockStored", &[20, 21]),
+        ],
+    );
+    // Six blocks is the no-payload ceiling. #20 and #21 are a complete D chain.
+    publish(
+        &s[1],
+        0,
+        vec![
+            managed("BlockStored", &[20, 21]),
+            managed("BlockStored", &[70, 71, 72, 73]),
+        ],
+    );
+    let action = await_hint(&book, &[]);
+    assert_eq!(action.action_type, "kv.move");
+    assert_eq!(action.payload["block_hashes"], json!([20, 21]));
+    // Keep P pressured once its duplicate cleanup finishes. The zero-size
+    // placeholder has no known path and cannot be staged on its own.
+    let mut placeholder = managed("BlockStored", &[99]);
+    placeholder["block_size"] = json!(0);
+    placeholder["token_ids"] = json!([]);
+    publish(
+        &s[0],
+        1,
+        vec![managed("BlockRemoved", &[20, 21]), placeholder],
+    );
+    assert_eq!(
+        await_hint(&book, &prompt(&[20, 21])).action_type,
+        "kv.fetch"
+    );
+    publish(
+        &s[1],
+        1,
+        vec![
+            managed("BlockRemoved", &[70, 71, 72, 73]),
+            managed("BlockStored", &[80, 81]),
+        ],
+    );
+    assert_eq!(
+        await_hint(&book, &prompt(&[80, 81])).action_type,
+        "kv.fetch"
+    );
+    // Two payload slots are now free. A one-off, an identical retry, and one
+    // shared block (below the two-block minimum) do not justify a transfer.
+    let first = prompt(&[1, 2, 3, 4]);
+    assert!(book(prefill, &first).is_none());
+    assert!(book(prefill, &first).is_none());
+    assert!(book(prefill, &prompt(&[1, 8])).is_none());
+    assert!(book(prefill, &[]).is_none());
+    // A different booked suffix establishes reuse. Never evict the current
+    // carrier's prefix. An unrelated carrier can stage the first two blocks.
+    assert!(book(prefill, &prompt(&[1, 2, 3, 5])).is_none());
+    let action = await_hint(&book, &[]);
+    assert_eq!(action.action_type, "kv.move");
+    assert_eq!(action.payload["block_hashes"], json!([1, 2]));
+    publish(&s[1], 2, vec![managed("BlockStored", &[1, 2])]);
+    publish(&s[0], 2, vec![managed("BlockRemoved", &[1, 2])]);
+    let action = await_hint(&book, &first);
+    assert_eq!(action.action_type, "kv.fetch");
+    assert_eq!(action.payload["block_hashes"], json!([1, 2]));
+}
+
+#[test]
+fn extending_turn_cleans_a_live_duplicate_before_staging_another_reused_chain() {
+    let (s, book) = setup([8, 16], false, 32);
+    let prefill = "tcp://pool-0:1234";
+    publish(
+        &s[0],
+        0,
+        vec![
+            managed("BlockStored", &[1, 2]),
+            managed("BlockStored", &[40, 41]),
+        ],
+    );
+    let mut suffix = managed("BlockStored", &[99]);
+    suffix["parent_block_hash"] = json!(40);
+    publish(
+        &s[1],
+        0,
+        vec![
+            managed("BlockStored", &[20, 21]),
+            managed("BlockStored", &[80, 81]),
+            suffix.clone(),
+        ],
+    );
+    assert_eq!(
+        await_hint(&book, &prompt(&[80, 81])).action_type,
+        "kv.fetch"
+    );
+    // Learn A and see B before pressure starts. #99 is not reclaimable as a
+    // duplicate since D lacks its ancestor #40.
+    for blocks in [[1, 2, 3], [1, 2, 4], [40, 41, 42]] {
+        assert!(book(prefill, &prompt(&blocks)).is_none());
+    }
+    publish(&s[0], 1, vec![managed("BlockStored", &[20, 21]), suffix]);
+    let action = await_hint(&book, &prompt(&[40, 41, 43]));
+    assert_eq!(action.action_type, "kv.move");
+    assert_eq!(action.payload["block_hashes"], json!([20, 21]));
+    publish(
+        &s[0],
+        2,
+        vec![
+            managed("BlockRemoved", &[20, 21]),
+            managed("BlockStored", &[90, 91]),
+        ],
+    );
+    assert_eq!(
+        await_hint(&book, &prompt(&[20, 21])).action_type,
+        "kv.fetch"
+    );
+    // B's latest turn qualifies B again, but it can only carry A's move.
+    let action = await_hint(&book, &prompt(&[40, 41, 44]));
+    assert_eq!(action.action_type, "kv.move");
+    assert_eq!(action.payload["block_hashes"], json!([1, 2]));
+}
+
+#[test]
+fn a_multiwave_readback_needs_enough_headroom_for_the_whole_cutoff() {
+    let (s, book) = setup([12, 32], false, 160);
+    let chain: Vec<u64> = (1..=10).collect();
+    let sentinel: Vec<u64> = (50..60).collect();
+    publish(&s[0], 0, vec![managed("BlockStored", &chain)]);
+    publish(
+        &s[1],
+        0,
+        vec![
+            managed("BlockStored", &sentinel),
+            managed("BlockStored", &[60, 61, 62, 63, 64, 65]),
+        ],
+    );
+    assert_eq!(
+        await_hint(&book, &prompt(&(50..60).collect::<Vec<_>>())).action_type,
+        "kv.fetch"
+    );
+    let mut first: Vec<u32> = (1..=11).collect();
+    let prefill = "tcp://pool-0:1234";
+    assert!(book(prefill, &prompt(&first)).is_none());
+    first[10] = 12;
+    assert!(book(prefill, &prompt(&first)).is_none());
+    // Eight slots would hold the first wave, but the priced read needs ten.
+    assert!(book(prefill, &[]).is_none());
+    publish(&s[1], 1, vec![managed("BlockRemoved", &[64, 65])]);
+    assert_eq!(
+        await_hint(&book, &[]).payload["block_hashes"],
+        json!(&chain[..8])
+    );
+    publish(&s[1], 2, vec![managed("BlockStored", &chain[..8])]);
+    publish(
+        &s[0],
+        1,
+        vec![
+            managed("BlockRemoved", &chain[..8]),
+            managed("BlockStored", &[71, 72, 73, 74, 75, 76, 77, 78]),
+        ],
+    );
+    assert_eq!(
+        await_hint(&book, &[]).payload["block_hashes"],
+        json!([9, 10])
+    );
 }
