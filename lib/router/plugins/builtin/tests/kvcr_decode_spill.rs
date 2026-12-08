@@ -39,7 +39,8 @@ fn booked_source_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() 
             "control": format!("tcp://pool-{i}:1234"), "capacity_blocks": if i == 0 {5} else {12}
         })
     };
-    let config = json!({"block_size": 16, "prefill": pool(0), "decode": pool(1)});
+    let config =
+        json!({"block_size": 16, "min_readback_tokens": 32, "prefill": pool(0), "decode": pool(1)});
     let mut registry = RouterPluginRegistry::default();
     dynamo_router_policies::register(&mut registry).unwrap();
     let classifier = registered_classifier(
@@ -112,7 +113,6 @@ fn booked_source_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() 
         1,
         vec![copied, managed("BlockRemoved", &[13]), orphan.clone()],
     );
-    assert_eq!(await_action(), json!([2]));
     let tokens = [1, 2, 3, 4, 5]
         .into_iter()
         .flat_map(|token| [token; 16])
@@ -121,10 +121,24 @@ fn booked_source_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() 
         .into_iter()
         .map(|h| h.0)
         .collect();
-    let action = book(prefill, &local).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let action = loop {
+        if let Some(action) = book(prefill, &local) {
+            break action;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no readback after move completion"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
     assert_eq!(action.action_type, "kv.fetch");
     assert_eq!(action.payload["source_control_endpoint"], decode);
     assert_eq!(action.payload["block_hashes"], json!([1, 4]));
+    // Only one of these three matched blocks is remote. Below the 32-token cutoff,
+    // the carrier must neither fetch #1 nor move its own #2. An unrelated one can move it.
+    assert!(book(prefill, &local[..3]).is_none());
+    assert_eq!(await_action(), json!([2]));
     // Repeated tokens without their original parents do not identify the same block.
     assert!(book(prefill, &local[1..]).is_none());
 

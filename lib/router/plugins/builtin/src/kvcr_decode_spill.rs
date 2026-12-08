@@ -38,6 +38,8 @@ struct Config {
     prefill: Pool,
     decode: Pool,
     block_size: usize,
+    #[serde(default)]
+    min_readback_tokens: usize,
     #[serde(default = "default_enable_moves")]
     enable_moves: bool,
 }
@@ -247,7 +249,11 @@ impl State {
             uses_planned |= self.planned.contains(&hash);
             parent = Some(hash);
         }
-        if !fetch.is_empty() {
+        // Price an actual read against its remote blocks. A staging batch can serve
+        // several future prefix lengths, so it cannot determine this cutoff.
+        if !fetch.is_empty()
+            && fetch.len().saturating_mul(config.block_size) >= config.min_readback_tokens
+        {
             tracing::debug!(%source, decode = %config.decode.control, blocks = fetch.len(), "fetching prefill prefix from decode");
             return Some(KvHintAction::unnumbered(
                 "kv.fetch",

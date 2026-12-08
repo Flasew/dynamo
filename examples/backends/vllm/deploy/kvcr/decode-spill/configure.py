@@ -12,6 +12,11 @@ def configure(root: Path) -> None:
     base_port = int(os.environ["PORT_BASE"])
     block_size = int(os.environ["BLOCK_SIZE"])
     parameters = {"block_size": block_size}
+    if "MIN_READBACK_TOKENS" in os.environ:
+        minimum = int(os.environ["MIN_READBACK_TOKENS"])
+        if minimum < 0:
+            raise ValueError("MIN_READBACK_TOKENS must be nonnegative")
+        parameters["min_readback_tokens"] = minimum
     if os.environ.get("MOVE_POLICY") == "readback":
         parameters["enable_moves"] = False
     for index, role in enumerate(("prefill", "decode")):
