@@ -7,6 +7,8 @@ SPDX-License-Identifier: Apache-2.0
 
 The decision is whether to recompute a prefix on prefill or read it back from the paired decode worker. A prefix that is already in the prefill engine's cache takes its ordinary local path. This model concerns a serial request with a confirmed external copy. Under concurrency, queue length, link sharing and opportunity cost can change which path wins.
 
+The saturated AgentX experiment measures useful prefix work, host-tier read amplification and the gap to a finite-staging ceiling with both TP2 groups serving. [Loaded trace measurements](AGENTX.md)
+
 ## Measured crossover at TP2
 
 The independent calibration selected **recompute** for both held-out workloads. Qwen had no fitted crossover in the measured range. Llama crossed at **2,816 remote tokens**. The 2,048-token Llama case was close enough that leaving out one calibration repetition could change the choice.

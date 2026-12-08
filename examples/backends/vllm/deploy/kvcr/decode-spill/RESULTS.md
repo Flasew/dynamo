@@ -7,6 +7,8 @@ SPDX-License-Identifier: Apache-2.0
 
 Tests ran on a single eight-GPU A100-SXM4-80GB host. Each prefill and decode group used the same TP width, model and KV geometry. KVCR came from commit `8839674b25`, with stock vLLM 0.34.0 and NIXL 1.5.2. All routed move and fetch hints traveled on inference requests.
 
+The isolated placement controls used the original pressure-only selection. Set `MOVE_POLICY=pressure` on a fresh deployment of the current branch to reproduce them. The normal serving policy and the loaded trace results are described in [AGENTX.md](AGENTX.md).
+
 ## Spare decode under normal HTTP traffic
 
 Each deployment has one prefill worker (P), one spare decode worker (D0), and a separate decode worker serving every measured HTTP request (D1). The benchmark pins seed, carrier and resumed requests to D1 and checks each response's actual worker ID. D0 receives a startup probe and stays out of the inference path. Each cell below shows readback only → move plus readback. Both arms can recover any matching history that D0 already has. TTFT starts when the client submits the request.

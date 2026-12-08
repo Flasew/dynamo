@@ -1,0 +1,144 @@
+{
+  "status": "incomplete pair; no matched-workload wall-time or throughput comparison",
+  "manifest_sha256": "a33faa98bb5f14d579e1d0c31b52b3b7924d52cf1e6f4050ff0f219223793129",
+  "planned": 217,
+  "matched_successful": 210,
+  "successful_only": {
+    "control": {
+      "requests": 210,
+      "input_tokens": 8573440,
+      "output_tokens": 122667,
+      "cached_tokens": 88576,
+      "dense_prompt_FLOPs": 236350389757149184,
+      "TTFT_ms": {
+        "p50": 86984.24322344363,
+        "p90": 100026.63907594979,
+        "p99": 105411.79447434843
+      }
+    },
+    "policy": {
+      "requests": 210,
+      "input_tokens": 8573440,
+      "output_tokens": 122667,
+      "cached_tokens": 402688,
+      "dense_prompt_FLOPs": 228637662842454016,
+      "TTFT_ms": {
+        "p50": 79943.04666295648,
+        "p90": 98180.37211894989,
+        "p99": 222139.38578031957
+      }
+    }
+  },
+  "whole_interval_counters": {
+    "control": {
+      "all_received_requests": 217,
+      "successful_requests": 217,
+      "transfers_and_prompt": {
+        "P_computed_prompt_tokens": 8786368,
+        "P_external_prompt_tokens": 0,
+        "P_native_prompt_tokens": 88576,
+        "restore_D0_to_P_source_blocks": 0,
+        "restore_D0_to_P_source_bytes": 0,
+        "restore_P_remote_deliver_blocks": 0,
+        "spill_D0_remote_fetch_blocks": 0,
+        "spill_P_to_D0_source_blocks": 0,
+        "spill_P_to_D0_source_bytes": 0
+      },
+      "native_transfer_service": {
+        "prefill": {
+          "raw_intervals_match_independent_counters": true,
+          "remote_delivery_window_overlap": {},
+          "source_transfer_sum_s": 0,
+          "receiver_successful_sum_s": 0,
+          "receiver_partial_sum_s": 0,
+          "source_transfer_GBps": null,
+          "receiver_GBps": null
+        },
+        "decode": {
+          "raw_intervals_match_independent_counters": true,
+          "remote_delivery_window_overlap": {},
+          "source_transfer_sum_s": 0,
+          "receiver_successful_sum_s": 0,
+          "receiver_partial_sum_s": 0,
+          "source_transfer_GBps": null,
+          "receiver_GBps": null
+        }
+      },
+      "hints": {
+        "root_reachable_duplicate_key_occurrences": 0,
+        "root_reachable_duplicate_unique_keys": 0,
+        "distinct_hashes": 0
+      }
+    },
+    "policy": {
+      "all_received_requests": 217,
+      "successful_requests": 210,
+      "transfers_and_prompt": {
+        "P_computed_prompt_tokens": 8204800,
+        "P_external_prompt_tokens": 66560,
+        "P_native_prompt_tokens": 463360,
+        "restore_D0_to_P_source_blocks": 412,
+        "restore_D0_to_P_source_bytes": 13824425984,
+        "restore_P_remote_deliver_blocks": 412,
+        "spill_D0_remote_fetch_blocks": 391,
+        "spill_P_to_D0_source_blocks": 455,
+        "spill_P_to_D0_source_bytes": 15267266560
+      },
+      "native_transfer_service": {
+        "prefill": {
+          "raw_intervals_match_independent_counters": true,
+          "remote_delivery_window_overlap": {
+            "remote_delivery_windows": 10,
+            "remote_windows_without_any_GPU_load": 6,
+            "remote_blocks_in_windows_without_GPU_load": 144
+          },
+          "source_transfer_sum_s": 5.1766239999999994,
+          "receiver_successful_sum_s": 4.11412544734776,
+          "receiver_partial_sum_s": 0,
+          "source_transfer_GBps": 2.949270907062209,
+          "receiver_GBps": 3.360234431575767
+        },
+        "decode": {
+          "raw_intervals_match_independent_counters": true,
+          "remote_delivery_window_overlap": {},
+          "source_transfer_sum_s": 2.759028,
+          "receiver_successful_sum_s": 11.26285227946937,
+          "receiver_partial_sum_s": 0.571520384401083,
+          "source_transfer_GBps": 5.010614601954021,
+          "receiver_GBps": 1.1086166782675198
+        }
+      },
+      "hints": {
+        "hints": 82,
+        "P_only": 656,
+        "root_reachable_duplicate_key_occurrences": 0,
+        "root_reachable_duplicate_unique_keys": 0,
+        "distinct_hashes": 516
+      }
+    }
+  },
+  "policy_last_success_s": 685.7320887651294,
+  "policy_observation_ended_s": 866.1022393647581,
+  "post_last_success_D_zero_running_nonzero_waiting_sample_span_s": 178.66094970703125,
+  "at_controlled_stop": {
+    "recorded_unix_s": 1796701833.8846247,
+    "completed_before_stop": 210,
+    "planned": 217,
+    "successful_before_stop": 210,
+    "last_completion_s": 685.7320887651294,
+    "observed_seconds_since_last_completion": 180.18385485745966,
+    "worker_gauges": {
+      "prefill": {
+        "num_requests_running": 0.0,
+        "num_requests_waiting": 0.0,
+        "kv_cache_usage_perc": 0.20579615760338654
+      },
+      "decode": {
+        "num_requests_running": 0.0,
+        "num_requests_waiting": 4.0,
+        "kv_cache_usage_perc": 0.0
+      }
+    },
+    "reason": "No completed requests; decode queued secondary lookups while the NIXL handoff was ready. A later offload child kept returning pending."
+  }
+}
