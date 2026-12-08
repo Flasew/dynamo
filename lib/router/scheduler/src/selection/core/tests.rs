@@ -4925,7 +4925,7 @@ mod hint_policies {
         struct Classifier;
         impl dynamo_admission::RequestClassifier for Classifier {
             fn booking_hint_callback(&self) -> Option<dynamo_admission::BookingHintCallback> {
-                Some(Arc::new(|endpoint| {
+                Some(Arc::new(|endpoint, _| {
                     (endpoint == "tcp://worker-2:9000")
                         .then(|| KvHintAction::unnumbered("kv.move", "1.0", Default::default()))
                 }))

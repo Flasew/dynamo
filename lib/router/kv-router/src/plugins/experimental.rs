@@ -22,6 +22,7 @@ pub mod dispatch_gate {
 /// A request classifier's optional action for a selected source rank.
 pub mod booking_hint {
     pub use dynamo_admission::BookingHintCallback;
+    pub use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
     pub use dynamo_kv_hints::KvHintAction;
 }
 

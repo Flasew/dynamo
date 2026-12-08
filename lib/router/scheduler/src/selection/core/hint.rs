@@ -12,6 +12,7 @@ pub(super) struct BookingHint<'a> {
     pub(super) request_id: &'a str,
     pub(super) worker: WorkerWithDpRank,
     pub(super) isl_tokens: usize,
+    pub(super) admission_hashes: &'a [u64],
     pub(super) session_context: Option<&'a SessionContext>,
     /// The booked worker's best copy source, when selection found one. When the partition's
     /// selection commits copies, this is the selected worker's offer, and the booking commits to
@@ -116,8 +117,18 @@ pub(super) fn booking_hint(
             .as_ref()
             .is_none_or(|h| h.actions.len() < dynamo_kv_hints::MAX_KV_HINT_ACTIONS)
     {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&endpoint))) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            callback(&endpoint, booking.admission_hashes)
+        })) {
             Ok(Some(action)) => {
+                // KVCR accepts a single remote source per request. An existing
+                // fetch keeps priority; request-independent moves can coexist.
+                let fetch = |a: &dynamo_kv_hints::KvHintAction| {
+                    matches!(a.action_type.as_str(), "kv.fetch" | "kv.evict_on_fetch")
+                };
+                if fetch(&action) && hint.as_ref().is_some_and(|h| h.actions.iter().any(fetch)) {
+                    return Ok(hint);
+                }
                 hint.get_or_insert_with(|| KvHint::for_request(booking.request_id))
                     .append_numbered(vec![action])
                     .expect("one free action slot checked above");

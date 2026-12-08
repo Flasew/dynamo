@@ -281,10 +281,11 @@ pub enum ClassifyEvent {
 }
 
 /// An optional action carried on a booked request to its selected rank. The argument
-/// is that rank's advertised KV transfer endpoint. Read only local state and return
+/// is that rank's advertised KV transfer endpoint. The slice contains the canonical local
+/// token hashes for a plain text prefix (empty when unavailable). Read only local state and return
 /// promptly. Returning an action does not confirm its delivery or completion.
 pub type BookingHintCallback =
-    Arc<dyn Fn(&str) -> Option<dynamo_kv_hints::KvHintAction> + Send + Sync>;
+    Arc<dyn Fn(&str, &[u64]) -> Option<dynamo_kv_hints::KvHintAction> + Send + Sync>;
 
 /// User-provided request classifier.
 ///

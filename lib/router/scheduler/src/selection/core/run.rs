@@ -441,6 +441,24 @@ impl SelectionCore {
         let booked_sequence_hashes =
             matches!(admission, SelectionAdmission::Book { .. }).then(|| sequence_hashes.clone());
         let returned_routing_hashes = return_routing_hashes.then(|| block_hashes.clone());
+        // Booking advice can match only the plain text identity understood by the
+        // spill policy. Bound the retained prefix, including when a booking replays.
+        let admission_hashes = if allow_cache_credit
+            && (book || cached_inputs.is_some())
+            && entry.scheduler.booking_hint_callback().is_some()
+            && prompt.token_ids.is_some()
+            && prompt.block_hashes.is_none()
+            && prompt.sequence_hashes.is_none()
+            && prompt.mm_routing_info.is_none()
+            && prompt.block_mm_infos.is_none()
+            && prompt.lora_name.is_none_or(str::is_empty)
+            && prompt.cache_namespace.is_none_or(str::is_empty)
+            && !prompt.is_eagle.unwrap_or(entry.is_eagle)
+        {
+            block_hashes.iter().take(512).map(|hash| hash.0).collect()
+        } else {
+            Vec::new()
+        };
         let schedule_request = ScheduleRequest {
             mode,
             token_seq: track_active_blocks.then_some(sequence_hashes),
@@ -530,6 +548,7 @@ impl SelectionCore {
                     request_id: admission.request_id().unwrap_or_default(),
                     worker: response.best_worker,
                     isl_tokens,
+                    admission_hashes: &admission_hashes,
                     session_context: hint_session_context.as_ref(),
                     kv_copy_source: response.kv_copy_source,
                     kv_transfer_candidates: response.kv_transfer_candidates.as_ref(),
@@ -585,6 +604,7 @@ impl SelectionCore {
                     expected_output_tokens,
                     track_prefill_tokens,
                     routing_hashes,
+                    admission_hashes,
                     session_id,
                     session_context,
                     // The replayed booking must send the copy this selection committed to.

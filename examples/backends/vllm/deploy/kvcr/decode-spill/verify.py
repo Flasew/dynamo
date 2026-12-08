@@ -15,31 +15,7 @@ from urllib.request import Request, urlopen
 
 import msgspec
 import zmq
-from dynamo.common.backend.health_check import HEALTH_CHECK_KEY
-from dynamo.runtime import DistributedRuntime
-
-
-async def seed_prefill(tokens):
-    # A local canary uses real prefill and offload, and skips the NIXL handoff.
-    runtime = DistributedRuntime(
-        asyncio.get_running_loop(), "file", "tcp", event_plane="zmq"
-    )
-    try:
-        client = await runtime.endpoint("dynamo.prefill.generate").client()
-        await client.wait_for_instances()
-        (worker,) = client.instance_ids()
-        request = {
-            HEALTH_CHECK_KEY: True,
-            "token_ids": tokens,
-            "sampling_options": {"temperature": 0},
-            "stop_conditions": {"max_tokens": 1},
-        }
-        stream = await client.direct(request, worker, annotated=False)
-        if not any([reply.get("token_ids") async for reply in stream]):
-            raise RuntimeError("prefill seed produced no token")
-        return worker
-    finally:
-        runtime.shutdown()
+from worker_probe import probe_worker
 
 
 def completion(url, model, tokens):
@@ -76,8 +52,11 @@ def verify(args):
         model = json.load(response)["data"][0]["id"]
     size = cfg["block_size"]
     slots = cfg["prefill"]["capacity_blocks"]
-    # Fill to the policy's 80% high-water mark, leaving room for control traffic.
-    blocks = slots - slots // 5
+    # Reserve a whole move batch for a contiguous, prefill-only prefix. Normal
+    # P/D traffic fills the rest of the 80% high-water mark on both workers.
+    threshold = slots - slots // 5
+    blocks = min(8, threshold)
+    shared_blocks = max(1, threshold - blocks)
     rng = random.Random(args.seed)
     prompt = [rng.randrange(1000, 3000) for _ in range(blocks * size + 1)]
     prompt_blocks = {tuple(prompt[i : i + size]) for i in range(0, blocks * size, size)}
@@ -139,11 +118,22 @@ def verify(args):
                     moves.extend(json.loads(re.search(r"hashes=(\[[^\]]+\])", line)[1]))
 
         time.sleep(0.5)  # Connect the two SUB sockets before seeding.
-        # Initialize both event streams with one complete block under normal P/D serving.
-        completion(args.url, model, [101] * (size + 1))
-        worker = asyncio.run(
-            asyncio.wait_for(seed_prefill(prompt), timeout=args.timeout)
+        completion(args.url, model, [101] * (shared_blocks * size + 1))
+        # vLLM can publish managed stores on the next scheduler step. Wait for
+        # both observed inventories before adding source-only blocks to the pool.
+        deadline = time.monotonic() + args.timeout
+        while len(resident["prefill"] & resident["decode"]) < shared_blocks:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("shared seed did not reach both managed pools")
+            completion(args.url, model, [101, 202, 303])
+            drain(200)
+        worker, cold_output, cold_cached = asyncio.run(
+            asyncio.wait_for(probe_worker("prefill", prompt), timeout=args.timeout)
         )
+        if cold_cached != 0:
+            raise RuntimeError(
+                f"prefill seed was expected to be cold, got {cold_cached}"
+            )
         deadline = time.monotonic() + args.timeout
         while (
             len(seed_hashes & resident["prefill"]) < blocks
@@ -173,7 +163,22 @@ def verify(args):
             verified = (unique & set(moves) & removed & resident["decode"]) - resident[
                 "prefill"
             ]
-            if verified:
+            if verified == unique and set(moves) == unique:
+                decode, warm_output, warm_cached = asyncio.run(
+                    asyncio.wait_for(
+                        probe_worker("backend", prompt), timeout=args.timeout
+                    )
+                )
+                if (
+                    decode != roles_used["decode_worker_id"]
+                    or warm_cached != blocks * size
+                    or cold_output != warm_output
+                ):
+                    raise RuntimeError(
+                        f"decode readback: worker={decode}, reused={warm_cached}, "
+                        f"output={warm_output}; expected {blocks * size} reused tokens "
+                        f"and the cold prefill output {cold_output}"
+                    )
                 print(
                     json.dumps(
                         {
@@ -184,6 +189,9 @@ def verify(args):
                             "policy_hashes": moves,
                             "moved_hashes": sorted(verified),
                             "carrier_usage": reply["usage"],
+                            "cold_prefill_output": cold_output,
+                            "decode_output": warm_output,
+                            "decode_cached_tokens": warm_cached,
                         }
                     )
                 )

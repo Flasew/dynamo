@@ -417,6 +417,7 @@ impl SelectionCore {
                     request_id: &selection_id,
                     worker,
                     isl_tokens: pending.isl_tokens,
+                    admission_hashes: &pending.admission_hashes,
                     session_context: pending.session_context.as_ref(),
                     kv_copy_source: pending.kv_copy.as_ref().map(|kv_copy| kv_copy.copy),
                     kv_transfer_candidates: pending

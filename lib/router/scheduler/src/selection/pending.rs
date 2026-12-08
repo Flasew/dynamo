@@ -61,6 +61,7 @@ pub(super) struct PendingSelection {
     /// Public block hashes retained only when the partition indexer records
     /// routing decisions, so the replayed booking can be recorded too.
     pub routing_hashes: Option<Vec<LocalBlockHash>>,
+    pub admission_hashes: Vec<u64>,
     /// The session the selection steered by, bound when the booking replays.
     pub session_id: Option<String>,
     /// The request's agent session, kept only for a partition with hint policies, which read it
@@ -107,6 +108,7 @@ type CacheKey = (RoutingPartitionId, String);
 /// including the agent headers the entry keeps alive past the request.
 fn entry_bytes(key: &CacheKey, selection: &PendingSelection) -> usize {
     selection.sequence_hashes.len() * std::mem::size_of::<SequenceHash>()
+        + selection.admission_hashes.len() * std::mem::size_of::<u64>()
         + selection.routing_hashes.as_ref().map_or(0, |hashes| {
             hashes.len() * std::mem::size_of::<LocalBlockHash>()
         })
@@ -320,6 +322,7 @@ mod tests {
             expected_output_tokens: Some(16),
             track_prefill_tokens: true,
             routing_hashes: None,
+            admission_hashes: vec![],
             session_id: None,
             session_context: None,
             kv_copy: None,

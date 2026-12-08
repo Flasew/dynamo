@@ -4,6 +4,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dynamo_kv_router::plugins::experimental::booking_hint::compute_block_hash_for_seq;
 use dynamo_kv_router::plugins::request_classifier::{
     RequestClassifierContext, RouterPluginRegistry,
 };
@@ -19,7 +20,7 @@ fn publish(socket: &zmq::Socket, seq: u64, events: Vec<Value>) {
 
 fn managed(kind: &str, hashes: &[u64]) -> Value {
     json!({"type": kind, "medium": "CPU", "ownership": "kvcr", "group_idx": 0,
-           "kv_cache_spec_kind": "full_attention", "block_size": 16, "token_ids": [],
+           "kv_cache_spec_kind": "full_attention", "block_size": 16, "token_ids": hashes.iter().flat_map(|h| [*h as u32; 16]).collect::<Vec<_>>(),
            "block_hashes": hashes})
 }
 
@@ -57,8 +58,8 @@ fn booked_source_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() 
     let await_action = || {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            assert!(book(decode).is_none());
-            if let Some(action) = book(prefill) {
+            assert!(book(decode, &[]).is_none());
+            if let Some(action) = book(prefill, &[]) {
                 assert_eq!(action.action_type, "kv.move");
                 assert_eq!(action.action_version, "1.0");
                 assert_eq!(action.payload["destination_control_endpoint"], decode);
@@ -81,7 +82,7 @@ fn booked_source_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() 
         0,
         vec![managed("BlockStored", &[1, 2, 3, 4]), framework, gpu],
     );
-    assert!(book(prefill).is_none()); // no decode observations yet
+    assert!(book(prefill, &[]).is_none()); // no decode observations yet
     publish(
         &sources[1],
         0,
@@ -89,16 +90,46 @@ fn booked_source_moves_unique_then_duplicate_g2_blocks_within_decode_headroom() 
     );
     // Two slots below the 75% ceiling. Transfer #4, then reclaim duplicate #1.
     assert_eq!(await_action(), json!([4, 1]));
-    assert!(book(prefill).is_none());
+    assert!(book(prefill, &[]).is_none());
     // Both halves complete. Confirm that a duplicate-only move also frees prefill.
     publish(
         &sources[0],
         1,
-        vec![
-            managed("BlockRemoved", &[4, 1]),
-            managed("BlockStored", &[10, 11]),
-        ],
+        vec![managed("BlockRemoved", &[4, 1]), {
+            let mut suffix = managed("BlockStored", &[10, 11]);
+            suffix["parent_block_hash"] = json!(3);
+            suffix
+        }],
     );
-    publish(&sources[1], 1, vec![managed("BlockStored", &[4])]);
+    let mut copied = managed("BlockStored", &[4]);
+    // The receiving tier may only report the external hash, without token metadata.
+    copied["token_ids"] = json!([]);
+    copied["block_size"] = json!(0);
+    let mut orphan = managed("BlockStored", &[0]);
+    orphan["parent_block_hash"] = json!(99);
+    publish(
+        &sources[1],
+        1,
+        vec![copied, managed("BlockRemoved", &[13]), orphan.clone()],
+    );
     assert_eq!(await_action(), json!([2]));
+    let tokens = [1, 2, 3, 4, 5]
+        .into_iter()
+        .flat_map(|token| [token; 16])
+        .collect::<Vec<_>>();
+    let local: Vec<_> = compute_block_hash_for_seq(&tokens, 16, Default::default())
+        .into_iter()
+        .map(|h| h.0)
+        .collect();
+    let action = book(prefill, &local).unwrap();
+    assert_eq!(action.action_type, "kv.fetch");
+    assert_eq!(action.payload["source_control_endpoint"], decode);
+    assert_eq!(action.payload["block_hashes"], json!([1, 4]));
+    // Repeated tokens without their original parents do not identify the same block.
+    assert!(book(prefill, &local[1..]).is_none());
+
+    // Both pools hold #0, but neither holds its parent. Reclaim a duplicate
+    // with a usable prefix even though the orphan sorts first by external hash.
+    publish(&sources[0], 2, vec![managed("BlockRemoved", &[2]), orphan]);
+    assert_eq!(await_action(), json!([3]));
 }

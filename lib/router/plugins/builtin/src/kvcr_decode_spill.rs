@@ -3,12 +3,14 @@
 
 //! Spill process-local prefill G2 into a compatible decode pool on booked prefill requests.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use dynamo_kv_router::plugins::experimental::booking_hint::{BookingHintCallback, KvHintAction};
+use dynamo_kv_router::plugins::experimental::booking_hint::{
+    BookingHintCallback, KvHintAction, compute_block_hash_for_seq,
+};
 use dynamo_kv_router::plugins::experimental::kvcr_inventory::{
     KvCacheSpecKind, KvEventOwnership, Locality, RawKvEvent, decode_event_batch,
 };
@@ -36,6 +38,18 @@ struct Config {
     prefill: Pool,
     decode: Pool,
     block_size: usize,
+    #[serde(default = "default_enable_moves")]
+    enable_moves: bool,
+}
+
+impl Config {
+    fn decode_ceiling(&self) -> usize {
+        self.decode.capacity_blocks - self.decode.capacity_blocks.div_ceil(4)
+    }
+}
+
+fn default_enable_moves() -> bool {
+    true
 }
 
 #[derive(Default)]
@@ -49,7 +63,11 @@ struct State {
     pools: [Inventory; 2],
     failed: bool,
     pending: Option<(Instant, Vec<u64>)>,
-    prefill_only: BTreeSet<u64>,
+    // Keep the token-to-engine hash translation while either pool (or a move)
+    // owns the block. Identical token blocks under different parents are distinct.
+    children: BTreeMap<(Option<u64>, u64), u64>,
+    edges: BTreeMap<u64, (Option<u64>, u64)>,
+    planned: Vec<u64>,
 }
 
 impl State {
@@ -58,34 +76,70 @@ impl State {
         role: usize,
         event: RawKvEvent,
         block_size: usize,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         if event.ownership() != Ok(KvEventOwnership::Kvcr) {
             // An unscoped clear may affect either ownership domain.
             if matches!(event, RawKvEvent::AllBlocksCleared { ownership: None }) {
                 return Err("unscoped cache reset");
             }
-            return Ok(());
+            return Ok(false);
         }
         if matches!(event, RawKvEvent::AllBlocksCleared { .. }) {
-            self.pools[role].resident.clear();
-            self.prefill_only.clone_from(&self.pools[PREFILL].resident);
-            return Ok(());
+            let removed = std::mem::take(&mut self.pools[role].resident);
+            for hash in removed {
+                self.forget_if_unused(hash);
+            }
+            return Ok(true);
         }
         if !matches!(event.locality(), None | Some(Locality::Local))
             || !matches!(event.medium(), Some("CPU" | "CPU_PINNED"))
         {
-            return Ok(());
+            return Ok(false);
         }
         let (hashes, store) = match event {
             RawKvEvent::BlockStored {
                 group_idx: Some(0),
                 kv_cache_spec_kind: Some(KvCacheSpecKind::FullAttention),
                 block_hashes,
+                parent_block_hash,
+                token_ids,
+                lora_name,
+                cache_namespace,
+                block_mm_infos,
+                is_eagle,
                 block_size: observed,
                 ..
             } if observed == block_size || observed == 0 => {
                 // A remote fill may only have the external hash (size-zero placeholder).
                 // It still occupies a managed slot and KVCR resolves moves by that hash.
+                if observed == block_size
+                    && token_ids.len() / block_size == block_hashes.len()
+                    && token_ids.len().is_multiple_of(block_size)
+                    && lora_name.as_deref().is_none_or(str::is_empty)
+                    && cache_namespace.as_deref().is_none_or(str::is_empty)
+                    && block_mm_infos.is_none()
+                    && !is_eagle.unwrap_or(false)
+                {
+                    let local = compute_block_hash_for_seq(
+                        &token_ids,
+                        block_size as u32,
+                        Default::default(),
+                    );
+                    let mut parent = parent_block_hash.map(|hash| hash.into_u64());
+                    for (local, external) in local.iter().zip(&block_hashes) {
+                        let hash = external.into_u64();
+                        let edge = (parent, local.0);
+                        if self
+                            .children
+                            .insert(edge, hash)
+                            .is_some_and(|old| old != hash)
+                            || self.edges.insert(hash, edge).is_some_and(|old| old != edge)
+                        {
+                            return Err("ambiguous managed block ancestry");
+                        }
+                        parent = Some(hash);
+                    }
+                }
                 (block_hashes, true)
             }
             RawKvEvent::BlockRemoved {
@@ -102,18 +156,72 @@ impl State {
             } else {
                 resident.remove(&hash);
             }
-            if self.pools[PREFILL].resident.contains(&hash)
-                && !self.pools[DECODE].resident.contains(&hash)
-            {
-                self.prefill_only.insert(hash);
-            } else {
-                self.prefill_only.remove(&hash);
+            if !store {
+                self.forget_if_unused(hash);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn book(&mut self, config: &Config, source: &str, now: Instant) -> Option<KvHintAction> {
+    fn forget_if_unused(&mut self, hash: u64) {
+        if self.pools.iter().all(|p| !p.resident.contains(&hash))
+            && !self
+                .pending
+                .as_ref()
+                .is_some_and(|(_, hashes)| hashes.contains(&hash))
+            && let Some(edge) = self.edges.remove(&hash)
+        {
+            self.children.remove(&edge);
+        }
+    }
+
+    // Walk root-first on the event-reader thread. A carrier can use any leading
+    // part of the planned batch while keeping its ancestors available at decode.
+    fn plan(&mut self, config: &Config) {
+        self.planned.clear();
+        let src = &self.pools[PREFILL].resident;
+        let dst = &self.pools[DECODE].resident;
+        if !config.enable_moves
+            || dst.len() >= config.decode_ceiling()
+            || src.len() < config.prefill.capacity_blocks - config.prefill.capacity_blocks / 5
+        {
+            return;
+        }
+        let children = |parent| {
+            self.children
+                .range((parent, 0)..=(parent, u64::MAX))
+                .rev()
+                .map(|(_, &hash)| hash)
+        };
+        let mut stack: Vec<_> = children(None).collect();
+        let mut duplicates = Vec::new();
+        while let Some(hash) = stack.pop() {
+            if dst.contains(&hash) {
+                if src.contains(&hash) && duplicates.len() < MAX_BATCH {
+                    duplicates.push(hash);
+                }
+            } else {
+                if !src.contains(&hash) {
+                    continue;
+                }
+                self.planned.push(hash);
+                if self.planned.len() == MAX_BATCH {
+                    return;
+                }
+            }
+            stack.extend(children(Some(hash)));
+        }
+        let remaining = MAX_BATCH - self.planned.len();
+        self.planned.extend(duplicates.into_iter().take(remaining));
+    }
+
+    fn book(
+        &mut self,
+        config: &Config,
+        source: &str,
+        prompt: &[u64],
+        now: Instant,
+    ) -> Option<KvHintAction> {
         if self.failed
             || source != config.prefill.control
             || self.pools.iter().any(|p| p.next_seq == 0)
@@ -122,11 +230,45 @@ impl State {
         }
         let src = &self.pools[PREFILL].resident;
         let dst = &self.pools[DECODE].resident;
-        let high_water = config.prefill.capacity_blocks - config.prefill.capacity_blocks / 5;
+        // KVCR checks these external hashes against this request's actual engine keys.
+        let mut parent = None;
+        let mut fetch = Vec::new();
+        let mut uses_planned = false;
+        for local_hash in prompt {
+            let Some(&hash) = self.children.get(&(parent, *local_hash)) else {
+                break;
+            };
+            if !src.contains(&hash) {
+                if !dst.contains(&hash) {
+                    break;
+                }
+                fetch.push(hash);
+            }
+            uses_planned |= self.planned.contains(&hash);
+            parent = Some(hash);
+        }
+        if !fetch.is_empty() {
+            tracing::debug!(%source, decode = %config.decode.control, blocks = fetch.len(), "fetching prefill prefix from decode");
+            return Some(KvHintAction::unnumbered(
+                "kv.fetch",
+                "1.0",
+                [
+                    ("block_hashes".into(), serde_json::json!(fetch)),
+                    (
+                        "source_control_endpoint".into(),
+                        serde_json::json!(config.decode.control),
+                    ),
+                ]
+                .into(),
+            ));
+        }
+        if uses_planned || self.planned.is_empty() {
+            return None;
+        }
         // Keep 25% of decode G2 available for the decode worker's own deposits.
-        let ceiling = config.decode.capacity_blocks - config.decode.capacity_blocks.div_ceil(4);
+        let ceiling = config.decode_ceiling();
         let batch = MAX_BATCH.min(ceiling.saturating_sub(dst.len()));
-        if src.len() < high_water || batch == 0 {
+        if batch == 0 {
             return None;
         }
         if let Some((submitted, hashes)) = &self.pending
@@ -135,21 +277,14 @@ impl State {
         {
             return None;
         }
-        // Prefer a transfer that expands decode residency. When decode already has the
-        // prompt (typical after normal disaggregated serving), a move still frees prefill G2.
-        // The duplicate scan is reached only when fewer than one batch are source-only.
-        let hashes: Vec<_> = self
-            .prefill_only
-            .iter()
-            .chain(src.iter().filter(|hash| dst.contains(*hash)))
-            .take(batch)
-            .copied()
-            .collect();
-        if hashes.is_empty() {
-            return None;
+        let hashes = self.planned[..self.planned.len().min(batch)].to_vec();
+        if let Some((_, old_hashes)) = self.pending.take() {
+            for hash in old_hashes {
+                self.forget_if_unused(hash);
+            }
         }
-        tracing::info!(source, destination = %config.decode.control, prefill_resident = src.len(),
-            decode_resident = dst.len(), blocks = hashes.len(), ?hashes, "piggybacking kv.move");
+        tracing::info!(source, destination = %config.decode.control, prefill_resident = self.pools[PREFILL].resident.len(),
+            decode_resident = self.pools[DECODE].resident.len(), blocks = hashes.len(), ?hashes, "piggybacking kv.move");
         let action = KvHintAction::unnumbered(
             "kv.move",
             "1.0",
@@ -217,10 +352,14 @@ fn observe(state: &Weak<Mutex<State>>, role: usize, config: &Config) -> Result<(
             )
             .into());
         }
+        let mut inventory_changed = false;
         for event in batch.events {
-            if let Err(error) = state.apply(role, event, config.block_size) {
-                state.failed = true;
-                return Err(error.into());
+            match state.apply(role, event, config.block_size) {
+                Ok(changed) => inventory_changed |= changed,
+                Err(error) => {
+                    state.failed = true;
+                    return Err(error.into());
+                }
             }
         }
         if state.pools[role].resident.len() > pool.capacity_blocks {
@@ -228,6 +367,9 @@ fn observe(state: &Weak<Mutex<State>>, role: usize, config: &Config) -> Result<(
             return Err("observed more managed blocks than slots".into());
         }
         state.pools[role].next_seq += 1;
+        if inventory_changed {
+            state.plan(config);
+        }
     }
     Ok(())
 }
@@ -276,8 +418,11 @@ fn provider(
             })
             .map_err(|e| RequestClassifierProviderError::new(e.to_string()))?;
     }
-    let callback: BookingHintCallback =
-        Arc::new(move |source| state.try_lock()?.book(&config, source, Instant::now()));
+    let callback: BookingHintCallback = Arc::new(move |source, prompt| {
+        state
+            .try_lock()?
+            .book(&config, source, prompt, Instant::now())
+    });
     Ok(Arc::new(move |_| Box::new(Spill(callback.clone()))))
 }
 

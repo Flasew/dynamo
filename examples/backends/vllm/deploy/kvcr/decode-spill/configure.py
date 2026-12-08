@@ -12,6 +12,8 @@ def configure(root: Path) -> None:
     base_port = int(os.environ["PORT_BASE"])
     block_size = int(os.environ["BLOCK_SIZE"])
     parameters = {"block_size": block_size}
+    if os.environ.get("MOVE_POLICY") == "readback":
+        parameters["enable_moves"] = False
     for index, role in enumerate(("prefill", "decode")):
         control_port = base_port + index
         event_port = base_port + 2 + index
@@ -32,6 +34,7 @@ def configure(root: Path) -> None:
             "control_advertise_host": "127.0.0.1",
             "control_ports": [control_port],
             "secondary_g2_slots": slots,
+            "opportunistic_query": False,
             "enable_telemetry": True,
         }
         offload = {
