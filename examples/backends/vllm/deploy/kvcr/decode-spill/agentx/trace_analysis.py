@@ -53,6 +53,17 @@ def read_arm(root, source, manifest_sha, allow_errors=False):
         for r in rows
     ):
         raise ValueError(f"failed requests or mismatched manifest at {root}")
+    last_response = max(r["start_unix_s"] + r["end_s"] for r in rows)
+    failure = "disabling decode spill after inventory failure"
+    with (root / "frontend.log").open(errors="replace") as frontend:
+        for line in frontend:
+            if (
+                failure in line
+                and timestamp(ANSI.sub("", line.partition(failure)[0])) <= last_response
+            ):
+                raise ValueError(
+                    f"admission classifier disabled during experiment at {root}: {ANSI.sub('', line).strip()}"
+                )
     rows = [r for r in rows if r["status"] == "ok"]
     for r in rows:
         s = source[r["request_key"]]
@@ -91,6 +102,7 @@ class Inventory:
         self.key_meta = json.loads((root / "key-map-summary.json").read_text())
         if (
             not all(self.metadata["complete_from_start"].values())
+            or self.key_meta["first_seq"] != {"prefill": 0, "decode": 0}
             or self.key_meta["gaps"]
         ):
             raise ValueError(

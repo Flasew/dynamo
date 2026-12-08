@@ -24,13 +24,50 @@ if [[ ${CROSSOVER:-0} == 1 ]]; then labels=(policy control); modes=("${TREATMENT
 gpus=(0,1,2,3 4,5,6,7)
 server_cpus=("${SERVER_CPUS_0:-16-31,48-63,144-159,176-191}" "${SERVER_CPUS_1:-80-95,112-127,208-223,240-255}")
 client_cpus=("${CLIENT_CPUS_0:-0-7}" "${CLIENT_CPUS_1:-96-103}")
-ports=(29900 29940)
+port_base=${PAIR_PORT_BASE:-29900}
+ports=("$port_base" "$((port_base+40))")
+# The prior frontend can exit before its two workers have closed their PUB sockets.
+# Check the worker and KVCR ports as well as the HTTP frontends before a new run.
+"$python" - "${ports[@]}" <<'PYPORTS'
+import socket
+import sys
+import time
+from contextlib import ExitStack
+
+ports = [int(base) + offset for base in sys.argv[1:] for offset in range(11)]
+for attempt in range(60):
+    try:
+        with ExitStack() as stack:
+            for port in ports:
+                sock = stack.enter_context(socket.socket())
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", port))
+        break
+    except OSError:
+        if attempt == 59:
+            raise
+        time.sleep(1)
+PYPORTS
+check_observers() {
+    local group_index log
+    for group_index in 0 1; do
+        log="$root/${labels[group_index]}/frontend.log"
+        if [[ ${modes[group_index]} != off && -f "$log" ]] && rg -q 'disabling decode spill after inventory failure' "$log"; then
+            echo "Inventory observer failed in ${labels[group_index]}. See $log" >&2
+            return 1
+        fi
+    done
+}
 engine=/opt/decode-spill/examples/backends/vllm/deploy/kvcr/decode-spill
 adapter=/usr/local/lib/python3.12/dist-packages/vllm/v1/kv_offload/tiering/kvcr/manager.py
 for label in "${labels[@]}"; do [[ ! -e "$root/$label" ]] || { echo "Run directory already exists: $label" >&2; exit 1; }; done
-# Prefix unique per invocation. Only containers created by this run are stopped.
+# Only containers created by this run are stopped.
 containers=()
-cleanup() { for id in "${containers[@]}"; do "${docker_cli[@]}" stop -t 5 "$id" >/dev/null || true; done; }
+cleanup() {
+    if ((${#containers[@]})); then
+        "${docker_cli[@]}" stop -t 30 "${containers[@]}" >/dev/null || true
+    fi
+}
 trap cleanup EXIT
 "${docker_cli[@]}" run --rm --entrypoint cat "$image" "$adapter" >"$root/stock-manager.py"
 if rg -q '_vllm_metric_name\(UNSERVED_BLOCKS_METRIC\)' "$root/stock-manager.py"; then
@@ -91,6 +128,7 @@ measure() (
         --worker "prefill=$((base+2)):$first_gpu,$((first_gpu+1))" \
         --worker "decode=$((base+3)):$((first_gpu+2)),$((first_gpu+3))" >"$r/load.out" 2>&1 & collectors+=("$!")
     for ((i=0; i<1200; i++)); do
+        check_observers
         if [[ -f "$r/decode-ready" && -f "$r/key-map-ready" && -f "$r/observer-ready" ]] && \
             rg -q 'Registered endpoint .*prefill\.generate' "$r/prefill.log" && \
             "$python" "$scripts/telemetry.py" capture "$r/before.json" --paired --base-port "$base" 2>"$r/preflight.err"; then
@@ -101,6 +139,7 @@ measure() (
         sleep 1
     done
     for ((i=0; i<1200; i++)); do
+        check_observers
         [[ -f "$root/control/client-ready" && -f "$root/policy/client-ready" ]] && break
         sleep 1
     done
@@ -118,6 +157,7 @@ measure() (
     "$python" "$scripts/telemetry.py" summarize "$r" "$r/requests.jsonl" --output "$r/telemetry.json" >"$r/telemetry.out"
     "$python" "$scripts/load.py" summarize "$r/load.jsonl" "$r/requests.jsonl" --run-dir "$r" \
         --output "$r/hardware.json" --timeline "$r/hardware-timeline.jsonl" >"$r/hardware.out"
+    check_observers
     return "$status"
 )
 measure 0 & first=$!
