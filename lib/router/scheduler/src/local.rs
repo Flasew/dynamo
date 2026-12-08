@@ -67,6 +67,7 @@ pub struct LocalScheduler<
     queue: Arc<SchedulerQueue<P, C, Sel, RF>>,
     queue_updates: watch::Sender<()>,
     request_classifier: OnceLock<Arc<RequestClassifierRuntime>>,
+    booking_hint: OnceLock<dynamo_admission::BookingHintCallback>,
     worker_configs: watch::Receiver<HashMap<WorkerId, C>>,
     applied_worker_configs: Arc<Mutex<Option<HashMap<WorkerId, C>>>>,
     monitor_worker_configs: bool,
@@ -306,6 +307,7 @@ where
             queue,
             queue_updates,
             request_classifier: OnceLock::new(),
+            booking_hint: OnceLock::new(),
             worker_configs: workers_with_configs,
             applied_worker_configs,
             monitor_worker_configs,
@@ -501,6 +503,16 @@ where
             .map_err(KvSchedulerError::from)
     }
 
+    /// Booking advice shared with a disaggregated prefill hop.
+    pub fn booking_hint_callback(&self) -> Option<&dynamo_admission::BookingHintCallback> {
+        self.booking_hint.get()
+    }
+
+    /// Install booking advice without attaching a classifier lifecycle or dispatch gate.
+    pub fn install_booking_hint_callback(&self, callback: dynamo_admission::BookingHintCallback) {
+        self.booking_hint.get_or_init(|| callback);
+    }
+
     /// Install the request classifier plugin. Must be called from within a
     /// Tokio runtime: it spawns the classifier's event-delivery task.
     ///
@@ -511,10 +523,14 @@ where
         shutdown: CancellationToken,
     ) -> bool {
         let gate = classifier.dispatch_gate();
+        let booking_hint = classifier.booking_hint_callback();
         let installed = self
             .request_classifier
             .set(RequestClassifierRuntime::new(classifier, shutdown))
             .is_ok();
+        if installed && let Some(callback) = booking_hint {
+            self.install_booking_hint_callback(callback);
+        }
         if installed && let Some(gate) = gate {
             self.queue.install_dispatch_gate(gate);
         }

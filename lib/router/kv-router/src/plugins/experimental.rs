@@ -19,8 +19,21 @@ pub mod dispatch_gate {
     pub use dynamo_admission::{DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck};
 }
 
+/// A request classifier's optional action for a selected source rank.
+pub mod booking_hint {
+    pub use dynamo_admission::BookingHintCallback;
+    pub use dynamo_kv_hints::KvHintAction;
+}
+
 /// Per-rank resident block counts and cache-owner capacity, read by a worker-selection policy.
 pub use dynamo_worker_selection::experimental::resident_blocks;
 
 /// Live frontend-local decode progress, read by a worker-selection picker.
 pub use dynamo_worker_selection::experimental::decode_progress;
+
+/// vLLM event inputs for admission policies observing process-local KVCR pools.
+pub mod kvcr_inventory {
+    pub use dynamo_kv_events::zmq_wire::{
+        KvCacheSpecKind, KvEventOwnership, Locality, RawKvEvent, decode_event_batch,
+    };
+}

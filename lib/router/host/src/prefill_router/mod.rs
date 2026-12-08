@@ -277,6 +277,7 @@ pub struct PrefillRouter {
     /// Decode routing owns conditional-disagg planning and dispatch. This is
     /// installed after the frontend constructs its one decode `RoutingHost`.
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
+    booking_hint: OnceLock<dynamo_admission::BookingHintCallback>,
     selection_policy: Option<SelectionPolicySource>,
     /// Owner of the prefill endpoint's shared state: the model manager, in production.
     provider: Arc<dyn PrefillEndpointProvider>,
@@ -605,6 +606,32 @@ impl PrefillRouter {
                 .into());
         }
         Ok(())
+    }
+
+    /// Forward the model classifier's booking advice to the prefill hop. Classification,
+    /// lifecycle notifications and dispatch gates belong to the decode scheduler.
+    pub fn share_booking_hints_from(&self, decode: &crate::KvRouter) {
+        let Some(callback) = decode.selection.scheduler().booking_hint_callback() else {
+            return;
+        };
+        // Activation publishes a replacement binding under this same lock.
+        let _target = self.target.lock();
+        self.booking_hint.get_or_init(|| callback.clone());
+        if let Some(binding) = self.binding.load().as_ref() {
+            self.install_booking_hint(binding);
+        }
+    }
+
+    fn install_booking_hint(&self, binding: &PrefillBinding) {
+        if let (Some(callback), Some(chooser)) = (
+            self.booking_hint.get(),
+            binding.router.kv_router_if_enabled(),
+        ) {
+            chooser
+                .selection
+                .scheduler()
+                .install_booking_hint_callback(callback.clone());
+        }
     }
 
     pub fn conditional_disagg_enabled(&self) -> bool {

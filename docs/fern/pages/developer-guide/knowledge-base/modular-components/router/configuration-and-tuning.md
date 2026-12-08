@@ -328,6 +328,8 @@ per-worker `CACHE` rows. Cached tokens also set each request's default
 scheduling cost and queue accounting, and prefix overlap still guides worker
 selection.
 
+The `kvcr-decode-spill` request classifier can attach a `kv.move` to a booked prefill request when prefill G2 occupancy reaches 80% and the paired decode pool has room below 75% occupancy. Configure the process-local KVCR control endpoint, raw vLLM event endpoint, event topic and slot capacity for each pool.
+
 Each class owns a shared heap plus one heap per lane, all ordered by the
 class's queue policy, along with its busy thresholds, queue limits, quantum,
 deficit, and counters. A request classifier may give a request a lane key, and

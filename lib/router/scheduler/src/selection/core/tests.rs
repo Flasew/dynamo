@@ -4921,6 +4921,46 @@ mod hint_policies {
     }
 
     #[tokio::test]
+    async fn admission_actions_follow_the_booked_source_and_preserve_other_hints() {
+        struct Classifier;
+        impl dynamo_admission::RequestClassifier for Classifier {
+            fn booking_hint_callback(&self) -> Option<dynamo_admission::BookingHintCallback> {
+                Some(Arc::new(|endpoint| {
+                    (endpoint == "tcp://worker-2:9000")
+                        .then(|| KvHintAction::unnumbered("kv.move", "1.0", Default::default()))
+                }))
+            }
+        }
+
+        let (core, entry, tokens) =
+            hint_policy_fixture(hints(vec![("record", Recorder::new())]), None, hint_capable).await;
+        assert!(entry.scheduler.install_request_classifier(
+            Box::new(Classifier),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        let mut preview = select_request();
+        preview.prompt = prompt_of(&tokens);
+        preview.pinned_worker = Some(WorkerWithDpRank::new(2, 0));
+        assert!(core.select(preview).await.unwrap().kv_hint.is_none());
+
+        let other = reserve_pinned(&core, "other", &tokens, 1)
+            .await
+            .kv_hint
+            .unwrap();
+        assert_eq!(other.actions.len(), 1);
+        assert_eq!(other.actions[0].action_type, "test.record");
+        let source = reserve_pinned(&core, "source", &tokens, 2)
+            .await
+            .kv_hint
+            .unwrap();
+        assert_eq!(source.message_id, "source");
+        assert_eq!(source.actions.len(), 2);
+        assert_eq!(source.actions[0].action_type, "test.record");
+        assert_eq!(source.actions[1].action_id, "a2");
+        assert_eq!(source.actions[1].action_type, "kv.move");
+    }
+
+    #[tokio::test]
     async fn workers_without_router_hint_get_no_hint() {
         let recorder = Recorder::new();
         let (core, _entry, tokens) =

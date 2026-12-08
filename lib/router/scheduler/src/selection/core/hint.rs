@@ -45,17 +45,22 @@ pub(super) fn booking_hint(
         return Ok(None);
     }
     let policies = &entry.responsibilities.run_hint_policies;
-    if policies.is_empty() {
+    let admission_hint = entry.scheduler.booking_hint_callback();
+    if policies.is_empty() && admission_hint.is_none() {
         return Ok(None);
     }
     // Read the worker snapshot here and release its lock before any hint policy runs, so a slow
     // policy can't hold up worker updates for the partition.
-    let (worker_accepts_hints, booked_copy) = {
+    let (worker_accepts_hints, booked_copy, source_endpoint) = {
         let workers = entry.workers_tx.borrow();
-        let worker_accepts_hints = workers
-            .get(&booking.worker.worker_id)
-            .and_then(|config| config.kv_hint_transfer_metadata_for_dp_rank(booking.worker.dp_rank))
-            .is_some();
+        let metadata = workers.get(&booking.worker.worker_id).and_then(|config| {
+            config.kv_hint_transfer_metadata_for_dp_rank(booking.worker.dp_rank)
+        });
+        let worker_accepts_hints = metadata.is_some();
+        let source_endpoint = admission_hint
+            .and(metadata)
+            .and_then(|metadata| metadata.source_control_endpoint)
+            .map(str::to_owned);
         let booked_copy = booking
             .kv_copy_source
             .filter(|_| worker_accepts_hints)
@@ -65,7 +70,7 @@ pub(super) fn booking_hint(
                     .and_then(|candidates| kv_copy_locations(&*workers, candidates, &copy));
                 BookedCopy::new(copy, locations)
             });
-        (worker_accepts_hints, booked_copy)
+        (worker_accepts_hints, booked_copy, source_endpoint)
     };
     if !worker_accepts_hints {
         if committed {
@@ -102,7 +107,29 @@ pub(super) fn booking_hint(
         committed_kv_copy,
         kv_copy_source,
     };
-    compose_kv_hint(policies, &inputs).map_err(|error| SelectionError::Internal(error.to_string()))
+    let mut hint = compose_kv_hint(policies, &inputs)
+        .map_err(|error| SelectionError::Internal(error.to_string()))?;
+    // Ordinary booking hints have priority. Leave the policy's pending work available
+    // for another carrier if this envelope is already full.
+    if let (Some(callback), Some(endpoint)) = (admission_hint, source_endpoint)
+        && hint
+            .as_ref()
+            .is_none_or(|h| h.actions.len() < dynamo_kv_hints::MAX_KV_HINT_ACTIONS)
+    {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&endpoint))) {
+            Ok(Some(action)) => {
+                hint.get_or_insert_with(|| KvHint::for_request(booking.request_id))
+                    .append_numbered(vec![action])
+                    .expect("one free action slot checked above");
+            }
+            Ok(None) => {}
+            Err(_) => tracing::warn!(
+                request_id = booking.request_id,
+                "Admission booking hint callback panicked"
+            ),
+        }
+    }
+    Ok(hint)
 }
 
 /// Log a committed copy that a booking proceeds without.

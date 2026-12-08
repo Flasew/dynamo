@@ -731,7 +731,7 @@ impl ModelWatcher {
 
                 // Fallback only: a prefill worker that declares its own
                 // `router_config` overrides this at activation time.
-                Some(PrefillRouter::new_with_selection_policy(
+                let prefill = PrefillRouter::new_with_selection_policy(
                     None,
                     self.manager.clone(),
                     router_config.router_mode,
@@ -748,7 +748,11 @@ impl ModelWatcher {
                     load_thresholds.clone(),
                     cancellation.child_token(),
                     Some(allocator_trim.clone()),
-                ))
+                );
+                if let Some(decode) = &kv_chooser {
+                    prefill.share_booking_hints_from(decode);
+                }
+                Some(prefill)
             } else {
                 None
             };

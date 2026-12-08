@@ -9,6 +9,8 @@ These examples deploy two aggregated vLLM workers on separate GPU nodes and
 use KVCR as a secondary KV-cache tier over RDMA. Both variants use one
 KVCR-capable Dynamo vLLM runtime image for every process.
 
+For a disaggregated example on one host with two GPUs, see [Move prefill KV into spare decode memory](decode-spill/README.md).
+
 ## Prerequisites
 
 - Two Kubernetes nodes with one NVIDIA GPU each and the allocatable RDMA

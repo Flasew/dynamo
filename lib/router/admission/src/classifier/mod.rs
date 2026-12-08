@@ -280,6 +280,12 @@ pub enum ClassifyEvent {
     },
 }
 
+/// An optional action carried on a booked request to its selected rank. The argument
+/// is that rank's advertised KV transfer endpoint. Read only local state and return
+/// promptly. Returning an action does not confirm its delivery or completion.
+pub type BookingHintCallback =
+    Arc<dyn Fn(&str) -> Option<dynamo_kv_hints::KvHintAction> + Send + Sync>;
+
 /// User-provided request classifier.
 ///
 /// [`Self::classify`] is synchronous and runs under the router-wide classifier lock: it reads
@@ -326,6 +332,12 @@ pub trait RequestClassifier: Send + 'static {
     }
 
     async fn on_event(&mut self, _event: ClassifyEvent) {}
+
+    /// Experimental booking-time callback, read once at installation. Unlike a gate check,
+    /// this runs after selection, with the actual recipient of the backend request.
+    fn booking_hint_callback(&self) -> Option<BookingHintCallback> {
+        None
+    }
 
     /// The classifier's dispatch gate, read once at install. With a gate installed, the router
     /// asks it about each queue head before dispatch and keeps a held head queued. Key the lane

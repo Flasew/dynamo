@@ -175,6 +175,7 @@ impl PrefillRouter {
             target: parking_lot::Mutex::new(None),
             target_tx: None,
             decode_routing_host: std::sync::OnceLock::new(),
+            booking_hint: std::sync::OnceLock::new(),
             selection_policy: None,
             provider,
             cancel_token: tokio_util::sync::CancellationToken::new(),
@@ -235,6 +236,7 @@ impl PrefillRouter {
             target: parking_lot::Mutex::new(None),
             target_tx: Some(target_tx),
             decode_routing_host: std::sync::OnceLock::new(),
+            booking_hint: std::sync::OnceLock::new(),
             selection_policy: Some(selection_policy),
             provider: provider.clone(),
             cancel_token: cancel_token.clone(),
@@ -574,6 +576,7 @@ impl PrefillRouter {
                     router_ref
                         .handoff_needs_prefill
                         .store(binding.encoder_result_requires_prefill, Ordering::Release);
+                    router_ref.install_booking_hint(&binding);
                     router_ref.binding.store(Some(Arc::new(binding)));
                     router_ref
                         .lifecycle

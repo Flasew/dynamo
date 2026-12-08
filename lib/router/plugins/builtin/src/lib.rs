@@ -10,6 +10,7 @@
 //! dynamo-kv-router.
 
 mod default;
+mod kvcr_decode_spill;
 mod output_length;
 pub mod router_modes;
 mod sticky_min_load;
@@ -47,6 +48,7 @@ use dynamo_kv_router::plugins::*;
 /// than overriding it.
 pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginRegistryError> {
     default::register(registry)?;
+    kvcr_decode_spill::register(registry)?;
     // The router's built-in hints run under kvcr by default, so they register with it.
     registry.register_builtin_hint_policies()?;
     sticky_min_load::register(registry)?;
