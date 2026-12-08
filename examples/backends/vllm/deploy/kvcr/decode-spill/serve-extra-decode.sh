@@ -59,6 +59,7 @@ mkdir "$RUN_DIR/prom-serving-decode"
 export PYTHONHASHSEED=0 VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=1
 export DYN_REQUEST_PLANE=tcp DYN_EVENT_PLANE=zmq DYN_DISCOVERY_BACKEND=file DYN_FILE_KV="$RUN_DIR/discovery"
 export DYN_SYSTEM_PORT=$((${DYN_SYSTEM_PORT:-9010}+3)) VLLM_NIXL_SIDE_CHANNEL_PORT=$((base+9))
+export DYN_VLLM_KVCR_DECODE_HANDOFF_ONLY=${DYN_VLLM_KVCR_DECODE_HANDOFF_ONLY:-1}
 export PROMETHEUS_MULTIPROC_DIR="$RUN_DIR/prom-serving-decode" CUDA_VISIBLE_DEVICES="$EXTRA_DECODE_GPU_IDS"
 read -ra mem_args <<< "$(build_vllm_gpu_mem_args)"
 exec python3 -m dynamo.vllm --disaggregation-mode decode --model "${MODEL:-Qwen/Qwen3-0.6B}" \

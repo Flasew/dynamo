@@ -838,6 +838,8 @@ def build_sampling_params(
 def _update_kv_transfer_params(
     sampling_params: SamplingParams,
     kv_transfer_params: Mapping[str, Any],
+    *,
+    decode_handoff_only: bool = False,
 ) -> None:
     """Set connector-owned vLLM KV transfer parameters."""
     extra_args = (
@@ -845,7 +847,27 @@ def _update_kv_transfer_params(
         if isinstance(sampling_params.extra_args, dict)
         else {}
     )
-    extra_args[_KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY] = dict(kv_transfer_params)
+    transfer = dict(kv_transfer_params)
+    if (
+        decode_handoff_only
+        and transfer.get("do_remote_prefill") is True
+        and transfer.get("transfer_mode") == "pull"
+        and transfer.get("remote_block_ids")
+        and all(
+            transfer.get(k)
+            for k in (
+                "remote_engine_id",
+                "remote_request_id",
+                "remote_host",
+                "remote_port",
+            )
+        )
+    ):
+        # The completed NIXL prefill supplies this decode request. MultiConnector
+        # also consults OffloadingConnector, whose secondary promotions can
+        # otherwise defer the handoff while competing for primary host slots.
+        transfer.setdefault("kv_load_tiers", [])
+    extra_args[_KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY] = transfer
     sampling_params.extra_args = extra_args
 
 
@@ -4101,7 +4123,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self._validate_structural_tag_backend(sampling_params)
 
         if kv_params is not None:
-            _update_kv_transfer_params(sampling_params, kv_params)
+            _update_kv_transfer_params(
+                sampling_params,
+                kv_params,
+                decode_handoff_only=(
+                    mode == DisaggregationMode.DECODE
+                    and os.environ.get("DYN_VLLM_KVCR_DECODE_HANDOFF_ONLY") == "1"
+                ),
+            )
             logger.debug(
                 f"Using disaggregated params from prefill for request {request_id}"
             )

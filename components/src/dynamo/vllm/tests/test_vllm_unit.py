@@ -1842,6 +1842,40 @@ def test_update_kv_transfer_params_copies_extra_args_before_mutating():
     }
 
 
+@pytest.mark.parametrize(
+    ("enabled", "override", "filtered"),
+    [
+        (True, {}, True),
+        (False, {}, False),
+        (True, {"do_remote_prefill": False}, False),
+        (True, {"remote_block_ids": []}, False),
+        (True, {"remote_engine_id": None}, False),
+        (True, {"transfer_mode": "push"}, False),
+        (True, {"kv_load_tiers": [{"medium": "CPU"}]}, False),
+    ],
+)
+def test_decode_handoff_filters_only_speculative_secondary_reads(
+    enabled, override, filtered
+):
+    from dynamo.vllm.handlers import _update_kv_transfer_params
+
+    handoff = {
+        "do_remote_prefill": True,
+        "transfer_mode": "pull",
+        "remote_block_ids": [[0]],
+        "remote_engine_id": "P",
+        "remote_request_id": "req",
+        "remote_host": "localhost",
+        "remote_port": 6210,
+        **override,
+    }
+    sampling_params = SimpleNamespace(extra_args={})
+    _update_kv_transfer_params(sampling_params, handoff, decode_handoff_only=enabled)
+    params = sampling_params.extra_args["kv_transfer_params"]
+    assert params == ({**handoff, "kv_load_tiers": []} if filtered else handoff)
+    assert ("kv_load_tiers" in handoff) == ("kv_load_tiers" in override)
+
+
 def test_build_sampling_params_maps_max_thinking_tokens():
     from dynamo.vllm.handlers import build_sampling_params
 

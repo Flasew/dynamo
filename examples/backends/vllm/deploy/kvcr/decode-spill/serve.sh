@@ -59,10 +59,13 @@ if [[ ${ENFORCE_EAGER:-1} == 1 ]]; then
     execution_args+=(--enforce-eager)
 fi
 roles=(prefill decode)
+handoff_only=(0 "${DYN_VLLM_KVCR_DECODE_HANDOFF_ONLY:-1}")
 for i in 0 1; do
     role=${roles[i]}
     role_devices=$(IFS=,; echo "${gpus[*]:i*TP_SIZE:TP_SIZE}")
     mkdir "$RUN_DIR/prom-$role"
+    # Let a guaranteed NIXL handoff bypass speculative decode-secondary lookups.
+    DYN_VLLM_KVCR_DECODE_HANDOFF_ONLY="${handoff_only[i]}" \
     PROMETHEUS_MULTIPROC_DIR="$RUN_DIR/prom-$role" DYN_SYSTEM_PORT=$((system_port+1+i)) \
         VLLM_NIXL_SIDE_CHANNEL_PORT=$((PORT_BASE+4+i)) CUDA_VISIBLE_DEVICES="$role_devices" \
         python3 -m dynamo.vllm --disaggregation-mode "$role" \
