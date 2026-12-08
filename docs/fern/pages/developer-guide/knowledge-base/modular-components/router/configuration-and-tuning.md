@@ -328,7 +328,7 @@ per-worker `CACHE` rows. Cached tokens also set each request's default
 scheduling cost and queue accounting, and prefix overlap still guides worker
 selection.
 
-The `kvcr-decode-spill` request classifier can attach a `kv.move` to a booked prefill request when prefill G2 occupancy reaches 80% and the paired decode pool has room below 75% occupancy. Configure the process-local KVCR control endpoint, raw vLLM event endpoint, event topic and slot capacity for each pool.
+The `kvcr-decode-spill` request classifier can attach a `kv.move` to a booked prefill request when prefill G2 occupancy reaches 80% and the paired decode pool has room below 75% occupancy. On a later plain-text prefill request it can attach a `kv.fetch` for matching prefix blocks held by decode. The optional classifier parameter `min_readback_tokens` sets a lower bound on the number of matched remote tokens to fetch (default 0). Configure the process-local KVCR control endpoint, raw vLLM event endpoint, event topic and slot capacity for each pool. The workers must use the same model, KV geometry and tensor-parallel width.
 
 Each class owns a shared heap plus one heap per lane, all ordered by the
 class's queue policy, along with its busy thresholds, queue limits, quantum,
