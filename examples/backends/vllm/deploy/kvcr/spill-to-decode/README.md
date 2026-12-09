@@ -1,0 +1,209 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Spill prefill KV into spare decode memory
+
+A disaggregated deployment keeps a prefix in two places: the prefill worker retains it for the
+session's next turn, and the decode worker holds the copy it generated from. This example runs
+KVCR on both workers and lets the router treat decode's host memory as overflow for prefill's.
+When prefill's KVCR pool is tight the router moves its coldest blocks to decode with `kv.move`,
+and when a later request needs them it tells prefill to fetch them back with `kv.fetch`. Both
+actions ride on ordinary requests; nothing is sent out of band.
+
+Built and measured against Dynamo `679f73f`, KVCR `8839674` and vLLM 0.34.0 on one host with
+eight A100-80GB GPUs. Measurements on five models are in [RESULTS.md](RESULTS.md).
+
+## 1. Running KVCR on the decode worker
+
+No KVCR change is needed. The decode worker gets the same connector stack as prefill, with its
+own ports, and the two must agree on how a block is identified.
+
+| What | Setting | Why |
+| --- | --- | --- |
+| A KVCR-owned pool on decode | `secondary_g2_slots` in a `type: kvcr` secondary tier under `OffloadingConnector` + `TieringOffloadingSpec`, wrapped with `NixlConnector` in a `MultiConnector` (NIXL first) | `kv.move` needs KVCR-owned DRAM at both ends, otherwise it fails with `destination_has_no_managed_dram`. NIXL first keeps the normal prefill-to-decode handoff in charge of loads. |
+| Its own control endpoint | `control_ports`, `control_advertise_host`, `router_capabilities: ["router_hint"]` | The endpoint is the address a move names as its destination and a fetch names as its source. |
+| Its own KV event stream | `--kv-events-config` with a distinct port and topic, `self_describing_kv_events: true` | Events are the router's only view of what each pool holds, and its only evidence that a move finished. |
+| Identical block identity | Same model, dtype, TP width and `--block-size`; `blocks_per_chunk: 1`; `PYTHONHASHSEED=0`; `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=1`; `--disable-hybrid-kv-cache-manager` | A block must have the same hash and the same slot layout on both workers, or KVCR rejects the transfer (`incompatible_layout`) or cannot resolve the hash. |
+| Deadlines sized for whole prefixes | `operation_timeout_ms`, `abandon_timeout_ms` on the tier (this example: 30 s and three times that) | KVCR applies one deadline to a whole fetch or move action. The adapter default is 1 s, which a multi-GiB prefix cannot meet. The abandon timeout must be at least twice the operation timeout. |
+| Decode's tier kept out of handoffs | `DYN_VLLM_DECODE_HANDOFF_KV_PARAMS='{"kv_load_tiers": []}'` on the decode worker | Without it decode's offloading connector also looks the handed-off prompt up in its own tiers and can defer a request whose KV prefill already holds. |
+| A host tier that fits the prompts in flight | `cpu_bytes_to_use` (`PREFILL_HOST_BYTES`, `DECODE_HOST_BYTES`), and `/dev/shm` at least their sum | vLLM stages every block in this tier on the way in and out. Decode offers a handed-off prompt in one piece, and each prefix read back on prefill is staged here before it reaches the GPU. |
+| KVCR telemetry, if wanted | `KVCR_TELEMETRY=1` and a vLLM adapter that registers `kvcr_unserved_blocks` | Stock vLLM 0.34.0 stops serving the first time KVCR reports an unserved block with telemetry on. |
+
+The decode worker needs no warm-up request, and the router needs no state agent.
+
+Decode writes every prompt it receives into its own host tiers, so its pool already holds a copy
+of most of what prefill computed. With that copy in place a move transfers nothing: KVCR only
+releases prefill's copy. `DECODE_SELF_OFFLOAD=0` turns decode's own writes off
+(`"max_offload_tokens": 0` on handoffs), which leaves its pool empty until prefill moves blocks
+into it. That is the configuration in which every move carries data. It measured worse: the
+prefill-to-decode move path runs at about 1 GB/s here, slower than a cold prefill produces KV.
+
+## 2. What changed in Dynamo
+
+The policy is an admission-control plugin. Its actions are attached by Dynamo's existing hint
+stage, which already runs after worker selection for the booked worker, so the scheduler,
+admission, routing host and discovery code are untouched apart from two read-only facts added to
+the hint stage's context.
+
+| File | Change |
+| --- | --- |
+| `lib/router/plugins/builtin/src/kvcr_decode_spill.rs` (new) | The plugin: inventory from both workers' KV events, the policy, a request classifier and a hint policy, both registered as `kvcr-decode-spill`. |
+| `lib/router/scheduler/src/hint_policy.rs`, `hint_policy/runtime.rs`, `selection/core/{hint,run,reservations}.rs` | `HintContext` gains `routing_hashes()` (the request's token-block hashes) and `worker_control_endpoint()` (the booked rank's own KVCR endpoint). About 45 lines. |
+| `lib/router/kv-router/src/plugins/{registry,hint_policy,experimental}.rs` | `register_hint_policy` becomes `pub`, and `experimental` re-exports the hint-policy types and the KV-event wire types for plugin crates. |
+| `lib/router/plugins/builtin/{src/lib.rs,Cargo.toml,README.md}`, both `Cargo.lock` | Register the plugin; add the `zmq` dependency, which this crate now needs unconditionally. |
+| `components/src/dynamo/vllm/handlers.py` | `DYN_VLLM_DECODE_HANDOFF_KV_PARAMS`: connector parameters a decode worker adds to each handoff. |
+
+Why two plugin halves. A request classifier is installed only on the decode router and cannot
+write a request's KV hint. A hint policy can, and runs for the prefill role, but sees one booking
+at a time. So the classifier owns the state and learns from each request's lifecycle when its
+prefill hop is over, and the hint policy hands each prefill booking the actions the plugin
+decided on.
+
+Why its own event subscription. Without the state agent the router's index drops KVCR-owned
+events, so it holds neither pool's contents nor the engine hashes of blocks that have left
+prefill.
+
+### How a hint is built and sent
+
+The plugin only decides what a hint says. Dynamo's existing hint stage delivers it.
+
+1. A request waits in the router's queue until the prefill gate admits it.
+2. Worker selection books it on the prefill worker.
+3. The booking calls each hint policy listed for the role (`worker_selection.prefill.hints`).
+   This happens once per booking, after the worker is known, and only for a worker that
+   advertises `router_hint`.
+4. The plugin's `build_hints` returns its actions for that booking. The scheduler numbers them
+   `a1`, `a2`, and so on, keeps at most 32 per hint, and puts the hint on that same request.
+5. The vLLM handler passes the hint to the engine, whose KVCR tier acts on it.
+
+Nothing is sent out of band, so an action reaches a worker only on a request booked there. Both
+actions are for prefill's KVCR, so both ride prefill bookings.
+
+One hint can hold two kinds of action, and they are about different blocks:
+
+| Action | Blocks it names | Who it is for |
+| --- | --- | --- |
+| `kv.fetch`, at most one | This request's own prefix, as far as decode holds it. Prefill pulls the blocks it lacks when its engine looks the prefix up. | The request that carries it. |
+| `kv.move`, up to 4 of 64 blocks | Prefill's least recently used pool blocks. Prefill hands them to decode and drops its copies. | Other sessions, idle now. The request is only the carrier. |
+
+A request never carries a move for its own blocks. Its prefix is held from booking until its
+decode hop is dispatched, and a held block is not a candidate.
+
+Example. Session A's first turn leaves its KV in prefill's pool. Other sessions follow and the
+pool passes the high watermark, so the next booking carries a `kv.move` naming A's blocks, which
+then live only on decode. When A's next turn is booked, its hint carries a `kv.fetch` for A's
+prefix, and perhaps a `kv.move` for another idle session.
+
+On the wire, with decode's control endpoint as the peer in both:
+
+```json
+{"protocol_version": "0.1", "actions": [
+  {"action_id": "a1", "action_type": "kv.fetch", "action_version": "1.0",
+   "payload": {"source_control_endpoint": "tcp://127.0.0.1:23281", "block_hashes": [513169058963060271]}},
+  {"action_id": "a2", "action_type": "kv.move", "action_version": "1.0",
+   "payload": {"destination_control_endpoint": "tcp://127.0.0.1:23281", "block_hashes": [16629328721892170926]}}
+]}
+```
+
+`block_hashes` are the engine's block hashes. The router knows a request by a different hash,
+of each block's tokens. The plugin learns which engine hash follows which from the workers' KV
+events, which is why the hint stage now passes it the request's token-block hashes.
+
+## 3. The policy
+
+Per request booked on the prefill worker:
+
+1. **Recency.** The request's prompt blocks are marked used now, and held on prefill until the
+   request's decode hop is dispatched (or `pin_ttl_ms`). When that happens the whole prompt, with
+   the blocks the request added, is stamped with one time, as KVCR does when a request finishes.
+2. **Read back.** If decode holds, or a move is taking there, blocks of this prompt that
+   prefill's pool lacks or is giving up, attach one `kv.fetch` naming decode and those blocks.
+   The engine fetches only what it is missing when it looks the prefix up. Blocks behind a
+   block that neither pool holds do not count, because the engine's lookup stops there.
+3. **Spill.** Take prefill's pool occupancy plus the blocks that booked requests are about to
+   add. If that is at or above `high_watermark` (default 85%), name the pool's
+   least-recently-used blocks in `kv.move` actions to decode until it would be back at
+   `low_watermark` (70%). Within a prompt the tail goes before the head. The prefix an
+   in-flight request was booked with is skipped. A block decode already holds moves without
+   payload. A block decode lacks moves once it has been idle `payload_min_idle_ms`, and only
+   into decode's free room (`decode_fill_limit`, 90%); with no room it is passed over and left
+   to KVCR's own eviction.
+
+A move is counted done when prefill reports the block removed. An unconfirmed move is forgotten
+after 30 s and its blocks become eligible again. If an event stream skips, that pool's inventory
+is cleared and rebuilt from later events; the plugin keeps running.
+
+A booking carries at most 4 move actions of 64 blocks each, and at most 256 blocks are
+outstanding at once. These and the other thresholds are parameters under
+`request_classifier.parameters`; pass overrides in `SPILL_PARAMETERS`.
+
+Known gaps:
+
+- The low watermark must leave room for the largest request that arrives before the previous
+  moves finish. KVCR evicts when the pool is full, and an eviction drops the block.
+- A move is recorded when the hint is built. If the request is then cancelled, the blocks wait
+  out the 30 s before they are named again.
+- The plugin hears about a request again only when its decode hop is dispatched or ends. A
+  request that fails during its prefill hop keeps its prefix held, and the blocks it was going
+  to add counted, until `pin_ttl_ms`.
+- After a gap in decode's event stream the plugin knows only the blocks decode stores from then
+  on. Until the pool has turned over it under-counts decode's occupancy, so
+  `decode_fill_limit` does not hold for moves that carry data.
+- A frontend that starts after the workers joins their event streams late and starts with an
+  incomplete inventory. It logs a warning and counts it (`late_joins`); start the frontend
+  first.
+- One prefill pool and one decode pool, named by endpoint in the parameters. An IPv6 host must
+  be written as Dynamo advertises it.
+
+## 4. Running it
+
+Build the Dynamo runtime bindings from this branch (the plugin is linked into them), install
+this branch's `ai-dynamo` Python package (it carries the handler change) and KVCR, then start
+one arm per fresh `RUN_DIR`:
+
+```bash
+example=examples/backends/vllm/deploy/kvcr/spill-to-decode
+export MODEL=/path/to/model TP_SIZE=2 GPU_IDS=0,1,2,3 BLOCK_SIZE=256 MAX_MODEL_LEN=32768
+export PREFILL_SLOTS=512 DECODE_SLOTS=8192
+export PREFILL_HOST_BYTES=17179869184 DECODE_HOST_BYTES=17179869184
+export PREFILL_GPU_KV_BYTES=4294967296 PREFILL_QUEUE_FRAC=30
+export SPILL_PARAMETERS='{"high_watermark":0.7,"low_watermark":0.4,"payload_min_idle_ms":15000}'
+RUN_DIR="$PWD/run-spill" SPILL_POLICY=spill bash "$example/serve.sh"    # or readback, or off
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SPILL_POLICY` | `spill` | `spill` moves and reads back; `readback` only reads back; `off` installs no plugin. |
+| `PREFILL_SLOTS`, `DECODE_SLOTS` | 256, 2048 | KVCR pool slots. One slot is one block across all TP ranks. |
+| `PREFILL_HOST_BYTES`, `DECODE_HOST_BYTES` | 1 GiB | vLLM's own host tier on each worker. |
+| `PREFILL_GPU_KV_BYTES`, `DECODE_GPU_KV_BYTES` | unset | Cap each rank's GPU KV cache on that role (`--kv-cache-memory-bytes`). `_PROFILE_OVERRIDE_VLLM_KV_CACHE_BYTES` sets both. |
+| `DECODE_SELF_OFFLOAD` | 1 | 0 stops decode writing handed-off prompts into its own tiers. |
+| `PREFILL_QUEUE_FRAC` | unset | Sets `prefill_busy_threshold_frac`, so requests wait in the router instead of inside the prefill engine. Applied in every arm, `off` included. |
+| `KVCR_OPERATION_TIMEOUT_MS`, `KVCR_ABANDON_TIMEOUT_MS` | 30000, three times that | KVCR deadlines. |
+| `KVCR_TELEMETRY` | 0 | See section 1. |
+| `SPILL_PARAMETERS` | unset | JSON merged into the plugin's parameters. |
+| `EXTRA_VLLM_ARGS` | unset | Extra `dynamo.vllm` arguments for both workers, such as `--trust-remote-code`. |
+
+The frontend logs one `kvcr-decode-spill hints` line per booking that carries an action and one
+`kvcr-decode-spill inventory` line every 30 s, both with pool occupancy and running counters.
+
+## 5. Sizing a run that can show a difference
+
+The larger cache only matters when all of these hold.
+
+- **The working set exceeds what prefill can keep and fits with decode's pool.** Working set =
+  concurrent sessions x context x KV bytes per token. Prefill's GPU cache counts: cap it with
+  `PREFILL_GPU_KV_BYTES` so host memory is what is scarce.
+- **Prefill is the bottleneck.** Each token read back instead of recomputed frees GPU time. With
+  long outputs the decode worker becomes the ceiling once prefill speeds up.
+- **Requests queue in the router, not inside the prefill engine.** KVCR starts a fetch when the
+  engine first looks the request up. If the request then waits behind others, the staged blocks
+  are evicted again before it runs. Set `PREFILL_QUEUE_FRAC` so only a few requests are in the
+  engine at once: the threshold is that fraction of the engine's batched-token budget (2048
+  tokens here), counted over the prompts in their prefill hop.
+- **The host tier fits the prefixes being staged at once** (see section 1). Promotion allocation
+  failures in the prefill worker's metrics mean it does not.
+- **The model computes much per KV byte.** Read-back runs at a few GB/s on one path. It pays off
+  most on models whose KV is small for their size: few KV heads, or latent attention.
