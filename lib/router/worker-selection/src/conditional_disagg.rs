@@ -240,6 +240,11 @@ impl ConditionalDisaggPolicy for IslBoundingPolicy {
         if eff_isl >= self.eff_isl_threshold {
             return false;
         }
+        // A ratio threshold of 1.0 or more switches the ratio test off, so a request with no
+        // cached prefix at all can still be prefilled locally when it is small enough.
+        if self.eff_isl_ratio_threshold >= 1.0 {
+            return true;
+        }
         let denom = input.prompt_tokens.max(1) as f64;
         let ratio = eff_isl as f64 / denom;
         ratio < self.eff_isl_ratio_threshold
@@ -398,6 +403,22 @@ mod tests {
         assert!(
             !policy
                 .should_bypass_remote_prefill(input_from_blocks(200, 0, 64))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ratio_threshold_of_one_leaves_only_the_token_threshold() {
+        let policy = IslBoundingPolicy::new(true, 2048, 1.0);
+        // Nothing cached: the ratio is exactly 1.0, which no threshold below 1.0 admits.
+        assert!(
+            policy
+                .should_bypass_remote_prefill(input_from_blocks(1024, 0, 64))
+                .await
+        );
+        assert!(
+            !policy
+                .should_bypass_remote_prefill(input_from_blocks(4096, 0, 64))
                 .await
         );
     }
