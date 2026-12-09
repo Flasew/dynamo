@@ -175,22 +175,27 @@ docker run --rm -v $PWD/results/glm/policy2:/results:ro -v $PWD/bench:/bench:ro 
 `summarize_v2.py` also prints a `problems` line. `promotion_allocation_failures` means prefill's
 host tier is too small; `unserved...deadline` means read-backs timed out.
 
-What the development runs gave on eight A100-80GB (wall seconds, closed loop):
+What `compare.sh` gave on eight A100-80GB with each settings file as shipped (closed loop):
 
-| Settings file | Baseline | Policy 1 | Policy 2 | How the development run differed from `compare.sh` |
-| --- | ---: | ---: | ---: | --- |
-| `glm-4-32b.env` | 568 | 197-200 | 157-158 | Same settings. |
-| `deepseek-r1-distill-qwen-32b.env` | 556 | 285 | 205 | Policy 2 used the router's default rule (2,048 tokens, ratio test on). |
-| `kimi-dev-72b.env` | 665 | 400 | 208 | Policy 1 without pool pre-fault; policy 2 without read-back. |
-| `llama-3.1-8b-out16.env` | 698 | 327 | 133 | Same settings. |
-| `llama-3.1-8b.env` | 729 | 553 | 412-426 | Baseline and policy 1 with smaller pools and host tiers and no pre-fault; policy 2 without read-back. |
-| `deepseek-v2-lite.env` | 909 | 317 | 182 | Same settings. |
+| Settings file | Wall s: baseline | Policy 1 | Policy 2 | Later-turn TTFT median s: baseline | Policy 1 | Policy 2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `glm-4-32b.env` | 568 | 200 | 154 | 72 | 2.8 | 0.3 |
+| `deepseek-r1-distill-qwen-32b.env` | 557 | 295 | 196 | 69 | 19 | 0.4 |
+| `kimi-dev-72b.env` | 663 | 330 | 207 | 82 | 22 | 0.4 |
+| `llama-3.1-8b-out16.env` | 692 | 320 | 132 | 98 | 37 | 0.2 |
+| `llama-3.1-8b.env` | 732 | 468 | 431 | 89 | 26 | 16 |
+| `deepseek-v2-lite.env` | 915 | 308-362 | 180 | 131 | 20 | 0.3 |
 
-Where the last column names a difference, expect the same ordering but not the same number.
-Median time to first token for later turns falls from 70-130 s (baseline) to 3-40 s (policy 1)
-and to 0.2-0.5 s (policy 2), except Llama with full outputs (12 s), where the decode worker is
-the limit. Different GPUs will give different absolute numbers; the ordering and rough ratios
-are what to check. [RESULTS.md](RESULTS.md) and [RESULTS-V2.md](RESULTS-V2.md) have the full measurements.
+Each row is one run of `compare.sh`. Where an arm was repeated on the same settings it came
+within 4%, except policy 1 on DeepSeek-V2-Lite, which took 308 to 362 s over eight runs (362 s
+in the `compare.sh` run): prefill is saturated there, so a little more recomputation in one
+run delays every later turn.
+Every row but GLM pinned each arm's workers and its client to their own cores (section 9).
+With full Llama outputs policy 2 gains little over policy 1 because the decode worker is the
+limit. Policy 1 reports about 650 `promotion_allocation_failures` on DeepSeek-R1-Distill and
+about 40 on DeepSeek-V2-Lite with these settings; that is expected. Different GPUs will give
+different absolute numbers; the ordering and rough ratios are what to check.
+[RESULTS.md](RESULTS.md) and [RESULTS-V2.md](RESULTS-V2.md) have the full measurements.
 
 ## 8. Using your own scripts and settings
 
@@ -255,7 +260,7 @@ header if your client has sessions.
 | `Run directory exists`, or `mkdir: cannot create directory` | Use a new results directory. |
 | Bind or port errors | Another run's containers are still up (`docker ps`), or ports 29900-30060 are taken. Set `PAIR_PORT_BASE` to move them. |
 | `local` is 0 in the policy 2 row | `LOCAL_PREFILL_TOKENS` did not reach the arm, or the image is older than v6. |
-| Many `promotion_allocation_failures` | Raise `PREFILL_HOST_BYTES` for all arms and rerun. |
+| Many more `promotion_allocation_failures` than section 7 names | Raise `PREFILL_HOST_BYTES` for all arms and rerun. |
 | Results files owned by root | The runner fixes ownership at the end; if it was interrupted, `sudo chown -R $USER results/`. |
 
 To stop a run, interrupt the script; it stops its containers. If it was killed, find them with

@@ -51,6 +51,37 @@ Which run each cell is from:
   from the later settings (queue fraction 60, host tiers 64 and 256 GiB). The baseline changed
   by under 1% between such settings (728.7 s and 734.1 s).
 
+### The same comparison from `compare.sh`
+
+One run of `bench/compare.sh` per settings file in `bench/configs/`, as shipped. The three arms
+of a row share every setting but the policy and policy 2's decode host tier. Policy 1 has
+pre-faulted pools; policy 2 has read-back. Wall time, then time to first token for a session's
+third request onward (median / p90):
+
+| Model | Outputs | Baseline | Policy 1 | Policy 2 | TTFT: baseline | Policy 1 | Policy 2 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GLM-4-32B | full | 567.9 s | 199.9 s | 153.5 s | 72.3 / 81.0 s | 2.8 / 23.0 s | 0.3 / 0.6 s |
+| DeepSeek-R1-Distill-Qwen-32B | full | 556.9 s | 295.4 s | 196.1 s | 68.5 / 76.5 s | 19.4 / 31.9 s | 0.4 / 4.1 s |
+| Kimi-Dev-72B | full | 662.9 s | 329.5 s | 207.4 s | 81.5 / 92.4 s | 21.7 / 32.3 s | 0.4 / 0.7 s |
+| Llama 3.1 8B | capped at 16 | 691.7 s | 319.5 s | 131.6 s | 97.7 / 108.1 s | 36.9 / 52.8 s | 0.2 / 0.6 s |
+| Llama 3.1 8B | full | 732.3 s | 467.6 s | 430.5 s | 88.7 / 99.2 s | 26.0 / 40.0 s | 15.6 / 31.0 s |
+| DeepSeek-V2-Lite | capped at 16 | 914.5 s | 362.1 s | 179.5 s | 131.1 / 141.8 s | 19.8 / 82.1 s | 0.3 / 13.7 s |
+
+Output tokens per second over the run, baseline / policy 1 / policy 2: GLM 72.9 / 207.2 / 269.8,
+DeepSeek-R1-Distill 74.4 / 140.2 / 211.2, Kimi 62.5 / 125.7 / 199.7, Llama with full outputs
+170.0 / 266.2 / 289.1. No request failed in any arm.
+
+This set fills the gaps in the first table: Kimi's policy 1 with pre-faulted pools (329.5 s
+against 400.0 s without), and a matched Llama row with full outputs (policy 1 at 467.6 s with
+the later settings and pre-faulted pools, against 553.1 s).
+
+Policy 1 on DeepSeek-V2-Lite is the one arm that does not repeat closely: eight runs on these
+settings took 308 to 362 s (316.5, 317.1 and 320.9 s earlier; 362.1 s here; then 307.6, 320.1,
+331.7 and 358.5 s side by side), with prefill computing 30% to 35% of prompt tokens. Prefill
+is 99% busy in that arm, so a little more recomputation in one run delays every later turn.
+Pinning the workers to cores on the other socket from their GPUs made no difference (two of
+the last four runs). Every other arm that was repeated on the same settings came within 4%.
+
 ## What the first policy's runs showed
 
 - **Router wait is 70% to 87% of time to first token.** The prefill gate counts nearly whole
