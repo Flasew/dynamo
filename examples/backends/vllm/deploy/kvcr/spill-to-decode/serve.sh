@@ -38,6 +38,10 @@ case "$SPILL_POLICY" in
     spill|readback|off) ;;
     *) echo 'SPILL_POLICY must be spill, readback or off' >&2; exit 2 ;;
 esac
+if [[ $SPILL_POLICY != off ]] && (( PREFILL_SLOTS == 0 || DECODE_SLOTS == 0 )); then
+    echo 'SPILL_POLICY spill and readback need PREFILL_SLOTS and DECODE_SLOTS above 0' >&2
+    exit 2
+fi
 if [[ ! $TP_SIZE =~ ^[1-9][0-9]*$ ]]; then
     echo 'TP_SIZE must be a positive integer' >&2
     exit 2

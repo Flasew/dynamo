@@ -5,13 +5,15 @@
 # Run one or more configurations ("arms") of the spill-to-decode example side by side and replay
 # the same AgentX manifest against each. Every arm is one prefill worker and one decode worker
 # in its own container on its own GPUs. The host needs only bash, docker and the GPUs: the
-# replay client and the collectors run in a helper container from the same image.
+# replay client and the collectors run in a helper container from the same image. Nothing of
+# the benchmark is taken from the image: the harness (agentx/) and the manifests are mounted
+# from the directory this script is in, so they can be replaced.
 #
 #   MODEL_DIR=/models/glm-4-32b-0414 ARMS="off spill" ARM_GPUS="0,1,2,3 4,5,6,7" TP_SIZE=2 \
 #     bash run_arms.sh holdout32-div3.json /data/results/glm-first
 #
-# Arguments: MANIFEST (a file, or the name of one shipped in the image) and RESULTS_DIR (must
-# exist; one subdirectory per arm is created in it).
+# Arguments: MANIFEST (a file, or the name of one in manifests/) and RESULTS_DIR (must exist;
+# one subdirectory per arm is created in it).
 #
 # ARMS             labels, one per arm. An arm's SPILL_POLICY is ARM_MODE_<label> or, if that is
 #                  unset, the label itself (off, spill or readback).
@@ -21,22 +23,41 @@
 #                  replay client. Unset means no pinning.
 # IMAGE            the image to run. DOCKER: the docker command (default "docker").
 #                  DOCKER_GPU_ARGS: how containers get GPUs (default "--gpus all").
+# BENCH_DIR        the directory holding agentx/ and manifests/ (default: next to this script).
+# local.env        if this file exists next to the script it is sourced first: the place for
+#                  machine settings such as DOCKER, DOCKER_GPU_ARGS and IMAGE.
+# LAUNCHER_DIR     optional: a directory with your own serve.sh and configure.py, mounted over
+#                  the image's launcher.
 # Launcher settings are taken from the environment and apply to every arm unless ARM_ENV
 # overrides them; see the README's table. TIME_SCALE (default 0) and CONCURRENCY (default 32)
 # go to the replay.
 set -euo pipefail
-image=${IMAGE:-dynamo-kvcr-spill-to-decode:latest}
+here=$(dirname "$(readlink -f "$0")")
+# shellcheck disable=SC1091
+if [[ -f $here/local.env ]]; then source "$here/local.env"; fi
+image=${IMAGE:-dynamo-kvcr-spill-to-decode:v6}
 read -ra docker_cli <<<"${DOCKER:-docker}"
 read -ra gpu_args <<<"${DOCKER_GPU_ARGS:---gpus all}"
 manifest_arg=${1:?pass a manifest}
-root=$(realpath "${2:?pass an existing results directory}")
+[[ -d ${2:?pass an existing results directory} ]] || { echo "Create the results directory first: $2" >&2; exit 2; }
+root=$(realpath "$2")
 model=$(realpath "${MODEL_DIR:?set MODEL_DIR to the model directory}")
+[[ -f $model/config.json ]] || { echo "MODEL_DIR has no config.json: $model" >&2; exit 2; }
+# A Hugging Face hub-cache snapshot is symlinks into a blobs directory that would not be mounted.
+if [[ $(realpath "$model/config.json") != "$model"/* ]]; then
+    echo "MODEL_DIR must hold real files, not links out of it (use: hf download --local-dir): $model" >&2
+    exit 2
+fi
 read -ra labels <<<"${ARMS:?set ARMS}"
 read -ra gpu_groups <<<"${ARM_GPUS:?set ARM_GPUS}"
 read -ra arm_cpus <<<"${ARM_CPUS:-}"
 read -ra client_cpus <<<"${CLIENT_CPUS:-}"
 ((${#labels[@]} == ${#gpu_groups[@]})) || { echo "ARMS and ARM_GPUS differ in length" >&2; exit 2; }
 tp=${TP_SIZE:-2}
+for group in "${gpu_groups[@]}"; do
+    IFS=, read -ra ids <<<"$group"
+    ((${#ids[@]} == 2*tp)) || { echo "GPU group $group must list $((2*tp)) GPUs (prefill's $tp, then decode's $tp)" >&2; exit 2; }
+done
 prefill_host=${PREFILL_HOST_BYTES:-34359738368}
 decode_host=${DECODE_HOST_BYTES:-34359738368}
 block_size=${BLOCK_SIZE:-256}
@@ -47,8 +68,14 @@ gib=$((1024*1024*1024))
 # /dev/shm holds vLLM's host tiers.
 shm_gib=$(((prefill_host + decode_host + gib - 1)/gib + 16))
 port_base=${PAIR_PORT_BASE:-29900}
-bench=/opt/spill-to-decode/bench
+bench_host=${BENCH_DIR:-$here}
+[[ -d $bench_host/agentx ]] || bench_host=$here/bench
+[[ -f $bench_host/agentx/replay.py ]] || { echo "Set BENCH_DIR to the directory holding agentx/ and manifests/" >&2; exit 2; }
+bench_host=$(realpath "$bench_host")
+bench=/bench
 engine=/opt/decode-spill/examples/backends/vllm/deploy/kvcr/spill-to-decode
+launcher_mount=()
+if [[ -n ${LAUNCHER_DIR:-} ]]; then launcher_mount=(-v "$(realpath "$LAUNCHER_DIR"):$engine:ro"); fi
 startup=${STARTUP_TIMEOUT:-1800}
 modes=(); ports=()
 for i in "${!labels[@]}"; do
@@ -58,6 +85,7 @@ for i in "${!labels[@]}"; do
     [[ ! -e "$root/${labels[i]}" ]] || { echo "Run directory exists: $root/${labels[i]}" >&2; exit 1; }
 done
 
+rm -f "$root/abort"
 containers=()
 cleanup() {
     if ((${#containers[@]})); then
@@ -67,19 +95,15 @@ cleanup() {
 trap cleanup EXIT
 
 # The helper container: replay clients and collectors run here, on the host network.
-manifest_mount=()
-manifest=$bench/manifests/$manifest_arg
-if [[ -f $manifest_arg ]]; then
-    manifest_mount=(-v "$(realpath "$manifest_arg"):/manifest.json:ro")
-    manifest=/manifest.json
-fi
-side=$("${docker_cli[@]}" run --rm -d --network host "${gpu_args[@]}" -v "$root:/results" \
-    ${manifest_mount[@]+"${manifest_mount[@]}"} "$image" sleep infinity)
+[[ -f $manifest_arg ]] || manifest_arg=$bench_host/manifests/$manifest_arg
+[[ -f $manifest_arg ]] || { echo "No such manifest: $1 (looked in $bench_host/manifests)" >&2; exit 2; }
+manifest=/manifest.json
+side=$("${docker_cli[@]}" run --rm -d --init --network host "${gpu_args[@]}" -v "$root:/results" \
+    -v "$bench_host:$bench:ro" -v "$(realpath "$manifest_arg"):$manifest:ro" "$image" sleep infinity)
 containers+=("$side")
 # py reads a script or data from stdin; pyn does not, so it is safe to run in the background.
 py() { "${docker_cli[@]}" exec -i "$side" python3 "$@"; }
 pyn() { "${docker_cli[@]}" exec "$side" python3 "$@" </dev/null; }
-pyn -c "import sys; open(sys.argv[1]).close()" "$manifest" || { echo "No such manifest: $manifest_arg" >&2; exit 2; }
 
 # A previous run's workers can still hold their sockets.
 py - "${ports[@]}" <<'PYPORTS'
@@ -127,7 +151,8 @@ for i in "${!labels[@]}"; do
     mkdir -p "$cache/tmp"
     arm_env=()
     var="ARM_ENV_${label//-/_}"
-    for kv in ${!var:-}; do arm_env+=(-e "$kv"); done
+    read -ra kvs <<<"${!var:-}"
+    for kv in ${kvs[@]+"${kvs[@]}"}; do arm_env+=(-e "$kv"); done
     cpus=()
     if [[ -n ${arm_cpus[i]:-} ]]; then cpus=(--cpuset-cpus "${arm_cpus[i]}"); fi
     id=$("${docker_cli[@]}" run --rm -d --network host "${gpu_args[@]}" --shm-size="${shm_gib}g" \
@@ -141,7 +166,9 @@ for i in "${!labels[@]}"; do
         ${common_env[@]+"${common_env[@]}"} ${arm_env[@]+"${arm_env[@]}"} \
         -e TORCHINDUCTOR_COMPILE_THREADS=4 -e TORCHINDUCTOR_CACHE_DIR=/cache/inductor \
         -e TRITON_CACHE_DIR=/cache/triton -e VLLM_CACHE_ROOT=/cache/vllm -e CUDA_CACHE_PATH=/cache/cuda -e TMPDIR=/cache/tmp \
-        -v "$cache:/cache" -v "$root:/results" -v "$model:/model:ro" "$image" bash "$engine/serve.sh")
+        -v "$cache:/cache" -v "$root:/results" -v "$model:/model:ro" \
+        ${launcher_mount[@]+"${launcher_mount[@]}"} "$image" \
+        bash -c 'exec bash "$0" >"/results/$1-serve.log" 2>&1' "$engine/serve.sh" "$label")
     containers+=("$id")
     # What this arm ran with, for the summary scripts.
     {
@@ -152,7 +179,7 @@ for i in "${!labels[@]}"; do
         for name in "${settings[@]}" GPU_KV_BYTES; do
             if [[ -n ${!name:-} ]]; then printf '%s=%s\n' "$name" "${!name}"; fi
         done
-        for kv in ${!var:-}; do printf '%s\n' "$kv"; done
+        for kv in ${kvs[@]+"${kvs[@]}"}; do printf '%s\n' "$kv"; done
     } | py -c '
 import json, sys
 env = dict(line.rstrip("\n").split("=", 1) for line in sys.stdin if "=" in line)
@@ -161,8 +188,17 @@ json.dump({"mode": env["ARM_MODE"], "image": env["ARM_IMAGE"], "gpus": env["ARM_
            "queue_frac": env.get("PREFILL_QUEUE_FRAC"), "arm_env": arm_env, "settings": env},
           open(sys.argv[1], "w"), indent=1)
 ' "/results/$label-launch.json" "${!var:-}"
-    for ((n=0; n<90; n++)); do [[ -f "$root/$label/decode-events.json" ]] && break; sleep 1; done
-    [[ -f "$root/$label/decode-events.json" ]] || { echo "Arm $label did not start; see: ${docker_cli[*]} logs $id" >&2; exit 1; }
+    # The launcher writes its configuration first. If it stops before that, show why.
+    for ((n=0; n<90; n++)); do
+        [[ -f "$root/$label/decode-events.json" ]] && break
+        [[ $("${docker_cli[@]}" inspect -f '{{.State.Running}}' "$id" 2>/dev/null) == true ]] || break
+        sleep 1
+    done
+    if [[ ! -f "$root/$label/decode-events.json" ]]; then
+        echo "Arm $label did not start. Last lines of $root/$label-serve.log:" >&2
+        tail -n 20 "$root/$label-serve.log" >&2 || true
+        exit 1
+    fi
     "${docker_cli[@]}" exec "$id" chown -R "$(id -u):$(id -g)" "/results/$label"
     # The collectors read endpoints, topics and capacities from policy.json.
     py - "/results/$label/policy.json" "$((base+5))" "$block_size" "$prefill_slots" "$decode_slots" <<'PYPOLICY'
@@ -214,17 +250,26 @@ measure() (
             break
         fi
         if [[ $("${docker_cli[@]}" inspect -f '{{.State.Running}}' "${containers[i+1]}" 2>/dev/null) != true ]]; then
-            echo "Arm $label stopped while starting; see $r/prefill.log, $r/decode.log and $r/frontend.log" >&2
+            echo "Arm $label stopped while starting; see $r/prefill.log, $r/decode.log, $r/frontend.log and $r-serve.log" >&2
+            touch "$root/abort"
             exit 1
         fi
+        [[ ! -e $root/abort ]] || exit 1
         sleep 1
     done
+    if [[ ! -f $r/client-ready ]]; then
+        echo "Arm $label was not ready within STARTUP_TIMEOUT ($startup s); see $r/prefill.log, $r/decode.log and $r/frontend.log" >&2
+        touch "$root/abort"
+        exit 1
+    fi
+    # Every arm starts its replay together.
     for ((n=0; n<startup; n++)); do
         check_observers
         all_ready && break
+        [[ ! -e $root/abort ]] || exit 1
         sleep 1
     done
-    all_ready || { echo "Arm $label was ready but another arm was not within STARTUP_TIMEOUT" >&2; exit 1; }
+    all_ready || exit 1
     status=0
     pin=()
     if [[ -n ${client_cpus[i]:-} ]]; then pin=(taskset -c "${client_cpus[i]}"); fi
