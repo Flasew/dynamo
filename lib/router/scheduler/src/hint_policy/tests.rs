@@ -428,8 +428,10 @@ fn inputs<'a>() -> HintInputs<'a> {
     HintInputs {
         request_id: "request-1",
         worker: WorkerWithDpRank::new(1, 0),
+        worker_control_endpoint: None,
         isl_tokens: 8,
         block_size: 4,
+        routing_hashes: &[],
         worker_accepts_hints: true,
         session_context: None,
         committed_kv_copy: None,

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use super::{Commitments, HintContext, HintPolicy};
 use crate::kv_hints::{KvCopyLocations, KvCopySource, KvHint};
 use crate::types::SessionContext;
+use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_worker_selection::WorkerInputs;
 
@@ -65,8 +66,12 @@ impl<'a> BookedCopy<'a> {
 pub(crate) struct HintInputs<'a> {
     pub(crate) request_id: &'a str,
     pub(crate) worker: WorkerWithDpRank,
+    /// The booked rank's own advertised KV control endpoint, when it publishes one.
+    pub(crate) worker_control_endpoint: Option<&'a str>,
     pub(crate) isl_tokens: usize,
     pub(crate) block_size: u32,
+    /// The request's root-aligned token-block hashes; empty when the booking kept none.
+    pub(crate) routing_hashes: &'a [LocalBlockHash],
     /// Whether the booked worker advertises `router_hint`. Other workers get no hint, and their
     /// policies don't run.
     pub(crate) worker_accepts_hints: bool,
@@ -83,8 +88,10 @@ impl HintInputs<'_> {
         HintContext {
             request_id: self.request_id,
             worker: self.worker,
+            worker_control_endpoint: self.worker_control_endpoint,
             isl_tokens: self.isl_tokens,
             block_size: self.block_size,
+            routing_hashes: self.routing_hashes,
             session_context: self.session_context,
             committed_kv_copy: self
                 .committed_kv_copy

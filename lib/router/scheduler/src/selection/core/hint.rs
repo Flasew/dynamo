@@ -12,6 +12,8 @@ pub(super) struct BookingHint<'a> {
     pub(super) request_id: &'a str,
     pub(super) worker: WorkerWithDpRank,
     pub(super) isl_tokens: usize,
+    /// The request's root-aligned token-block hashes, kept for the role's hint policies.
+    pub(super) routing_hashes: &'a [dynamo_kv_hashing::LocalBlockHash],
     pub(super) session_context: Option<&'a SessionContext>,
     /// The booked worker's best copy source, when selection found one. When the partition's
     /// selection commits copies, this is the selected worker's offer, and the booking commits to
@@ -50,12 +52,16 @@ pub(super) fn booking_hint(
     }
     // Read the worker snapshot here and release its lock before any hint policy runs, so a slow
     // policy can't hold up worker updates for the partition.
-    let (worker_accepts_hints, booked_copy) = {
+    let (worker_accepts_hints, worker_control_endpoint, booked_copy) = {
         let workers = entry.workers_tx.borrow();
-        let worker_accepts_hints = workers
-            .get(&booking.worker.worker_id)
-            .and_then(|config| config.kv_hint_transfer_metadata_for_dp_rank(booking.worker.dp_rank))
-            .is_some();
+        let metadata = workers.get(&booking.worker.worker_id).and_then(|config| {
+            config.kv_hint_transfer_metadata_for_dp_rank(booking.worker.dp_rank)
+        });
+        let worker_accepts_hints = metadata.is_some();
+        // Copied out, like a copy's source address, so hint policies run without the snapshot.
+        let worker_control_endpoint = metadata
+            .and_then(|metadata| metadata.source_control_endpoint)
+            .map(str::to_owned);
         let booked_copy = booking
             .kv_copy_source
             .filter(|_| worker_accepts_hints)
@@ -65,7 +71,7 @@ pub(super) fn booking_hint(
                     .and_then(|candidates| kv_copy_locations(&*workers, candidates, &copy));
                 BookedCopy::new(copy, locations)
             });
-        (worker_accepts_hints, booked_copy)
+        (worker_accepts_hints, worker_control_endpoint, booked_copy)
     };
     if !worker_accepts_hints {
         if committed {
@@ -95,8 +101,10 @@ pub(super) fn booking_hint(
     let inputs = HintInputs {
         request_id: booking.request_id,
         worker: booking.worker,
+        worker_control_endpoint: worker_control_endpoint.as_deref(),
         isl_tokens: booking.isl_tokens,
         block_size: entry.block_size,
+        routing_hashes: booking.routing_hashes,
         worker_accepts_hints,
         session_context: booking.session_context,
         committed_kv_copy,

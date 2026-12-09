@@ -26,6 +26,7 @@ use std::sync::Arc;
 use crate::identity::RoutingPartitionRef;
 use crate::kv_hints::{KvCopyLocations, KvCopySource};
 use crate::types::SessionContext;
+use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_worker_selection::{SelectionConfig, WorkerInputs};
@@ -71,8 +72,10 @@ pub trait HintPolicy: Send + Sync + 'static {
 pub struct HintContext<'a> {
     pub(crate) request_id: &'a str,
     pub(crate) worker: WorkerWithDpRank,
+    pub(crate) worker_control_endpoint: Option<&'a str>,
     pub(crate) isl_tokens: usize,
     pub(crate) block_size: u32,
+    pub(crate) routing_hashes: &'a [LocalBlockHash],
     pub(crate) session_context: Option<&'a SessionContext>,
     pub(crate) committed_kv_copy: Option<&'a BookedCopy<'a>>,
     pub(crate) kv_copy_source: Option<&'a BookedCopy<'a>>,
@@ -89,9 +92,24 @@ impl<'a> HintContext<'a> {
         self.worker
     }
 
+    /// The booked rank's own KV control endpoint, as it advertises it to the router. An action
+    /// that names the booked worker as the source of a transfer, such as KVCR's `kv.move`, is
+    /// addressed by it. `None` when the rank consumes hints without being a source.
+    pub fn worker_control_endpoint(&self) -> Option<&'a str> {
+        self.worker_control_endpoint
+    }
+
     /// Exact incoming prompt length in tokens.
     pub fn isl_tokens(&self) -> usize {
         self.isl_tokens
+    }
+
+    /// The request's root-aligned token-block hashes: entry `i` is the router's own hash of
+    /// prompt block `i`, the identity KV events carry as a block's tokens hash. These are not
+    /// the engine's block hashes, which an action's payload names. Empty for a replayed
+    /// reservation and for a request that takes no cache credit.
+    pub fn routing_hashes(&self) -> &'a [LocalBlockHash] {
+        self.routing_hashes
     }
 
     /// Tokens per KV block in this partition.
