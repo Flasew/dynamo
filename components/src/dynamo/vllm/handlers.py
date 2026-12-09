@@ -6,6 +6,7 @@ import base64
 import binascii
 import functools
 import importlib
+import json
 import logging
 import math
 import os
@@ -833,6 +834,33 @@ def build_sampling_params(
     # and vLLM validates before the process_inputs clone reruns it.
     sampling_params.__post_init__()
     return sampling_params
+
+
+def _decode_handoff_kv_params() -> dict[str, Any]:
+    """Connector parameters this worker adds to each prefill handoff it decodes.
+
+    ``DYN_VLLM_DECODE_HANDOFF_KV_PARAMS`` is a JSON object of per-request vLLM
+    offloading-connector parameters. The handoff's own values win. A decode worker
+    that also runs an offloading tier uses it to keep that tier out of the handoff:
+    ``{"kv_load_tiers": []}`` stops the tier from deferring a request whose KV the
+    prefill worker already holds, and ``{"max_offload_tokens": 0}`` stops decode
+    from writing the handed-off prompt into its own host tiers.
+    """
+    raw = os.environ.get("DYN_VLLM_DECODE_HANDOFF_KV_PARAMS")
+    if not raw:
+        return {}
+    try:
+        params = json.loads(raw)
+    except ValueError:
+        params = None
+    if not isinstance(params, dict):
+        raise ValueError(
+            f"DYN_VLLM_DECODE_HANDOFF_KV_PARAMS must be a JSON object, got {raw!r}"
+        )
+    return params
+
+
+_DECODE_HANDOFF_KV_PARAMS = _decode_handoff_kv_params()
 
 
 def _update_kv_transfer_params(
@@ -4101,7 +4129,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self._validate_structural_tag_backend(sampling_params)
 
         if kv_params is not None:
-            _update_kv_transfer_params(sampling_params, kv_params)
+            _update_kv_transfer_params(
+                sampling_params, {**_DECODE_HANDOFF_KV_PARAMS, **kv_params}
+            )
             logger.debug(
                 f"Using disaggregated params from prefill for request {request_id}"
             )
