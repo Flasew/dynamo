@@ -194,12 +194,13 @@ json.dump({"mode": env["ARM_MODE"], "image": env["ARM_IMAGE"], "gpus": env["ARM_
         [[ $("${docker_cli[@]}" inspect -f '{{.State.Running}}' "$id" 2>/dev/null) == true ]] || break
         sleep 1
     done
-    if [[ ! -f "$root/$label/decode-events.json" ]]; then
+    if [[ ! -f "$root/$label/decode-events.json" ]] || \
+        [[ $("${docker_cli[@]}" inspect -f '{{.State.Running}}' "$id" 2>/dev/null) != true ]]; then
         echo "Arm $label did not start. Last lines of $root/$label-serve.log:" >&2
         tail -n 20 "$root/$label-serve.log" >&2 || true
         exit 1
     fi
-    "${docker_cli[@]}" exec "$id" chown -R "$(id -u):$(id -g)" "/results/$label"
+    "${docker_cli[@]}" exec "$id" chown -R "$(id -u):$(id -g)" "/results/$label" || true
     # The collectors read endpoints, topics and capacities from policy.json.
     py - "/results/$label/policy.json" "$((base+5))" "$block_size" "$prefill_slots" "$decode_slots" <<'PYPOLICY'
 import json, sys
@@ -250,7 +251,9 @@ measure() (
             break
         fi
         if [[ $("${docker_cli[@]}" inspect -f '{{.State.Running}}' "${containers[i+1]}" 2>/dev/null) != true ]]; then
-            echo "Arm $label stopped while starting; see $r/prefill.log, $r/decode.log, $r/frontend.log and $r-serve.log" >&2
+            echo "Arm $label stopped while starting; see $r/prefill.log, $r/decode.log and $r/frontend.log." >&2
+            echo "Last lines of $r-serve.log:" >&2
+            tail -n 20 "$r-serve.log" >&2 || true
             touch "$root/abort"
             exit 1
         fi
