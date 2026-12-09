@@ -10,6 +10,7 @@
 //! dynamo-kv-router.
 
 mod default;
+mod kvcr_decode_spill;
 mod output_length;
 pub mod router_modes;
 mod sticky_min_load;
@@ -53,6 +54,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     two_tier_cost_fn::register(registry)?;
     thunderagent::register(registry)?;
     output_length::register(registry)?;
+    kvcr_decode_spill::register(registry)?;
     Ok(())
 }
 

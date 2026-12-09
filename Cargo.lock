@@ -3781,6 +3781,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zmq",
 ]
 
 [[package]]

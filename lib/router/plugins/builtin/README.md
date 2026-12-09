@@ -15,6 +15,7 @@ SPDX-License-Identifier: Apache-2.0
 | Worker selection | `random`, `round-robin`, `least-loaded` | `src/router_modes/` |
 | Worker selection and request classifier | `thunderagent` | `src/thunderagent/` |
 | Request classifier | `output_length_prediction` | `src/output_length/` |
+| Request classifier and hint policy (experimental) | `kvcr-decode-spill` | `src/kvcr_decode_spill.rs` |
 
 Hosts link the crate directly. `default_registry` gives the default policy and the routing modes; `register` adds the named policies to a catalog.
 
