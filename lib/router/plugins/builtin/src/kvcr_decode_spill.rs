@@ -1017,3 +1017,515 @@ pub(super) fn register(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use dynamo_kv_router::plugins::experimental::kv_events::BlockHashValue;
+
+    use super::*;
+
+    /// Prefill has 10 slots (spill at 9, down to 7); decode has 100. No idle wait.
+    fn config() -> Config {
+        let config: Config = serde_json::from_value(parameters()).unwrap();
+        config.validate().unwrap();
+        config
+    }
+
+    fn parameters() -> serde_json::Value {
+        serde_json::json!({
+            "block_size": 4,
+            "prefill": {"control": "tcp://p:1", "events": "tcp://p:2", "topic": "p",
+                        "capacity_blocks": 10},
+            "decode": {"control": "tcp://d:1", "events": "tcp://d:2", "topic": "d",
+                       "capacity_blocks": 100},
+            "min_idle_ms": 0,
+        })
+    }
+
+    /// A state that has heard from prefill and holds `sessions` prompts of `len` blocks there,
+    /// each private to its session. Session `s` block `i` has engine hash `s * 100 + i` and
+    /// token-block hash `s * 1000 + i`.
+    fn seeded(sessions: u64, len: u64, now: Instant) -> State {
+        let mut state = State::default();
+        state.pools[PREFILL].cursor = Some(1);
+        for s in 1..=sessions {
+            let mut parent = None;
+            for i in 0..len {
+                let hash = s * 100 + i;
+                state.learn(parent, s * 1000 + i, hash, now);
+                state.stored(PREFILL, &[hash], now);
+                parent = Some(hash);
+            }
+        }
+        state
+    }
+
+    fn prompt(session: u64, len: u64) -> Vec<u64> {
+        (0..len).map(|i| session * 1000 + i).collect()
+    }
+
+    fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    /// Book a request that adds no block of its own beyond its prompt's known prefix.
+    fn book(
+        state: &mut State,
+        config: &Config,
+        id: &str,
+        prompt: Vec<u64>,
+        at: Instant,
+    ) -> Booking {
+        state.book(config, id, prompt, 0, at)
+    }
+
+    fn stored_event(
+        hashes: &[u64],
+        parent: Option<u64>,
+        tokens: Vec<u32>,
+        medium: &str,
+        ownership: Option<&str>,
+    ) -> RawKvEvent {
+        RawKvEvent::BlockStored {
+            block_hashes: hashes
+                .iter()
+                .copied()
+                .map(BlockHashValue::Unsigned)
+                .collect(),
+            parent_block_hash: parent.map(BlockHashValue::Unsigned),
+            // vLLM announces a block it never stored itself with no tokens and size 0.
+            block_size: if tokens.is_empty() { 0 } else { 4 },
+            token_ids: tokens,
+            medium: Some(medium.to_string()),
+            lora_name: None,
+            cache_namespace: None,
+            block_mm_infos: None,
+            is_eagle: None,
+            group_idx: Some(0),
+            kv_cache_spec_kind: Some(KvCacheSpecKind::FullAttention),
+            kv_cache_spec_sliding_window: None,
+            locality: None,
+            ownership: ownership.map(str::to_owned),
+            session_id: None,
+        }
+    }
+
+    fn removed_event(hashes: &[u64], ownership: Option<&str>) -> RawKvEvent {
+        RawKvEvent::BlockRemoved {
+            block_hashes: hashes
+                .iter()
+                .copied()
+                .map(BlockHashValue::Unsigned)
+                .collect(),
+            medium: Some("CPU".to_string()),
+            group_idx: Some(0),
+            kv_cache_spec_kind: None,
+            kv_cache_spec_sliding_window: None,
+            locality: None,
+            ownership: ownership.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn nothing_moves_below_the_high_watermark() {
+        let start = Instant::now();
+        // 8 of 10 slots is below 85%.
+        let mut state = seeded(2, 4, start);
+        let booking = book(&mut state, &config(), "r", prompt(9, 2), start + secs(5));
+        assert_eq!(booking, Booking::default());
+    }
+
+    #[test]
+    fn spills_the_least_recently_requested_prompt_tail_first_down_to_the_low_watermark() {
+        let start = Instant::now();
+        let config = config();
+        // Three prompts of three blocks: 9 of 10 slots.
+        let mut state = seeded(3, 3, start);
+        // Prompt 3 was requested after the others were stored, then prompt 2 is booked.
+        state.chain(&config, prompt(3, 3), start + secs(1));
+        let booking = book(&mut state, &config, "a", prompt(2, 3), start + secs(2));
+        // Two blocks bring 9 down to 7. They come from prompt 1, deepest first.
+        assert_eq!(booking.moves, vec![vec![102, 101]]);
+        assert!(booking.fetch.is_empty());
+        // Named blocks already count as leaving, so the next booking adds nothing.
+        let booking = book(&mut state, &config, "b", prompt(3, 3), start + secs(3));
+        assert!(booking.moves.is_empty());
+        // Prefill reporting them gone is the confirmation.
+        state.removed(PREFILL, &[102, 101]);
+        assert!(state.moving.is_empty());
+        assert_eq!(state.counters.confirmed_blocks, 2);
+    }
+
+    #[test]
+    fn makes_room_for_the_blocks_booked_requests_are_about_to_add() {
+        let start = Instant::now();
+        let config = config();
+        // Six of 10 slots: not tight until a request arrives that will add four.
+        let mut state = seeded(2, 3, start);
+        state.chain(&config, prompt(2, 3), start + secs(1));
+        let booking = state.book(&config, "a", prompt(9, 4), 4, start + secs(2));
+        // Six held plus four coming is 10; three leave to reach 7.
+        assert_eq!(booking.moves, vec![vec![102, 101, 100]]);
+        assert_eq!(state.incoming, 4);
+        // A second request booked meanwhile sees the first one's blocks as already there: its
+        // own two take the projection to 12, less the three already leaving.
+        let booking = state.book(&config, "b", prompt(8, 2), 2, start + secs(3));
+        assert_eq!(booking.moves, vec![vec![202, 201]]);
+        // Once the first request's prefill hop is over its blocks are counted where they landed.
+        state.release(&config, "a", start + secs(4));
+        assert_eq!(state.incoming, 2);
+    }
+
+    #[test]
+    fn a_retry_books_once_and_a_request_without_an_id_counts_for_its_own_booking_only() {
+        let start = Instant::now();
+        let config = config();
+        // The same request booked twice holds its prefix once.
+        let mut state = seeded(1, 2, start);
+        state.book(&config, "a", prompt(1, 4), 4, start + secs(1));
+        state.book(&config, "a", prompt(1, 4), 4, start + secs(2));
+        assert_eq!(state.incoming, 2);
+        assert_eq!(state.pins[&100], 1);
+        // A request without an ID still makes room for its own blocks and leaves nothing behind.
+        let mut state = seeded(2, 3, start);
+        state.chain(&config, prompt(2, 3), start + secs(1));
+        let booking = state.book(&config, "", prompt(9, 4), 4, start + secs(2));
+        assert_eq!(booking.moves, vec![vec![102, 101, 100]]);
+        assert_eq!(state.incoming, 0);
+        assert!(state.booked.is_empty());
+    }
+
+    #[test]
+    fn a_request_in_its_prefill_hop_keeps_its_prefix_however_old() {
+        let start = Instant::now();
+        let config = config();
+        // Six blocks: below the watermark, so booking prompt 1 moves nothing.
+        let mut state = seeded(3, 2, start);
+        let booking = book(&mut state, &config, "s1", prompt(1, 2), start + secs(1));
+        assert!(booking.moves.is_empty());
+        // Unrelated blocks fill the pool while request s1 is still prefilling.
+        state.stored(PREFILL, &[900, 901, 902], start + secs(2));
+        state.chain(&config, prompt(2, 2), start + secs(3));
+        let booking = book(&mut state, &config, "", prompt(9, 1), start + secs(20));
+        // Prompt 3 is the oldest unpinned prompt, so it goes first.
+        assert_eq!(booking.moves, vec![vec![301, 300]]);
+        state.removed(PREFILL, &[301, 300]);
+        // Refill. Prompt 1 is now the oldest, but s1 still needs it.
+        state.stored(PREFILL, &[903, 904], start + secs(21));
+        let booking = book(&mut state, &config, "", prompt(9, 1), start + secs(22));
+        assert_eq!(booking.moves, vec![vec![900, 901]]);
+        state.removed(PREFILL, &[900, 901]);
+        // Without the hold, prompt 1 is what goes.
+        state.unpin("s1");
+        state.stored(PREFILL, &[905, 906], start + secs(23));
+        let booking = book(&mut state, &config, "", prompt(9, 1), start + secs(24));
+        assert_eq!(booking.moves, vec![vec![101, 100]]);
+    }
+
+    #[test]
+    fn a_finished_prefill_hop_stamps_the_whole_prefix_with_one_time() {
+        let start = Instant::now();
+        let config = config();
+        let mut state = seeded(1, 2, start);
+        // The request's prompt is four blocks; only the first two exist yet.
+        state.book(&config, "a", prompt(1, 4), 4, start + secs(1));
+        assert_eq!(state.incoming, 2);
+        // It computes the other two, which reach the pool at different times.
+        state.learn(Some(101), 1002, 102, start + secs(2));
+        state.stored(PREFILL, &[102], start + secs(2));
+        state.learn(Some(102), 1003, 103, start + secs(3));
+        state.stored(PREFILL, &[103], start + secs(3));
+        state.release(&config, "a", start + secs(4));
+        // The prompt now ages as one unit, deepest block first.
+        for (depth, hash) in [100, 101, 102, 103].into_iter().enumerate() {
+            assert_eq!(state.blocks[&hash].last_use, start + secs(4));
+            assert_eq!(state.blocks[&hash].depth, depth as u32);
+        }
+        assert!(state.pins.is_empty());
+    }
+
+    #[test]
+    fn an_unconfirmed_move_and_an_unreleased_request_both_expire() {
+        let start = Instant::now();
+        let config = config();
+        let mut state = seeded(3, 3, start);
+        state.chain(&config, prompt(3, 3), start + secs(1));
+        let booking = book(&mut state, &config, "a", prompt(2, 3), start + secs(2));
+        assert_eq!(booking.moves, vec![vec![102, 101]]);
+        // Neither the removal nor the decode dispatch is ever observed.
+        let booking = book(&mut state, &config, "b", prompt(9, 1), start + secs(120));
+        assert_eq!(state.counters.expired_blocks, 2);
+        assert!(!state.booked.contains_key("a"));
+        // The same blocks are named again.
+        assert_eq!(booking.moves, vec![vec![102, 101]]);
+    }
+
+    #[test]
+    fn reads_back_the_part_of_a_prefix_that_decode_holds() {
+        let start = Instant::now();
+        let config = Config {
+            mode: Mode::Readback,
+            ..config()
+        };
+        let mut state = seeded(1, 4, start);
+        // The tail left prefill and is on decode. The first block is on both.
+        state.removed(PREFILL, &[102, 103]);
+        state.stored(DECODE, &[100, 102, 103], start);
+        let booking = book(&mut state, &config, "r", prompt(1, 4), start);
+        // Everything decode holds is named, in prompt order. Block 101 is only on prefill.
+        assert_eq!(booking.fetch, vec![100, 102, 103]);
+        assert!(booking.moves.is_empty());
+        // Nothing is read back when decode adds nothing to what prefill holds.
+        let mut state = seeded(1, 4, start);
+        state.stored(DECODE, &[100, 101], start);
+        let booking = book(&mut state, &config, "r", prompt(1, 4), start);
+        assert!(booking.fetch.is_empty());
+    }
+
+    #[test]
+    fn blocks_behind_a_gap_do_not_justify_a_read_back() {
+        let start = Instant::now();
+        let config = Config {
+            mode: Mode::Readback,
+            ..config()
+        };
+        let mut state = seeded(1, 4, start);
+        // Block 101 is gone from both pools, so the engine's lookup stops there: decode's
+        // copies of 102 and 103 cannot be reached.
+        state.removed(PREFILL, &[101, 102, 103]);
+        state.stored(DECODE, &[102, 103], start);
+        let booking = book(&mut state, &config, "r", prompt(1, 4), start);
+        assert!(booking.fetch.is_empty());
+        assert_eq!(state.counters.fetch_hints, 0);
+    }
+
+    #[test]
+    fn readback_mode_never_moves() {
+        let start = Instant::now();
+        let config = Config {
+            mode: Mode::Readback,
+            ..config()
+        };
+        let mut state = seeded(3, 3, start);
+        let booking = book(&mut state, &config, "a", prompt(9, 1), start + secs(5));
+        assert!(booking.moves.is_empty());
+    }
+
+    #[test]
+    fn blocks_decode_already_holds_move_for_free_and_the_rest_need_room() {
+        let start = Instant::now();
+        // Decode has 10 slots and may fill 9.
+        let mut config = config();
+        config.decode.capacity_blocks = 10;
+        // Decode holds prompt 1 and five unrelated blocks: one slot of room.
+        let mut state = seeded(3, 3, start);
+        state.stored(DECODE, &[100, 101, 102, 900, 901, 902, 903, 904], start);
+        state.chain(&config, prompt(2, 3), start + secs(1));
+        let booking = book(&mut state, &config, "a", prompt(3, 3), start + secs(2));
+        // Prompt 1 is already there, so both victims move without taking room.
+        assert_eq!(booking.moves, vec![vec![102, 101]]);
+        assert_eq!(state.counters.moved_duplicates, 2);
+        // With eight unrelated blocks on decode, only one victim fits.
+        let mut state = seeded(3, 3, start);
+        state.stored(DECODE, &[900, 901, 902, 903, 904, 905, 906, 907], start);
+        state.chain(&config, prompt(2, 3), start + secs(1));
+        let booking = book(&mut state, &config, "a", prompt(3, 3), start + secs(2));
+        assert_eq!(booking.moves, vec![vec![102]]);
+    }
+
+    #[test]
+    fn older_blocks_decode_has_no_room_for_do_not_hold_back_free_moves() {
+        let start = Instant::now();
+        // Decode has 10 slots and may fill 9. It holds the tail of prompt 3 and seven unrelated
+        // blocks, so it has no room left.
+        let mut config = config();
+        config.decode.capacity_blocks = 10;
+        let mut state = seeded(3, 3, start);
+        state.stored(
+            DECODE,
+            &[301, 302, 900, 901, 902, 903, 904, 905, 906],
+            start,
+        );
+        // Prompt 1 is the oldest and decode lacks all of it.
+        state.chain(&config, prompt(3, 3), start + secs(1));
+        let booking = book(&mut state, &config, "a", prompt(2, 3), start + secs(2));
+        assert_eq!(booking.moves, vec![vec![302, 301]]);
+        assert_eq!(state.counters.moved_duplicates, 2);
+    }
+
+    #[test]
+    fn a_block_decode_lacks_waits_longer_before_it_is_moved() {
+        let start = Instant::now();
+        let config = Config {
+            payload_min_idle_ms: 10_000,
+            ..config()
+        };
+        // Decode already holds the tail of prompt 1, not its first block.
+        let mut state = seeded(3, 3, start);
+        state.stored(DECODE, &[101, 102], start);
+        state.chain(&config, prompt(2, 3), start + secs(1));
+        state.chain(&config, prompt(3, 3), start + secs(1));
+        // Five seconds on, only the blocks decode holds are named.
+        let booking = book(&mut state, &config, "", prompt(9, 1), start + secs(5));
+        assert_eq!(booking.moves, vec![vec![102, 101]]);
+        state.removed(PREFILL, &[102, 101]);
+        state.stored(PREFILL, &[900, 901], start + secs(5));
+        // Once the rest has been idle long enough it moves with its payload.
+        let booking = book(&mut state, &config, "", prompt(9, 1), start + secs(12));
+        assert_eq!(booking.moves, vec![vec![100, 202]]);
+    }
+
+    #[test]
+    fn a_block_in_a_move_is_named_for_read_back() {
+        let start = Instant::now();
+        let config = config();
+        let mut state = seeded(3, 3, start);
+        state.chain(&config, prompt(3, 3), start + secs(1));
+        // Booking prompt 2 names 102 and 101 in a move. Decode holds neither yet.
+        let booking = book(&mut state, &config, "a", prompt(2, 3), start + secs(2));
+        assert_eq!(booking.moves, vec![vec![102, 101]]);
+        // Prompt 1 returns while the move is in flight. Its blocks may be gone from prefill by
+        // the time it runs, so they are named.
+        let booking = book(&mut state, &config, "b", prompt(1, 3), start + secs(3));
+        assert_eq!(booking.fetch, vec![101, 102]);
+        // The move lands: the same blocks are named from decode's inventory.
+        state.stored(DECODE, &[101, 102], start + secs(4));
+        state.removed(PREFILL, &[101, 102]);
+        let booking = book(&mut state, &config, "c", prompt(1, 3), start + secs(5));
+        assert_eq!(booking.fetch, vec![101, 102]);
+    }
+
+    #[test]
+    fn a_reset_stream_forgets_the_pool_instead_of_guessing() {
+        let start = Instant::now();
+        let config = config();
+        let mut state = seeded(3, 3, start);
+        state.stored(DECODE, &[100, 101, 102], start);
+        state.removed(PREFILL, &[100, 101, 102]);
+        state.reset(DECODE);
+        // Decode's contents are unknown, so nothing is read back from it.
+        let booking = book(&mut state, &config, "r", prompt(1, 3), start);
+        assert!(booking.fetch.is_empty());
+        state.moving.insert(200, start);
+        state.reset(PREFILL);
+        assert!(state.moving.is_empty());
+        assert!(state.pools[PREFILL].resident.is_empty());
+        assert_eq!(state.counters.stream_resets, 2);
+    }
+
+    #[test]
+    fn a_pool_that_has_not_been_heard_from_is_not_spilled() {
+        let start = Instant::now();
+        let mut state = seeded(3, 3, start);
+        state.pools[PREFILL].cursor = None;
+        let booking = book(&mut state, &config(), "a", prompt(9, 1), start + secs(5));
+        assert!(booking.moves.is_empty());
+    }
+
+    #[test]
+    fn events_teach_ancestry_and_only_kvcr_owned_ones_change_a_pool() {
+        let now = Instant::now();
+        let config = config();
+        let mut state = State::default();
+        let tokens: Vec<u32> = (1..=8).collect();
+        let prompt: Vec<u64> = compute_block_hash_for_seq(&tokens, 4, Default::default())
+            .iter()
+            .map(|hash| hash.0)
+            .collect();
+        // A GPU store of two blocks teaches their ancestry and is not pool residency.
+        let gpu = stored_event(&[11, 12], None, tokens.clone(), "GPU", None);
+        state.apply(&config, PREFILL, gpu, now);
+        assert!(state.pools[PREFILL].resident.is_empty());
+        assert_eq!(state.chain(&config, prompt.clone(), now), vec![11, 12]);
+        // Neither is a store in vLLM's own host tier.
+        let own_tier = stored_event(&[11], None, tokens[..4].to_vec(), "CPU", None);
+        state.apply(&config, PREFILL, own_tier, now);
+        assert!(state.pools[PREFILL].resident.is_empty());
+        // The KVCR-owned stores are, one event per block, each naming its parent.
+        let first = stored_event(&[11], None, tokens[..4].to_vec(), "CPU", Some("kvcr"));
+        let second = stored_event(&[12], Some(11), tokens[4..].to_vec(), "CPU", Some("kvcr"));
+        state.apply(&config, PREFILL, first, now);
+        state.apply(&config, PREFILL, second, now);
+        assert_eq!(state.pools[PREFILL].resident.len(), 2);
+        // A block that reached decode through a move is announced without tokens.
+        let moved_in = stored_event(&[12], None, Vec::new(), "CPU", Some("kvcr"));
+        state.apply(&config, DECODE, moved_in, now);
+        assert!(state.pools[DECODE].resident.contains(&12));
+        assert_eq!(state.chain(&config, prompt, now), vec![11, 12]);
+        // A removal from vLLM's own tier leaves the pool alone. A KVCR removal does not.
+        state.apply(&config, PREFILL, removed_event(&[12], None), now);
+        assert!(state.pools[PREFILL].resident.contains(&12));
+        state.apply(&config, PREFILL, removed_event(&[12], Some("kvcr")), now);
+        assert!(!state.pools[PREFILL].resident.contains(&12));
+        // An engine cache reset names no owner and keeps the pool. A KVCR clear empties it.
+        let engine_reset = RawKvEvent::AllBlocksCleared { ownership: None };
+        state.apply(&config, PREFILL, engine_reset, now);
+        assert!(state.pools[PREFILL].resident.contains(&11));
+        let kvcr_clear = RawKvEvent::AllBlocksCleared {
+            ownership: Some("kvcr".to_string()),
+        };
+        state.apply(&config, PREFILL, kvcr_clear, now);
+        assert!(state.pools[PREFILL].resident.is_empty());
+    }
+
+    #[test]
+    fn actions_use_the_kvcr_wire_shape_and_ride_only_on_prefill_bookings() {
+        let start = Instant::now();
+        let mut state = seeded(3, 3, start);
+        // Prompt 3's first block lives only on decode; prompt 2 was requested after prompt 1.
+        state.removed(PREFILL, &[300]);
+        state.stored(DECODE, &[300], start);
+        state.stored(PREFILL, &[400], start + secs(1));
+        state.chain(&config(), prompt(2, 3), start + secs(1));
+        let shared = Shared {
+            config: config(),
+            state: Mutex::new(state),
+            warned_other_endpoint: AtomicBool::new(false),
+        };
+        let on_decode = shared.actions(Some("tcp://d:1"), "r", prompt(3, 3), 12);
+        assert!(on_decode.is_empty());
+        assert!(shared.actions(None, "r", prompt(3, 3), 12).is_empty());
+        // Twelve tokens are three blocks, of which prefill holds two: one more is coming, so
+        // three leave to bring 10 down to 7.
+        let actions = shared.actions(Some("tcp://p:1"), "r", prompt(3, 3), 12);
+        assert_eq!(actions.len(), 2);
+        let (fetch, moved) = (&actions[0], &actions[1]);
+        assert_eq!(
+            (fetch.action_type.as_str(), fetch.action_version.as_str()),
+            ("kv.fetch", "1.0")
+        );
+        assert_eq!(
+            serde_json::to_value(&fetch.payload).unwrap(),
+            serde_json::json!({"block_hashes": [300], "source_control_endpoint": "tcp://d:1"})
+        );
+        assert_eq!(
+            (moved.action_type.as_str(), moved.action_version.as_str()),
+            ("kv.move", "1.0")
+        );
+        assert_eq!(
+            serde_json::to_value(&moved.payload).unwrap(),
+            serde_json::json!({
+                "block_hashes": [102, 101, 100],
+                "destination_control_endpoint": "tcp://d:1",
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_parameters_that_cannot_work() {
+        let with = |key: &str, value: serde_json::Value| {
+            let mut parameters = parameters();
+            parameters[key] = value;
+            serde_json::from_value::<Config>(parameters)
+                .map_err(|error| error.to_string())
+                .and_then(|config| config.validate())
+        };
+        assert!(with("mode", serde_json::json!("spill")).is_ok());
+        assert!(with("mode", serde_json::json!("readback")).is_ok());
+        assert!(with("mode", serde_json::json!("pressure")).is_err());
+        assert!(with("low_watermark", serde_json::json!(0.9)).is_err());
+        assert!(with("max_actions_per_booking", serde_json::json!(32)).is_err());
+        assert!(with("block_size", serde_json::json!(0)).is_err());
+        assert!(with("unknown", serde_json::json!(1)).is_err());
+    }
+}
