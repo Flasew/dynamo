@@ -1,0 +1,33 @@
+--- a/vllm/v1/kv_offload/tiering/kvcr/manager.py
++++ b/vllm/v1/kv_offload/tiering/kvcr/manager.py
+@@ -2,8 +2,10 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """vLLM secondary-tier adapter for KVCR."""
+ 
++import contextlib
+ import ctypes
+ import mmap
++import os
+ import socket
+ import time
+ import uuid
+@@ -396,6 +398,19 @@
+                 local_mapping = mmap.mmap(
+                     -1, secondary_g2_slots * self.block_size_bytes
+                 )
++                if os.environ.get("KVCR_POOL_PREFAULT") == "1":
++                    # Fault the pool in now, as the host tier does for its region. A first
++                    # write to an untouched page runs at about a quarter of the rate of
++                    # later writes. 14 is MADV_HUGEPAGE, 23 is MADV_POPULATE_WRITE.
++                    started = time.monotonic()
++                    with contextlib.suppress(OSError):
++                        local_mapping.madvise(14)
++                    local_mapping.madvise(23)
++                    logger.info(
++                        "KVCR pool pre-faulted: %.1f GiB in %.1f s",
++                        len(local_mapping) / 2**30,
++                        time.monotonic() - started,
++                    )
+                 local_dram = LocalDramOptions(
+                     pools=[
+                         (

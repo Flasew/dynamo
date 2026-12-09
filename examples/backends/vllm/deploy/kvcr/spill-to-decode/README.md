@@ -15,6 +15,11 @@ actions ride on ordinary requests; nothing is sent out of band.
 Built and measured against Dynamo `679f73f`, KVCR `8839674` and vLLM 0.34.0 on one host with
 eight A100-80GB GPUs. Measurements on five models are in [RESULTS.md](RESULTS.md).
 
+Sections 1 to 5 describe that first policy. Measuring it showed that most of the KV it moves does
+not need to move at all: [section 6](#6-second-generation-prefill-where-the-kv-is) describes a
+second policy that prefills a turn on the decode worker when little of it is new, and
+[RESULTS-V2.md](RESULTS-V2.md) has its measurements.
+
 ## 1. Running KVCR on the decode worker
 
 No KVCR change is needed. The decode worker gets the same connector stack as prefill, with its
@@ -184,6 +189,8 @@ RUN_DIR="$PWD/run-spill" SPILL_POLICY=spill bash "$example/serve.sh"    # or rea
 | `KVCR_OPERATION_TIMEOUT_MS`, `KVCR_ABANDON_TIMEOUT_MS` | 30000, three times that | KVCR deadlines. |
 | `KVCR_TELEMETRY` | 0 | See section 1. |
 | `SPILL_PARAMETERS` | unset | JSON merged into the plugin's parameters. |
+| `LOCAL_PREFILL_TOKENS` | unset | Section 6. Prefill a request on its decode worker when that worker would compute fewer tokens than this. |
+| `KVCR_POOL_PREFAULT` | 0 | 1 faults the KVCR pools in at start. Needs the adapter patch in `patches/`. |
 | `EXTRA_VLLM_ARGS` | unset | Extra `dynamo.vllm` arguments for both workers, such as `--trust-remote-code`. |
 
 The frontend logs one `kvcr-decode-spill hints` line per booking that carries an action and one
@@ -207,3 +214,62 @@ The larger cache only matters when all of these hold.
   failures in the prefill worker's metrics mean it does not.
 - **The model computes much per KV byte.** Read-back runs at a few GB/s on one path. It pays off
   most on models whose KV is small for their size: few KV heads, or latent attention.
+
+## 6. Second generation: prefill where the KV is
+
+In this workload a warm turn reuses a prefix of 16k to 49k tokens and adds about 0.6k to 1.7k new
+ones. The prefix is on the decode worker, which generated from it a moment ago. The first policy
+reads it back to prefill, computes the few new tokens there and hands everything to decode again.
+The second policy leaves it where it is.
+
+**The rule.** A request is prefilled on its decode worker, with no prefill hop and no KV
+transfer, when the tokens that worker would have to compute are fewer than
+
+```text
+T = R x S
+```
+
+- `R` is the worker's prefill rate in tokens per second: prompt tokens computed over prefill
+  time, from the vLLM metrics of any run.
+- `S` is the longest pause one such prefill may add to the streams already decoding on that
+  worker. The measurements use 0.5 s.
+
+Every other request takes the prefill hop as before. With `SPILL_POLICY=readback` it still reads
+back whatever prefix decode holds; with `off` it computes its whole prompt.
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| `LOCAL_PREFILL_TOKENS` | `R x 0.5` | Turns on the router's conditional disaggregation with this threshold, switches its ratio test off and credits decode's host tier in full. |
+| `DECODE_HOST_BYTES` | The spare decode memory; at least sessions x largest prompt x KV bytes per token | The router's index sees a decode worker's GPU and vLLM host tier, not its KVCR pool. With the host tier, a session whose prefix has left the GPU is still prefilled on decode. |
+| `SPILL_POLICY` | `off` or `readback` | `readback` adds the plugin's `kv.fetch` for the requests that still take the hop. |
+| `PREFILL_SLOTS`, `DECODE_SLOTS` | 0 with `off`; as before with `readback` | Without the plugin neither pool is used. With it only decode's is read. |
+
+`R x 0.5 s` for the models measured: 5,688 (Llama 3.1 8B), 4,332 (DeepSeek-V2-Lite), 2,052
+(GLM-4-32B), 2,167 (DeepSeek-R1-Distill-Qwen-32B), 1,819 (Kimi-Dev-72B).
+
+**What changed in Dynamo.** Three lines in `lib/router/worker-selection/src/conditional_disagg.rs`:
+a ratio threshold of 1.0 switches the ratio test off, so a small request with no cached prefix
+qualifies too. Everything else is existing router behaviour, set by `serve.sh` through
+`DYN_ROUTER_CONDITIONAL_DISAGG`, `DYN_ROUTER_CONDITIONAL_DISAGG_CONFIG` and
+`DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`.
+
+**What it no longer uses.** `kv.move`, the watermarks and the prefill KVCR pool: that pool
+served under 2% of blocks in the first policy's runs. Read-back remains only as a fallback for
+the turns over the threshold.
+
+**Pool pre-fault.** The vLLM KVCR adapter maps a pool without touching it, so the first write to
+each page faults and zero-fills it and runs at about a quarter of the later rate. A decode worker
+does those writes on the one thread that also serves read-backs. `patches/vllm-kvcr-pool-prefault.patch`
+adds `KVCR_POOL_PREFAULT=1`. It matters wherever a KVCR pool is written, which is the first
+policy and `readback`.
+
+Known limits:
+
+- The decode worker becomes the bound. More streams decode at once, so each is slower, and a
+  decode worker whose GPU cannot hold its concurrent prompts queues them itself.
+- The threshold bounds one pause, not their sum. It does not look at how many streams are
+  decoding or at how long the prefill queue is.
+- The router decides on what its index credits to the decode worker. If that copy has gone, the
+  decode worker computes the missing prefix itself and nothing reports it.
+- One prefill and one decode worker. With several decode workers the turn must land on the one
+  that holds the prefix, which the router's cost function does not guarantee.

@@ -85,10 +85,23 @@ if [[ ${DECODE_SELF_OFFLOAD:-1} == 0 ]]; then
 fi
 handoff_params=('' "$decode_handoff")
 
+# Prefill a request on its decode worker, with no prefill hop, when the tokens that worker
+# would have to compute number fewer than LOCAL_PREFILL_TOKENS. The router counts what the
+# decode worker holds on its GPU and, at full weight, in its vLLM host tier.
+frontend_env=()
+if [[ -n ${LOCAL_PREFILL_TOKENS:-} ]]; then
+    frontend_env=(
+        DYN_ROUTER_CONDITIONAL_DISAGG=1
+        "DYN_ROUTER_CONDITIONAL_DISAGG_CONFIG={\"eff_isl_threshold\":$LOCAL_PREFILL_TOKENS,\"eff_isl_ratio_threshold\":1.0}"
+        DYN_ROUTER_HOST_CACHE_HIT_WEIGHT=1.0
+    )
+fi
+
 print_launch_banner "KVCR prefill and decode (TP$TP_SIZE, $SPILL_POLICY)" "$MODEL" \
     "$DYN_HTTP_PORT" "Logs and configuration: $RUN_DIR"
 trap dynamo_exit_trap EXIT
-DYN_SYSTEM_PORT=$system_port python3 -m dynamo.frontend --router-mode kv \
+env ${frontend_env[@]+"${frontend_env[@]}"} DYN_SYSTEM_PORT=$system_port \
+    python3 -m dynamo.frontend --router-mode kv \
     ${policy_args[@]+"${policy_args[@]}"} >"$RUN_DIR/frontend.log" 2>&1 &
 
 roles=(prefill decode)
