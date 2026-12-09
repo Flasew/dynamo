@@ -240,9 +240,9 @@ back whatever prefix decode holds; with `off` it computes its whole prompt.
 | Setting | Value | Why |
 | --- | --- | --- |
 | `LOCAL_PREFILL_TOKENS` | `R x 0.5` | Turns on the router's conditional disaggregation with this threshold, switches its ratio test off and credits decode's host tier in full. |
-| `DECODE_HOST_BYTES` | The spare decode memory; at least sessions x largest prompt x KV bytes per token | The router's index sees a decode worker's GPU and vLLM host tier, not its KVCR pool. With the host tier, a session whose prefix has left the GPU is still prefilled on decode. |
+| `DECODE_HOST_BYTES` | The spare decode memory; at least the sessions' distinct prompt tokens x KV bytes per token | The router's index sees a decode worker's GPU and vLLM host tier, not its KVCR pool. With the host tier, a session whose prefix has left the GPU is still prefilled on decode. |
 | `SPILL_POLICY` | `off` or `readback` | `readback` adds the plugin's `kv.fetch` for the requests that still take the hop. |
-| `PREFILL_SLOTS`, `DECODE_SLOTS` | 0 with `off`; as before with `readback` | Without the plugin neither pool is used. With it only decode's is read. |
+| `PREFILL_SLOTS`, `DECODE_SLOTS` | 0 with `off`; as before with `readback` | Without the plugin neither pool is used. With it only decode's is read, but the plugin still needs both above 0. |
 
 `R x 0.5 s` for the models measured: 5,688 (Llama 3.1 8B), 4,332 (DeepSeek-V2-Lite), 2,052
 (GLM-4-32B), 2,167 (DeepSeek-R1-Distill-Qwen-32B), 1,819 (Kimi-Dev-72B).
@@ -254,7 +254,7 @@ qualifies too. Everything else is existing router behaviour, set by `serve.sh` t
 `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`.
 
 **What it no longer uses.** `kv.move`, the watermarks and the prefill KVCR pool: that pool
-served under 2% of blocks in the first policy's runs. Read-back remains only as a fallback for
+served under 2% of blocks in 13 of the first policy's 15 runs. Read-back remains only as a fallback for
 the turns over the threshold.
 
 **Pool pre-fault.** The vLLM KVCR adapter maps a pool without touching it, so the first write to
@@ -273,3 +273,25 @@ Known limits:
   decode worker computes the missing prefix itself and nothing reports it.
 - One prefill and one decode worker. With several decode workers the turn must land on the one
   that holds the prefix, which the router's cost function does not guarantee.
+
+## 7. Comparing the configurations
+
+`bench/compare.sh` runs the baseline, policy 1 and policy 2 for one model from a container
+image and prints one table row per arm:
+
+```bash
+bash bench/compare.sh bench/configs/glm-4-32b.env /models/glm-4-32b-0414 results/glm
+```
+
+| In `bench/` | What it is |
+| --- | --- |
+| `compare.sh` | The three arms for one settings file. |
+| `run_arms.sh` | Any set of arms side by side; its header lists every variable. |
+| `configs/` | The settings each model was measured with, and `smoke.env` for a ten-minute check. |
+| `manifests/` | The AgentX requests: the full cohort, the cohort scaled to a third, and both with outputs capped at 16 tokens. |
+| `agentx/` | The replay client and collectors. |
+| `table.py`, `summarize_v2.py` | One row, or one block, per arm. |
+
+The host needs only bash, docker and GPUs. The image only serves: everything in `bench/` is
+mounted into containers at run time, so it can be changed without rebuilding.
+
