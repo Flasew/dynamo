@@ -197,21 +197,21 @@ more of prompt tokens in every arm. Its off arm matches this one (170.8 tokens/s
 
 ## Reproducing
 
-`bench/run_arms.sh` starts the arms side by side, waits for both, replays the manifest and
-collects telemetry; `bench/summarize.py RESULTS_DIR` prints the tables' inputs, and
-`bench/summarize.py RESULTS_DIR --decode` adds the per-turn TTFT and output speed. They use the
-AgentX collectors from the `kvcr-decode-poc` branch (`HARNESS_DIR`), and
-`bench/scale_manifest.py` makes the scaled and capped manifests from that branch's `holdout32`
-manifest. Example, GLM-4-32B pair2:
+`bench/run_arms.sh` starts the arms side by side from one image, waits for all of them, replays
+the manifest against each and collects telemetry. The host needs only bash, docker and the GPUs;
+the replay client and collectors (`bench/agentx/`) run in a helper container from the same image.
+`bench/summarize_v2.py RESULTS_DIR` prints a block per arm and `bench/table.py RESULTS_DIR` one
+table row per arm. `bench/scale_manifest.py` makes the scaled manifests from `holdout32`.
+Example, GLM-4-32B pair2:
 
 ```bash
-IMAGE=dynamo-kvcr:spill-to-decode-claude-v5 MODEL_DIR=/raid/wafrank/models/glm-4-32b-0414 \
+IMAGE=dynamo-kvcr-spill-to-decode:latest MODEL_DIR=/models/glm-4-32b-0414 \
 ARMS="off spill" ARM_GPUS="4,5,6,7 0,1,2,3" TP_SIZE=2 BLOCK_SIZE=256 MAX_MODEL_LEN=32768 \
 PREFILL_SLOTS=512 DECODE_SLOTS=8192 PREFILL_HOST_BYTES=17179869184 DECODE_HOST_BYTES=17179869184 \
 PREFILL_GPU_KV_BYTES=4294967296 CONCURRENCY=32 PREFILL_QUEUE_FRAC=30 \
 SPILL_PARAMETERS='{"high_watermark":0.7,"low_watermark":0.4,"pin_ttl_ms":120000,"payload_min_idle_ms":15000}' \
-bash bench/run_arms.sh manifests/holdout32-div3.json RESULTS_DIR
+bash bench/run_arms.sh holdout32-div3.json RESULTS_DIR
 ```
 
-Raw outputs of every run above are under `/raid/wafrank/dynamo-decode-claude-build/runs/` on the
-test host.
+The runs above were made with an earlier, host-specific version of this runner, with each arm's
+workers and its client pinned to their own CPU cores.
