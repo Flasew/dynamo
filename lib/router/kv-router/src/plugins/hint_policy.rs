@@ -17,7 +17,9 @@ pub use config::HintPolicyEntry;
 pub(crate) use config::{RawHintPolicyEntry, resolve_hints};
 pub(crate) use kv_fetch::register as register_builtin;
 pub(crate) use registry::HintPolicyRegistry;
-pub use registry::{HintPolicyProvider, HintPolicyProviderError, HintPolicyRegistryError};
+pub use registry::{
+    HintPolicyParameters, HintPolicyProvider, HintPolicyProviderError, HintPolicyRegistryError,
+};
 
 pub use dynamo_kv_hints::KvHintAction;
 pub use dynamo_scheduler::{

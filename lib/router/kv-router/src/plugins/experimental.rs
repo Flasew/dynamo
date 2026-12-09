@@ -19,6 +19,27 @@ pub mod dispatch_gate {
     pub use dynamo_admission::{DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck};
 }
 
+/// A hint policy: engine-directed KV actions for the worker a request was just booked on. The
+/// only plugin hook that runs after worker selection and writes the request's KV hint, so it is
+/// how a request-independent action such as KVCR's `kv.move` rides on a request.
+pub mod hint_policy {
+    pub use crate::plugins::hint_policy::{
+        HintContext, HintHost, HintPolicy, HintPolicyConstructor, HintPolicyError,
+        HintPolicyParameters, HintPolicyProvider, HintPolicyProviderError, HintPolicyRegistryError,
+        KvHintAction,
+    };
+}
+
+/// vLLM's KV-event wire format and the router's token-block hash, for a plugin that follows
+/// worker event streams itself to keep an inventory the router's index does not hold, such as
+/// KVCR-owned host blocks.
+pub mod kv_events {
+    pub use dynamo_kv_events::zmq_wire::{
+        BlockHashValue, KvCacheSpecKind, Locality, RawKvEvent, decode_event_batch,
+    };
+    pub use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
+}
+
 /// Per-rank resident block counts and cache-owner capacity, read by a worker-selection policy.
 pub use dynamo_worker_selection::experimental::resident_blocks;
 

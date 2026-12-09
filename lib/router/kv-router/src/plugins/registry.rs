@@ -197,7 +197,10 @@ impl RouterPluginRegistry {
     /// Default hints are passive: the router starts no resources for what they read, and a non-KV
     /// routing mode skips them instead of failing, so they act only where the role's own
     /// configuration already provides their inputs.
-    pub(crate) fn register_hint_policy(
+    ///
+    /// Experimental for plugin crates, which name the types through
+    /// `plugins::experimental::hint_policy`.
+    pub fn register_hint_policy(
         &mut self,
         name: impl Into<String>,
         provider: HintPolicyProvider,
