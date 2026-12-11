@@ -863,6 +863,37 @@ def _decode_handoff_kv_params() -> dict[str, Any]:
 _DECODE_HANDOFF_KV_PARAMS = _decode_handoff_kv_params()
 
 
+def _prefill_kv_params() -> dict[str, Any]:
+    """Connector parameters this worker adds to each request it prefills for another worker.
+
+    ``DYN_VLLM_PREFILL_KV_PARAMS`` is a JSON object of per-request vLLM
+    offloading-connector parameters. The connector protocol's own values win.
+    ``{"max_offload_tokens": 0}`` stops a prefill worker from writing what it computes
+    into its own host tiers, which leaves them to the blocks other workers send it.
+    """
+    raw = os.environ.get("DYN_VLLM_PREFILL_KV_PARAMS")
+    if not raw:
+        return {}
+    try:
+        params = json.loads(raw)
+    except ValueError:
+        params = None
+    if not isinstance(params, dict):
+        raise ValueError(
+            f"DYN_VLLM_PREFILL_KV_PARAMS must be a JSON object, got {raw!r}"
+        )
+    return params
+
+
+_PREFILL_KV_PARAMS = _prefill_kv_params()
+
+# A decode worker normally ignores a KV hint on a request handed off by a prefill worker.
+# With DYN_VLLM_DECODE_HANDOFF_KV_HINTS=1 it passes the hint to the engine, so the router can
+# send it actions that are not about the carrying request, such as KVCR's kv.move. The router
+# must then not attach a fetch for the request itself.
+_DECODE_HANDOFF_KV_HINTS = os.environ.get("DYN_VLLM_DECODE_HANDOFF_KV_HINTS") == "1"
+
+
 def _update_kv_transfer_params(
     sampling_params: SamplingParams,
     kv_transfer_params: Mapping[str, Any],
@@ -4161,8 +4192,13 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         trace_headers = context.trace_headers()
         reasoning_ended, reasoning_parser_kwargs = _request_reasoning_metadata(request)
         session_id = session_id_from_request(request)
-        # For P/D, apply hints only to prefill workers (kv_params is None).
-        kv_hints = _build_vllm_kv_hints(request) if kv_params is None else None
+        # For P/D, apply hints only to prefill workers (kv_params is None), unless this worker
+        # is told to take them on handoffs too.
+        kv_hints = (
+            _build_vllm_kv_hints(request)
+            if kv_params is None or _DECODE_HANDOFF_KV_HINTS
+            else None
+        )
 
         client_logprob_width = sampling_params.logprobs
         artifact_forced_logprobs = False
@@ -4551,7 +4587,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         kv_protocol = make_kv_connector_protocol(self.engine_client.vllm_config)
         _update_kv_transfer_params(
             sampling_params,
-            kv_protocol.prefill_request_kv_transfer_params(),
+            {**_PREFILL_KV_PARAMS, **kv_protocol.prefill_request_kv_transfer_params()},
         )
         return kv_protocol
 
