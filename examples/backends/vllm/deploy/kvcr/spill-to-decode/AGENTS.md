@@ -9,6 +9,11 @@ You have been pointed at a container image and this directory. Your job is to ru
 the hardware in front of you and report the comparison. You were not part of the development,
 so this file gives you everything in order. Read it to the end before running anything.
 
+This file covers the baseline and policies 1 and 2 (`bench/compare.sh`). The four KV hint
+policies that came after them (no hints, shortest-first queue, fetch, move + invalidate) have
+their own guide, [POLICIES.md](POLICIES.md), and their own script; section 12 is the short
+version.
+
 ## 1. What this is
 
 NVIDIA Dynamo serves a model with one **prefill** worker and one **decode** worker
@@ -61,11 +66,15 @@ Settings that belong to your machine go in the file `bench/local.env`, which bot
 so nothing has to stay exported in your shell. Copy `bench/configs/local.env.example` to
 `bench/local.env` and uncomment what you need:
 
-- `DOCKER`: the docker command, if it is not plain `docker`. Example: `DOCKER="sudo docker"`.
+- `DOCKER`: the docker command, if it is not plain `docker`. Example: `sudo docker`.
 - `DOCKER_GPU_ARGS`: how a container gets GPUs. The default is `--gpus all`. If docker answers
   that the `--gpus` flag is not supported, use
-  `DOCKER_GPU_ARGS="--runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all"`.
+  `--runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all`.
 - `IMAGE`: only if you retagged the image. The default is `dynamo-kvcr-spill-to-decode:v6`.
+
+The file is read after the environment. The example's lines have the form
+`: "${NAME:=value}"`, which sets a value only when none was given, so a value in front of a
+command wins for that run. A plain assignment (`NAME=value`) in the file would replace it.
 
 ## 4. Smoke test (about 10 minutes, do this first)
 
@@ -268,8 +277,43 @@ To stop a run, interrupt the script; it stops its containers. If it was killed, 
 | `bench/` | `compare.sh`, `run_arms.sh`, `configs/`, `manifests/`, the replay harness in `agentx/`, `table.py` and `summarize_v2.py`. Not in the image. |
 | [README.md](README.md) | How the policies work: running KVCR on decode, what changed in Dynamo, how a hint is built and sent, both policies, every launcher variable. |
 | [RESULTS.md](RESULTS.md), [RESULTS-V2.md](RESULTS-V2.md) | The measurements for policy 1 and policy 2. |
-| `serve.sh`, `configure.py` | The launcher the image runs. |
-| `patches/` | The pool pre-fault patch applied to vLLM 0.34.0's KVCR adapter in the image. |
+| `serve.sh`, `configure.py`, `stack_info.py` | The launcher the image runs, and the lines it prints at start about the KVCR, the vLLM and the KV transport it runs. |
+| `patches/` | Patches the images apply: to vLLM's KVCR adapter (pool pre-fault, inventory lock) and to KVCR (a copy thread switch). They are made for vLLM at pull request 66154, the stack of [POLICIES.md](POLICIES.md); the image of section 3 carries the pre-fault patch in its earlier form for vLLM 0.34.0. |
 
 The code is this branch: upstream Dynamo `679f73f` plus the commits on top. Branch
 `kvcr-decode-poc-claude-policy1` stops after policy 1. KVCR is `8839674`, unchanged.
+
+## 12. The four KV hint policies
+
+[POLICIES.md](POLICIES.md) is the full guide. In short:
+
+```bash
+cd bench
+DRY_RUN=1 bash compare-policies.sh configs/policies-deepseek-v2-lite.env /models/deepseek-v2-lite-chat results/dsv2
+bash compare-policies.sh configs/policies-deepseek-v2-lite.env /models/deepseek-v2-lite-chat results/dsv2
+```
+
+The first command prints every container's environment and starts nothing; read it before the
+second. The script runs each policy as one arm of `run_arms.sh` (one prefill and one decode
+worker), twice, with the policies on the GPU groups in reverse order the second time, and ends
+with one table (`results/dsv2/table.md`). Sections 2, 3, 5 and 10 above apply to it as they
+are, with one difference: its image is `dynamo-kvcr-hint-policies:v1`, which is not the image
+of section 3 and is not published in a registry (POLICIES.md, section 4, says what it is).
+
+The launcher takes a policy by name, and the script uses the same presets:
+
+| Variable | Meaning |
+| --- | --- |
+| `POLICY` | `no-hints`, `no-hints-shortest-first-held`, `fetch` or `move-invalidate-early`: a preset in `policies/` that sets the launcher's variables. A variable given explicitly wins. |
+| `MEM_PER_WORKER_GIB` | Host memory each worker may use for KV outside its GPU. Every policy gets the same; each preset divides it into host tier and KVCR pool as it needs. |
+| `LOCAL_PREFILL_TOKENS` | As for policy 2; every preset needs it. The script takes it from `POLICY2_LOCAL_PREFILL_TOKENS`. |
+| `QUEUE_ORDER`, `QUEUE_HOLD_FRAC` | The router's prefill queue: `arrival` (default) or `shortest-first`, and how much the router lets into the prefill engine before it holds requests back (default 60). `no-hints-shortest-first-held` fixes both. |
+| `FETCH_LAYOUT` | For `fetch`: `prefill-keeps-copy` (default) or `one-copy`. |
+| `KV_BYTES_PER_TOKEN`, `PREFILL_HOST_TIER_GIB`, `DECODE_HOST_TIER_GIB`, `WAITING_TTL_MS` | For `move-invalidate-early`: the model's KV bytes per token, the host tier kept beside each pool, and how long a waiting request's prefix is kept. |
+
+Rules for a valid comparison, beyond section 5: all four policies run with the same
+`MEM_PER_WORKER_GIB`, workload and image; report the KV transport the script prints
+(`UCX_TLS`, `UCX_NET_DEVICES`) with the numbers; and check the table's hint columns, which
+show whether the router's hints were sent and served (POLICIES.md, section 6). Move +
+invalidate needs KVCR at pull request 196 in the workers: if its row shows moves sent and no
+blocks arrived, the workers ran another KVCR.

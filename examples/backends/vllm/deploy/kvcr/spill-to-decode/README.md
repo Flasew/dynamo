@@ -5,6 +5,12 @@ SPDX-License-Identifier: Apache-2.0
 
 # Spill prefill KV into spare decode memory
 
+> **Newer work: four KV hint policies.** [POLICIES.md](POLICIES.md) is the guide to them: no
+> hints, no hints with a shortest-first router queue, fetch, and move + invalidate. Each is a
+> preset the launcher loads with `POLICY=<name>`, and `bench/compare-policies.sh` runs the
+> four side by side. This file describes the two earlier policies and the launcher's own
+> variables.
+
 A disaggregated deployment keeps a prefix in two places: the prefill worker retains it for the
 session's next turn, and the decode worker holds the copy it generated from. This example runs
 KVCR on both workers and lets the router treat decode's host memory as overflow for prefill's.
@@ -180,16 +186,24 @@ RUN_DIR="$PWD/run-spill" SPILL_POLICY=spill bash "$example/serve.sh"    # or rea
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SPILL_POLICY` | `spill` | `spill` moves and reads back; `readback` only reads back; `off` installs no plugin. |
+| `POLICY` | unset | Loads a preset from `policies/`, which sets the variables below from a few plain settings (`MEM_PER_WORKER_GIB`, `QUEUE_ORDER`, ...). A variable given explicitly wins. See [POLICIES.md](POLICIES.md). |
+| `SPILL_POLICY` | `spill` | `spill` moves and reads back; `readback` only reads back; `peer` installs the `kvcr-peer-fetch` plugin, with which a worker fetches the KV it lacks from another worker; `off` installs no plugin. |
+| `PREFILL_WORKERS`, `DECODE_WORKERS` | 1, 1 | Workers of each role, named `prefill`, `prefill1`, ... and `decode`, `decode1`, ... `GPU_IDS` lists each prefill worker's `TP_SIZE` GPUs, then each decode worker's. `spill` and `readback` run one of each. |
 | `PREFILL_SLOTS`, `DECODE_SLOTS` | 256, 2048 | KVCR pool slots. One slot is one block across all TP ranks. |
 | `PREFILL_HOST_BYTES`, `DECODE_HOST_BYTES` | 1 GiB | vLLM's own host tier on each worker. |
 | `PREFILL_GPU_KV_BYTES`, `DECODE_GPU_KV_BYTES` | unset | Cap each rank's GPU KV cache on that role (`--kv-cache-memory-bytes`). `_PROFILE_OVERRIDE_VLLM_KV_CACHE_BYTES` sets both. |
 | `DECODE_SELF_OFFLOAD` | 1 | 0 stops decode writing handed-off prompts into its own tiers. |
+| `PREFILL_SELF_OFFLOAD` | 1 | 0 stops the prefill worker writing what it computes into its own tiers. |
 | `PREFILL_QUEUE_FRAC` | unset | Sets `prefill_busy_threshold_frac`, so requests wait in the router instead of inside the prefill engine. Applied in every arm, `off` included. |
+| `QUEUE_POLICY` | `fcfs` | The order of the router's prefill queue when `PREFILL_QUEUE_FRAC` is set: `fcfs`, or `wspt` for fewest tokens to compute first. |
+| `PEER_PARAMETERS` | unset | With `peer`: JSON merged into the `kvcr-peer-fetch` plugin's parameters. |
+| `DECODE_HOP_HINTS` | 0 | With `peer`: 1 lets a decode worker act on a hint carried by a request handed off to it. |
+| `PREFILL_TIERING_EXTRA`, `DECODE_TIERING_EXTRA` | unset | JSON merged into that role's `TieringOffloadingSpec` configuration, such as vLLM's bounded store admission. |
 | `KVCR_OPERATION_TIMEOUT_MS`, `KVCR_ABANDON_TIMEOUT_MS` | 30000, three times that | KVCR deadlines. |
 | `KVCR_TELEMETRY` | 0 | See section 1. |
 | `SPILL_PARAMETERS` | unset | JSON merged into the plugin's parameters. |
 | `LOCAL_PREFILL_TOKENS` | unset | Section 6. Prefill a request on its decode worker when that worker would compute fewer tokens than this. |
+| `LOCAL_PREFILL_EXTRA` | unset | More fields for the router's conditional-disaggregation settings, as `"key":value` pairs without spaces. |
 | `KVCR_POOL_PREFAULT` | 0 | 1 faults the KVCR pools in at start. Needs the adapter patch in `patches/`. |
 | `EXTRA_VLLM_ARGS` | unset | Extra `dynamo.vllm` arguments for both workers, such as `--trust-remote-code`. |
 
@@ -286,6 +300,7 @@ bash bench/compare.sh bench/configs/glm-4-32b.env /models/glm-4-32b-0414 results
 | In `bench/` | What it is |
 | --- | --- |
 | `compare.sh` | The three arms for one settings file. |
+| `compare-policies.sh` | The four KV hint policies of [POLICIES.md](POLICIES.md) for one settings file. |
 | `run_arms.sh` | Any set of arms side by side; its header lists every variable. |
 | `configs/` | The settings each model was measured with, and `smoke.env` for a ten-minute check. |
 | `manifests/` | The AgentX requests: the full cohort, the cohort scaled to a third, and both with outputs capped at 16 tokens. |
