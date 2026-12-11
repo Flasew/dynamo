@@ -11,10 +11,10 @@
  import socket
  import time
  import uuid
-@@ -396,6 +398,19 @@
-                 local_mapping = mmap.mmap(
+@@ -406,6 +408,19 @@
                      -1, secondary_g2_slots * self.block_size_bytes
                  )
+                 exclude_from_core_dump(local_mapping)
 +                if os.environ.get("KVCR_POOL_PREFAULT") == "1":
 +                    # Fault the pool in now, as the host tier does for its region. A first
 +                    # write to an untouched page runs at about a quarter of the rate of

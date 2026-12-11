@@ -1,0 +1,56 @@
+--- a/kvcr/runtime/progress.py
++++ b/kvcr/runtime/progress.py
+@@ -24,6 +24,10 @@
+ from .. import _nvtx
+ from ..types import BlockKey, OpEntryResult, OpEntryStatus, Reason, RegionDescriptor
+ 
++# KVCR_NIXL_THREADS=N (N > 0): UCX backend with N threads, split_batch_size=1 and
++# skip_desc_merge=True transfers. 0 or unset: unchanged behaviour.
++_NIXL_SPLIT_THREADS = int(os.environ.get("KVCR_NIXL_THREADS", "0") or 0)
++
+ logger = logging.getLogger(__name__)
+ _SUCCESS_RESULT = OpEntryResult(OpEntryStatus.SUCCESS)
+ _FAILED_RESULT = OpEntryResult(OpEntryStatus.FAILED)
+@@ -332,6 +336,7 @@
+                     remote_indices,
+                     notif_msg=notif_msg,
+                     backends=[backend] if backend else [],
++                    **({"skip_desc_merge": True} if _NIXL_SPLIT_THREADS > 0 else {}),
+                 )
+             if handle is None:
+                 raise RuntimeError("NIXL transfer creation returned None")
+@@ -810,6 +815,34 @@
+         if self._nixl_agent is None and self._nixl_agent_name is not None:
+             if self._nixl_listen_port is None:
+                 raise RuntimeError("KVCR NIXL listen port is not configured")
++            if _NIXL_SPLIT_THREADS > 0:
++                # KVCR_NIXL_THREADS=N: UCX backend created by hand with N worker threads and
++                # split_batch_size=1 (with skip_desc_merge on the transfers, see submit_transfer).
++                agent = nixl_agent(
++                    self._nixl_agent_name,
++                    nixl_agent_config(
++                        capture_telemetry=True,
++                        enable_listen_thread=True,
++                        listen_port=self._nixl_listen_port,
++                        backends=[],
++                    ),
++                )
++                for backend_name in self._dram_backends or ():
++                    params: dict[str, str] = {}
++                    if backend_name == "UCX":
++                        params = {
++                            "num_threads": str(_NIXL_SPLIT_THREADS),
++                            "split_batch_size": "1",
++                        }
++                    agent.create_backend(backend_name, params)
++                    logger.info(
++                        "KVCR_NIXL_THREADS=%d: backend %s params %s",
++                        _NIXL_SPLIT_THREADS,
++                        backend_name,
++                        agent.get_backend_params(backend_name),
++                    )
++                self._nixl_agent = agent
++                return
+             self._nixl_agent = nixl_agent(
+                 self._nixl_agent_name,
+                 nixl_agent_config(
