@@ -84,6 +84,10 @@ if (( ${#gpus[@]} != workers*TP_SIZE )); then
     exit 2
 fi
 
+# Which KVCR and which vLLM this start runs, and the transports KV travels over between
+# workers: three lines on stderr. It only reports; nothing it finds stops the launcher.
+CUDA_VISIBLE_DEVICES='' python3 "$here/stack_info.py" >&2 || true
+
 if [[ -n "${RUN_DIR:-}" ]]; then
     mkdir "$RUN_DIR"
 else
