@@ -1085,6 +1085,13 @@ impl<
                     .with_eligibility(eligibility)
                     .best_cached_tokens()
             });
+        // A request that will fetch part of its prefix computes less than the workers' own
+        // caches suggest.
+        let cached_tokens = request
+            .mode
+            .tracked_request_id()
+            .and_then(dynamo_worker_selection::host::peek_credit)
+            .map_or(cached_tokens, |credited| credited.max(cached_tokens));
         let snapshot = QueueSnapshot::new(request.isl_tokens, cached_tokens);
         QueueMetadata {
             class_index,

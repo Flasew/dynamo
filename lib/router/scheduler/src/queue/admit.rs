@@ -320,9 +320,15 @@ impl<
             .expect("tracked mode always has a request ID")
             .to_string();
 
+        // A request that skips the prefill hop and fetches part of its prefix from another
+        // worker computes fewer tokens than this worker's own cache suggests.
+        let cached_tokens = dynamo_worker_selection::host::take_booking_credit(&request_id)
+            .map_or(response.cached_tokens, |credited| {
+                credited.max(response.cached_tokens)
+            });
         let prefill_load_hint = self.prefill_load_hint_for(
             request.isl_tokens,
-            response.cached_tokens,
+            cached_tokens,
             request.track_prefill_tokens,
         );
 

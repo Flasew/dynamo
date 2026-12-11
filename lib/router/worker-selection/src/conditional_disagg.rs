@@ -9,8 +9,11 @@
 
 use async_trait::async_trait;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -146,6 +149,139 @@ impl ConditionalDisaggDecisionInput {
         self.prompt_tokens
             .saturating_sub(self.decode_chosen_cached_tokens.min(self.prompt_tokens))
     }
+}
+
+/// What the router asks a peer-cache provider about one arriving request.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerCacheQuery<'a> {
+    pub request_id: &'a str,
+    /// The decode worker the request would be prefilled on if it skips the prefill hop.
+    pub worker_id: u64,
+    /// The prompt's token-block hashes.
+    pub block_hashes: &'a [u64],
+    pub prompt_tokens: usize,
+    /// That decode worker's own cache credit, in tokens.
+    pub cached_tokens: usize,
+}
+
+/// What a peer-cache provider answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerCacheCredit {
+    /// Tokens past the decode worker's own cache credit that it would not have to compute,
+    /// because it can copy them from another worker or holds them where the router's index does
+    /// not look.
+    pub decode_tokens: usize,
+    /// Tokens of the prompt a prefill worker would not have to compute if the request takes
+    /// the prefill hop, counted the same way.
+    pub prefill_cached_tokens: usize,
+}
+
+pub type PeerCachedTokens = dyn Fn(&PeerCacheQuery<'_>) -> PeerCacheCredit + Send + Sync;
+
+static PEER_CACHED_TOKENS: RwLock<Option<Arc<PeerCachedTokens>>> = RwLock::new(None);
+
+/// Install the provider of peer cache credit, or remove it with `None`. A plugin that keeps its
+/// own inventory of where KV lives installs one, and then attaches the fetch that makes the
+/// credit true to the request's booking.
+pub fn set_peer_cached_tokens(provider: Option<Arc<PeerCachedTokens>>) {
+    if let Ok(mut slot) = PEER_CACHED_TOKENS.write() {
+        *slot = provider;
+    }
+}
+
+/// Peer cache credit for one request: none without a provider. `block_hashes` is called only
+/// when one is installed.
+pub fn peer_cached_tokens(
+    request_id: &str,
+    worker_id: u64,
+    block_hashes: impl FnOnce() -> Vec<u64>,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+) -> PeerCacheCredit {
+    let provider = PEER_CACHED_TOKENS.read().ok().and_then(|slot| slot.clone());
+    provider.map_or_else(PeerCacheCredit::default, |provider| {
+        provider(&PeerCacheQuery {
+            request_id,
+            worker_id,
+            block_hashes: &block_hashes(),
+            prompt_tokens,
+            cached_tokens,
+        })
+    })
+}
+
+/// What the router should count as cached for a request beyond the booked worker's own cache,
+/// as its peer-cache provider said when the request arrived.
+#[derive(Clone, Copy)]
+struct Credit {
+    cached_tokens: usize,
+    /// Whether the booking counts it too, or only the queue's order.
+    booking: bool,
+}
+
+static CREDITS: Mutex<Option<HashMap<String, Credit>>> = Mutex::new(None);
+static CREDIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// A request that never reaches a booking leaves its entry behind; start over past this many.
+const MAX_CREDITS: usize = 1 << 16;
+
+fn record_credit(request_id: &str, credit: Credit) {
+    if let Ok(mut credits) = CREDITS.lock() {
+        let credits = credits.get_or_insert_with(HashMap::new);
+        if credits.len() >= MAX_CREDITS {
+            credits.clear();
+        }
+        credits.insert(request_id.to_owned(), credit);
+        CREDIT_COUNT.store(credits.len(), Ordering::Release);
+    }
+}
+
+/// Record the cache credit, in tokens, behind a request's decision to skip the prefill hop.
+/// Its booking counts the tokens the worker will compute, not the ones it fetches.
+pub fn credit_booking(request_id: &str, cached_tokens: usize) {
+    record_credit(
+        request_id,
+        Credit {
+            cached_tokens,
+            booking: true,
+        },
+    );
+}
+
+/// Record the cache credit, in tokens, of a request that takes the prefill hop. Only the queue
+/// reads it, to order requests by what they will compute. The booking does not: by the time a
+/// queued request is booked the peer may have dropped the blocks, and a booking that counts
+/// them lets more requests into the engine than it can run at once.
+pub fn credit_queue(request_id: &str, cached_tokens: usize) {
+    record_credit(
+        request_id,
+        Credit {
+            cached_tokens,
+            booking: false,
+        },
+    );
+}
+
+/// The cache credit recorded for a request, if any. Free when nothing is recorded.
+pub fn peek_credit(request_id: &str) -> Option<usize> {
+    if CREDIT_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let credits = CREDITS.lock().ok()?;
+    Some(credits.as_ref()?.get(request_id)?.cached_tokens)
+}
+
+/// Forget the credit recorded for a request, and return it if its booking is to count it.
+pub fn take_booking_credit(request_id: &str) -> Option<usize> {
+    if CREDIT_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut credits = CREDITS.lock().ok()?;
+    let credits = credits.as_mut()?;
+    let credit = credits.remove(request_id);
+    CREDIT_COUNT.store(credits.len(), Ordering::Release);
+    credit
+        .filter(|credit| credit.booking)
+        .map(|credit| credit.cached_tokens)
 }
 
 #[async_trait]

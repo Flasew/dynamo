@@ -43,5 +43,9 @@ pub mod kv_events {
 /// Per-rank resident block counts and cache-owner capacity, read by a worker-selection policy.
 pub use dynamo_worker_selection::experimental::resident_blocks;
 
+/// Credit the conditional-disaggregation decision with KV the decode worker could copy from
+/// another worker, for a plugin that follows worker event streams and attaches the fetch itself.
+pub use dynamo_worker_selection::experimental::peer_cache;
+
 /// Live frontend-local decode progress, read by a worker-selection picker.
 pub use dynamo_worker_selection::experimental::decode_progress;

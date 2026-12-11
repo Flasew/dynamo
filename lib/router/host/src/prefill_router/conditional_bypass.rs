@@ -6,7 +6,11 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use dynamo_runtime::pipeline::SingleIn;
-use dynamo_worker_selection::host::ConditionalDisaggDecisionInput;
+use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
+use dynamo_worker_selection::host::{
+    ConditionalDisaggDecisionInput, credit_booking, credit_queue, peer_cached_tokens,
+    take_booking_credit,
+};
 
 use super::PrefillRouter;
 use crate::encoder_router::{INLINE_ENCODER_FALLBACK, InlineEncoderFallback};
@@ -114,8 +118,33 @@ impl PrefillRouter {
             .preview_kv_route(request, RequestPhase::Decode)
             .await?;
         let signals = preview.signals;
-        let mut input =
-            ConditionalDisaggDecisionInput::new(routing_token_ids.len(), signals.cached_tokens);
+        // KV the decode worker lacks but could copy from another worker counts as cached too,
+        // when a plugin that will attach that fetch says so.
+        let block_size = decode_host.kv_router().block_size();
+        let peer_credit = peer_cached_tokens(
+            request_id,
+            signals.worker.worker_id,
+            || {
+                compute_block_hash_for_seq(routing_token_ids, block_size, Default::default())
+                    .into_iter()
+                    .map(|hash| hash.0)
+                    .collect()
+            },
+            routing_token_ids.len(),
+            signals.cached_tokens,
+        );
+        let peer_tokens = peer_credit.decode_tokens;
+        if peer_tokens > 0 {
+            tracing::debug!(
+                request_id,
+                peer_tokens,
+                "Conditional disagg credits KV another worker holds"
+            );
+        }
+        let mut input = ConditionalDisaggDecisionInput::new(
+            routing_token_ids.len(),
+            signals.cached_tokens + peer_tokens,
+        );
         if self.conditional_disagg_policy.needs_prefill_worker_busy() {
             let busy = match self.peek_prefill_chosen_worker_busy(request).await {
                 Ok(busy) => busy,
@@ -180,9 +209,17 @@ impl PrefillRouter {
         );
 
         if bypass {
+            // The booking counts the tokens this worker will compute, so it has to know what
+            // the decision counted as cached.
+            if peer_tokens > 0 {
+                credit_booking(request_id, signals.cached_tokens + peer_tokens);
+            }
             let plan = decode_host
                 .plan_kv_route_from_preview(request, preview)
-                .await?;
+                .await;
+            // Left behind only when the route failed before its booking.
+            take_booking_credit(request_id);
+            let plan = plan?;
             return Ok(Some(ConditionalDisaggDecodeDecision {
                 plan,
                 overlap_tokens,
@@ -191,6 +228,11 @@ impl PrefillRouter {
             }));
         }
 
+        // The request takes the prefill hop. The prefill queue orders it by what that worker
+        // will compute, which is less than its own cache suggests when it can fetch the prefix.
+        if peer_credit.prefill_cached_tokens > 0 {
+            credit_queue(request_id, peer_credit.prefill_cached_tokens);
+        }
         Ok(None)
     }
 

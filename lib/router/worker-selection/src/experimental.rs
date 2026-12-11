@@ -8,3 +8,11 @@
 
 pub mod decode_progress;
 pub mod resident_blocks;
+
+/// Credit the conditional-disaggregation decision with KV the decode worker could copy from
+/// another worker.
+pub mod peer_cache {
+    pub use crate::conditional_disagg::{
+        PeerCacheCredit, PeerCacheQuery, PeerCachedTokens, set_peer_cached_tokens,
+    };
+}
