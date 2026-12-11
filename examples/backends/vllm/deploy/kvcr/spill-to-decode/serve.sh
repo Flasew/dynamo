@@ -29,6 +29,13 @@ here=$(dirname "$(readlink -f "$0")")
 source "$here/../../../../../common/gpu_utils.sh"
 source "$here/../../../../../common/launch_utils.sh"
 
+# POLICY=<name> loads one of the presets in policies/ (see POLICIES.md): it gives a value to
+# each setting below that the caller has not set. Without POLICY nothing here changes. A POLICY
+# that is set and empty is refused like an unknown name: it is a mistake, not a choice.
+if [[ -n ${POLICY+set} ]]; then
+    source "$here/policies/load.sh"
+fi
+
 MODEL=${MODEL:-Qwen/Qwen3-0.6B}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-8192}
 TP_SIZE=${TP_SIZE:-1}
