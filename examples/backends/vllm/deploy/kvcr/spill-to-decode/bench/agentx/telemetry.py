@@ -81,8 +81,25 @@ def metric_values(body):
     return metrics
 
 
-def sample(base_port, paired=False):
-    roles = ROLES[:2] if paired else ROLES
+def worker_names(decode_workers, prefill_workers=1):
+    """The prefill workers (prefill, prefill1, ...), then the decode workers."""
+    names = []
+    for role, count in (("prefill", prefill_workers), ("decode", decode_workers)):
+        names += [role] + [f"{role}{n}" for n in range(1, count)]
+    return names
+
+
+def prefill_roles(roles):
+    """The prefill workers among `roles`."""
+    return [role for role in roles if role.startswith("prefill")]
+
+
+def sample(base_port, paired=False, decode_workers=None, prefill_workers=1):
+    # Each worker's system port follows the frontend's: base+2, base+3, ...
+    if decode_workers:
+        roles = worker_names(decode_workers, prefill_workers)
+    else:
+        roles = ROLES[:2] if paired else ROLES
 
     def get(item):
         role, port = item
@@ -90,7 +107,7 @@ def sample(base_port, paired=False):
             return role, metric_values(r.read().decode())
 
     start = time.time()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(roles)) as pool:
         workers = dict(
             pool.map(get, zip(roles, range(base_port + 2, base_port + 2 + len(roles))))
         )
@@ -112,14 +129,30 @@ def capture(args):
         with args.output.open("x") as out:
             while not args.until.exists():
                 print(
-                    json.dumps(sample(args.base_port, args.paired)),
+                    json.dumps(
+                        sample(
+                            args.base_port,
+                            args.paired,
+                            args.decode_workers,
+                            args.prefill_workers,
+                        )
+                    ),
                     file=out,
                     flush=True,
                 )
                 time.sleep(args.interval)
     else:
         args.output.write_text(
-            json.dumps(sample(args.base_port, args.paired), indent=2) + "\n"
+            json.dumps(
+                sample(
+                    args.base_port,
+                    args.paired,
+                    args.decode_workers,
+                    args.prefill_workers,
+                ),
+                indent=2,
+            )
+            + "\n"
         )
 
 
@@ -175,26 +208,27 @@ def transfer_summary(delta):
     def looking(role, quantity, op):
         return int(delta[role].get(f"kvcr_transfer_{quantity}_total.{op}", 0))
 
+    # With several prefill workers the P figures are sums over them.
+    def prefill(quantity, op):
+        return sum(looking(role, quantity, op) for role in prefill_roles(delta))
+
+    def prefill_tokens(source):
+        key = f"prompt_tokens_by_source_total.{source}"
+        return sum(int(delta[role].get(key, 0)) for role in prefill_roles(delta))
+
     return {
-        "spill_P_to_D0_source_bytes": looking("prefill", "bytes", "source_write"),
-        "spill_P_to_D0_source_blocks": looking("prefill", "blocks", "source_write"),
+        "spill_P_to_D0_source_bytes": prefill("bytes", "source_write"),
+        "spill_P_to_D0_source_blocks": prefill("blocks", "source_write"),
         "spill_D0_remote_fetch_blocks": looking("decode", "blocks", "remote_fetch"),
         "restore_D0_to_P_source_bytes": looking("decode", "bytes", "source_write"),
         "restore_D0_to_P_source_blocks": looking("decode", "blocks", "source_write"),
-        "restore_P_remote_deliver_blocks": looking(
-            "prefill", "blocks", "remote_deliver"
+        "restore_P_remote_deliver_blocks": prefill("blocks", "remote_deliver"),
+        "P_computed_prompt_tokens": sum(
+            int(delta[role]["prompt_tokens_by_source_total.local_compute"])
+            for role in prefill_roles(delta)
         ),
-        "P_computed_prompt_tokens": int(
-            delta["prefill"]["prompt_tokens_by_source_total.local_compute"]
-        ),
-        "P_native_prompt_tokens": int(
-            delta["prefill"].get("prompt_tokens_by_source_total.local_cache_hit", 0)
-        ),
-        "P_external_prompt_tokens": int(
-            delta["prefill"].get(
-                "prompt_tokens_by_source_total.external_kv_transfer", 0
-            )
-        ),
+        "P_native_prompt_tokens": prefill_tokens("local_cache_hit"),
+        "P_external_prompt_tokens": prefill_tokens("external_kv_transfer"),
     }
 
 
@@ -236,6 +270,17 @@ def worker_spans(path, wanted):
                 raise ValueError(f"worker changed for {rid}")
             event[action] = timestamp(line[: match.start()])
     return spans
+
+
+def instance_id(path):
+    """The Dynamo instance ID of a worker, which its log gives with every RPC it receives."""
+    with path.open(errors="replace") as src:
+        for line in src:
+            if "request received" in line:
+                match = WORKER.search(ANSI.sub("", line))
+                if match:
+                    return int(match[1])
+    return None
 
 
 def quantiles(samples):
@@ -322,10 +367,15 @@ def summarize(args):
         "p_receive_to_d_receive_ms",
         "serving_decode_rpc_ms",
     )
+    prefills = prefill_roles(spans)
+    # When each matched request entered its prefill worker.
+    prefill_entry = {}
     for rid, r in wanted.items():
-        p = spans["prefill"].get(rid, {})
+        # The prefill worker that ran the request, if one did.
+        hops = [role for role in prefills if rid in spans[role]]
+        p = spans[hops[0]][rid] if len(hops) == 1 else {}
         decode_roles = [
-            role for role in spans if role != "prefill" and rid in spans[role]
+            role for role in spans if role not in prefills and rid in spans[role]
         ]
         d = spans[decode_roles[0]][rid] if len(decode_roles) == 1 else {}
         if any(k not in event for k in ("received", "completed") for event in (p, d)):
@@ -355,6 +405,7 @@ def summarize(args):
                 {"request_id": rid, "reason": "inconsistent worker timestamps"}
             )
             continue
+        prefill_entry[rid] = p["received"]
         matches.append(
             {
                 "request_id": rid,
@@ -396,6 +447,10 @@ def summarize(args):
         "interval_start_unix_s": before["end_unix_s"],
         "interval_end_unix_s": after["start_unix_s"],
         "interval_counters": raw_delta,
+        # Joins a receipt's prefill_worker_id and decode_worker_id to a worker's name.
+        "worker_instance_ids": {
+            role: instance_id(args.run_dir / f"{role}.log") for role in before["roles"]
+        },
         "worker_transfer_rates": {
             role: {
                 name: {
@@ -474,7 +529,7 @@ def summarize(args):
         )
 
     result["occupancy_at_matched_prefill_rpc_entry"] = admission_occupancy(
-        args.run_dir, [spans["prefill"][r["request_id"]]["received"] for r in matches]
+        args.run_dir, [prefill_entry[r["request_id"]] for r in matches]
     )
 
     result["client"]["causal_delay_ms"] = quantiles(
@@ -548,6 +603,19 @@ def main():
     c.add_argument(
         "--paired", action="store_true", help="one P and one D, system ports base+2/+3"
     )
+    c.add_argument(
+        "--decode-workers",
+        type=int,
+        help="the --prefill-workers P (default one), then this many D (decode, "
+        "decode1, ...), system ports from base+2",
+    )
+    c.add_argument(
+        "--prefill-workers",
+        type=int,
+        default=1,
+        help="this many P (prefill, prefill1, ...) before the D; needs "
+        "--decode-workers",
+    )
     c.add_argument("--interval", type=float, default=0)
     c.add_argument("--until", type=Path)
     s = cmd.add_parser("summarize")
@@ -558,6 +626,12 @@ def main():
     s.add_argument("--after", type=Path)
     s.add_argument("--samples", type=Path)
     args = cli.parse_args()
+    if args.command == "capture":
+        if args.prefill_workers < 1:
+            cli.error("--prefill-workers must be at least 1")
+        # --paired and the default name the second worker decode, which it is not here.
+        if args.prefill_workers > 1 and not args.decode_workers:
+            cli.error("--prefill-workers above 1 needs --decode-workers")
     return capture(args) if args.command == "capture" else summarize(args)
 
 

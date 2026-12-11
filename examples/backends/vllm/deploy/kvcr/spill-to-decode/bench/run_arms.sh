@@ -3,11 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Run one or more configurations ("arms") of the spill-to-decode example side by side and replay
-# the same AgentX manifest against each. Every arm is one prefill worker and one decode worker
-# in its own container on its own GPUs. The host needs only bash, docker and the GPUs: the
-# replay client and the collectors run in a helper container from the same image. Nothing of
-# the benchmark is taken from the image: the harness (agentx/) and the manifests are mounted
-# from the directory this script is in, so they can be replaced.
+# the same AgentX manifest against each. Every arm is PREFILL_WORKERS prefill workers and
+# DECODE_WORKERS decode workers (default 1 each) in its own container on its own GPUs. The host
+# needs only bash, docker and the GPUs: the replay client and the collectors run in a helper
+# container from the same image. Nothing of the benchmark is taken from the image: the harness
+# (agentx/) and the manifests are mounted from the directory this script is in, so they can be
+# replaced.
 #
 #   MODEL_DIR=/models/glm-4-32b-0414 ARMS="off spill" ARM_GPUS="0,1,2,3 4,5,6,7" TP_SIZE=2 \
 #     bash run_arms.sh holdout32-div3.json /data/results/glm-first
@@ -16,8 +17,17 @@
 # one subdirectory per arm is created in it).
 #
 # ARMS             labels, one per arm. An arm's SPILL_POLICY is ARM_MODE_<label> or, if that is
-#                  unset, the label itself (off, spill or readback).
-# ARM_GPUS         one comma-separated GPU group per arm: prefill's TP_SIZE GPUs, then decode's.
+#                  unset, the label itself (off, spill, readback or peer).
+# ARM_GPUS         one comma-separated GPU group per arm: each prefill worker's TP_SIZE GPUs,
+#                  then each decode worker's.
+# PREFILL_WORKERS  prefill workers per arm (default 1); ARM_ENV_<label> can set it for one arm.
+#                  The workers are named prefill, prefill1, prefill2, ... and come before the
+#                  decode workers. Modes spill and readback run one prefill worker. With more
+#                  than one, the inventory observers (observe.py, trace_keys.py) do not run.
+# DECODE_WORKERS   decode workers per arm (default 1); ARM_ENV_<label> can set it for one arm.
+#                  The workers are named decode, decode1, decode2, ... Modes spill and
+#                  readback run one decode worker. With more than one, the inventory observers
+#                  do not run.
 # ARM_ENV_<label>  extra "K=V K=V" environment for that arm only (no spaces inside a value).
 # ARM_CPUS         optional: one cpuset per arm for its workers. CLIENT_CPUS: one per arm for its
 #                  replay client. Unset means no pinning.
@@ -29,8 +39,9 @@
 # LAUNCHER_DIR     optional: a directory with your own serve.sh and configure.py, mounted over
 #                  the image's launcher.
 # Launcher settings are taken from the environment and apply to every arm unless ARM_ENV
-# overrides them; see the README's table. TIME_SCALE (default 0) and CONCURRENCY (default 32)
-# go to the replay.
+# overrides them; see the README's table. TIME_SCALE (default 0), CONCURRENCY (default 32) and
+# CLIENT_TIMEOUT (seconds the client waits for a response to start or to go on, default 900) go
+# to the replay.
 set -euo pipefail
 here=$(dirname "$(readlink -f "$0")")
 # shellcheck disable=SC1091
@@ -54,9 +65,24 @@ read -ra arm_cpus <<<"${ARM_CPUS:-}"
 read -ra client_cpus <<<"${CLIENT_CPUS:-}"
 ((${#labels[@]} == ${#gpu_groups[@]})) || { echo "ARMS and ARM_GPUS differ in length" >&2; exit 2; }
 tp=${TP_SIZE:-2}
-for group in "${gpu_groups[@]}"; do
-    IFS=, read -ra ids <<<"$group"
-    ((${#ids[@]} == 2*tp)) || { echo "GPU group $group must list $((2*tp)) GPUs (prefill's $tp, then decode's $tp)" >&2; exit 2; }
+# Prefill and decode workers of each arm.
+prefill_workers=(); decode_workers=()
+for i in "${!labels[@]}"; do
+    p=${PREFILL_WORKERS:-1}
+    n=${DECODE_WORKERS:-1}
+    var="ARM_ENV_${labels[i]//-/_}"
+    read -ra kvs <<<"${!var:-}"
+    for kv in ${kvs[@]+"${kvs[@]}"}; do
+        if [[ $kv == PREFILL_WORKERS=* ]]; then p=${kv#PREFILL_WORKERS=}; fi
+        if [[ $kv == DECODE_WORKERS=* ]]; then n=${kv#DECODE_WORKERS=}; fi
+    done
+    # An arm has a block of 40 ports, which is enough for 9 workers.
+    [[ $p =~ ^[1-8]$ ]] || { echo "PREFILL_WORKERS must be 1 to 8: $p" >&2; exit 2; }
+    [[ $n =~ ^[1-8]$ ]] || { echo "DECODE_WORKERS must be 1 to 8: $n" >&2; exit 2; }
+    ((p + n <= 9)) || { echo "PREFILL_WORKERS + DECODE_WORKERS must be at most 9: $p + $n" >&2; exit 2; }
+    IFS=, read -ra ids <<<"${gpu_groups[i]}"
+    ((${#ids[@]} == (p+n)*tp)) || { echo "GPU group ${gpu_groups[i]} must list $(((p+n)*tp)) GPUs ($tp for each of $p prefill workers, then $tp for each of $n decode workers)" >&2; exit 2; }
+    prefill_workers+=("$p"); decode_workers+=("$n")
 done
 prefill_host=${PREFILL_HOST_BYTES:-34359738368}
 decode_host=${DECODE_HOST_BYTES:-34359738368}
@@ -65,8 +91,15 @@ prefill_slots=${PREFILL_SLOTS:-1024}
 decode_slots=${DECODE_SLOTS:-8192}
 max_len=${MAX_MODEL_LEN:-131072}
 gib=$((1024*1024*1024))
-# /dev/shm holds vLLM's host tiers.
-shm_gib=$(((prefill_host + decode_host + gib - 1)/gib + 16))
+# Ports of arm number i, counted from base = PAIR_PORT_BASE + 40*i, for
+# W = PREFILL_WORKERS + DECODE_WORKERS workers numbered from w = 0: the prefill workers, then
+# the decode workers
+#   base        the frontend's HTTP port
+#   base+1      the frontend's system port
+#   base+2+w    worker w's system port, where its metrics are
+#   base+3+W    the launcher's PORT_BASE: W KVCR control ports, then W KV event ports, then
+#               W NIXL side-channel ports (see serve.sh)
+# With one prefill and one decode worker these are the ports an arm always had.
 port_base=${PAIR_PORT_BASE:-29900}
 bench_host=${BENCH_DIR:-$here}
 [[ -d $bench_host/agentx ]] || bench_host=$here/bench
@@ -77,11 +110,17 @@ engine=/opt/decode-spill/examples/backends/vllm/deploy/kvcr/spill-to-decode
 launcher_mount=()
 if [[ -n ${LAUNCHER_DIR:-} ]]; then launcher_mount=(-v "$(realpath "$LAUNCHER_DIR"):$engine:ro"); fi
 startup=${STARTUP_TIMEOUT:-1800}
-modes=(); ports=()
+modes=(); ports=(); port_spans=()
 for i in "${!labels[@]}"; do
     var="ARM_MODE_${labels[i]//-/_}"
     modes+=("${!var:-${labels[i]}}")
     ports+=("$((port_base + 40*i))")
+    # The arm's first port and how many it uses.
+    port_spans+=("$((port_base + 40*i)):$((4*(prefill_workers[i]+decode_workers[i]) + 3))")
+    if [[ ${modes[i]} == spill || ${modes[i]} == readback ]] && ((prefill_workers[i] != 1 || decode_workers[i] != 1)); then
+        echo "Arm ${labels[i]}: mode ${modes[i]} runs one prefill and one decode worker, not ${prefill_workers[i]} and ${decode_workers[i]}" >&2
+        exit 2
+    fi
     [[ ! -e "$root/${labels[i]}" ]] || { echo "Run directory exists: $root/${labels[i]}" >&2; exit 1; }
 done
 
@@ -106,10 +145,11 @@ py() { "${docker_cli[@]}" exec -i "$side" python3 "$@"; }
 pyn() { "${docker_cli[@]}" exec "$side" python3 "$@" </dev/null; }
 
 # A previous run's workers can still hold their sockets.
-py - "${ports[@]}" <<'PYPORTS'
+py - "${port_spans[@]}" <<'PYPORTS'
 import socket, sys, time
 from contextlib import ExitStack
-ports = [int(base) + offset for base in sys.argv[1:] for offset in range(11)]
+spans = [tuple(map(int, arg.split(":"))) for arg in sys.argv[1:]]
+ports = [base + offset for base, count in spans for offset in range(count)]
 for attempt in range(90):
     try:
         with ExitStack() as stack:
@@ -124,7 +164,7 @@ for attempt in range(90):
         time.sleep(1)
 PYPORTS
 
-observer_failure='kvcr-decode-spill (KV event stream skipped|joined a KV event stream late|cannot follow KV events|cannot decode a KV event batch|sees more blocks)'
+observer_failure='kvcr-(decode-spill|peer-fetch) (KV event stream skipped|joined a KV event stream late|cannot follow KV events|cannot decode a KV event batch|sees more blocks)'
 check_observers() {
     local i log
     for i in "${!labels[@]}"; do
@@ -136,8 +176,10 @@ check_observers() {
     done
 }
 
-settings=(SPILL_PARAMETERS PREFILL_QUEUE_FRAC DECODE_SELF_OFFLOAD KVCR_OPERATION_TIMEOUT_MS KVCR_ABANDON_TIMEOUT_MS
-          PREFILL_GPU_KV_BYTES DECODE_GPU_KV_BYTES EXTRA_VLLM_ARGS KVCR_POOL_PREFAULT LOCAL_PREFILL_TOKENS)
+settings=(PREFILL_WORKERS SPILL_PARAMETERS PEER_PARAMETERS PREFILL_QUEUE_FRAC DECODE_SELF_OFFLOAD PREFILL_SELF_OFFLOAD DECODE_HOP_HINTS
+          KVCR_OPERATION_TIMEOUT_MS KVCR_ABANDON_TIMEOUT_MS PREFILL_GPU_KV_BYTES DECODE_GPU_KV_BYTES
+          EXTRA_VLLM_ARGS KVCR_POOL_PREFAULT LOCAL_PREFILL_TOKENS LOCAL_PREFILL_EXTRA QUEUE_POLICY
+          PREFILL_TIERING_EXTRA DECODE_TIERING_EXTRA)
 common_env=()
 for name in "${settings[@]}"; do
     if [[ -n ${!name:-} ]]; then common_env+=(-e "$name=${!name}"); fi
@@ -147,6 +189,13 @@ if [[ -n ${GPU_KV_BYTES:-} ]]; then common_env+=(-e "_PROFILE_OVERRIDE_VLLM_KV_C
 for i in "${!labels[@]}"; do
     label=${labels[i]}
     base=${ports[i]}
+    p=${prefill_workers[i]}
+    n=${decode_workers[i]}
+    # The launcher writes this worker's configuration last.
+    last=decode
+    if ((n > 1)); then last="decode$((n-1))"; fi
+    # /dev/shm holds vLLM's host tiers.
+    shm_gib=$(((p*prefill_host + n*decode_host + gib - 1)/gib + 16))
     cache="${CACHE_DIR:-$root/cache}/$i"
     mkdir -p "$cache/tmp"
     arm_env=()
@@ -157,9 +206,9 @@ for i in "${!labels[@]}"; do
     if [[ -n ${arm_cpus[i]:-} ]]; then cpus=(--cpuset-cpus "${arm_cpus[i]}"); fi
     id=$("${docker_cli[@]}" run --rm -d --network host "${gpu_args[@]}" --shm-size="${shm_gib}g" \
         --ulimit memlock=-1 --ulimit stack=67108864 ${cpus[@]+"${cpus[@]}"} \
-        -e GPU_IDS="${gpu_groups[i]}" -e TP_SIZE="$tp" \
+        -e GPU_IDS="${gpu_groups[i]}" -e TP_SIZE="$tp" -e DECODE_WORKERS="$n" \
         -e MODEL=/model -e HF_HUB_OFFLINE=1 -e DYN_HTTP_HOST=127.0.0.1 -e DYN_HTTP_PORT="$base" \
-        -e DYN_SYSTEM_PORT=$((base+1)) -e PORT_BASE=$((base+5)) -e RUN_DIR="/results/$label" \
+        -e DYN_SYSTEM_PORT=$((base+1)) -e PORT_BASE=$((base+3+p+n)) -e RUN_DIR="/results/$label" \
         -e SPILL_POLICY="${modes[i]}" -e KVCR_TELEMETRY=1 \
         -e BLOCK_SIZE="$block_size" -e PREFILL_SLOTS="$prefill_slots" -e DECODE_SLOTS="$decode_slots" \
         -e PREFILL_HOST_BYTES="$prefill_host" -e DECODE_HOST_BYTES="$decode_host" -e MAX_MODEL_LEN="$max_len" \
@@ -174,6 +223,7 @@ for i in "${!labels[@]}"; do
     {
         printf 'ARM_MODE=%s\nARM_IMAGE=%s\nARM_GPUS=%s\nTP_SIZE=%s\nBLOCK_SIZE=%s\nPREFILL_SLOTS=%s\nDECODE_SLOTS=%s\n' \
             "${modes[i]}" "$image" "${gpu_groups[i]}" "$tp" "$block_size" "$prefill_slots" "$decode_slots"
+        printf 'DECODE_WORKERS=%s\n' "$n"
         printf 'PREFILL_HOST_BYTES=%s\nDECODE_HOST_BYTES=%s\nMAX_MODEL_LEN=%s\nCONCURRENCY=%s\nTIME_SCALE=%s\n' \
             "$prefill_host" "$decode_host" "$max_len" "${CONCURRENCY:-32}" "${TIME_SCALE:-0}"
         for name in "${settings[@]}" GPU_KV_BYTES; do
@@ -189,20 +239,22 @@ json.dump({"mode": env["ARM_MODE"], "image": env["ARM_IMAGE"], "gpus": env["ARM_
           open(sys.argv[1], "w"), indent=1)
 ' "/results/$label-launch.json" "${!var:-}"
     # The launcher writes its configuration first. If it stops before that, show why.
-    for ((n=0; n<90; n++)); do
-        [[ -f "$root/$label/decode-events.json" ]] && break
+    for ((t=0; t<90; t++)); do
+        [[ -f "$root/$label/$last-events.json" ]] && break
         [[ $("${docker_cli[@]}" inspect -f '{{.State.Running}}' "$id" 2>/dev/null) == true ]] || break
         sleep 1
     done
-    if [[ ! -f "$root/$label/decode-events.json" ]] || \
+    if [[ ! -f "$root/$label/$last-events.json" ]] || \
         [[ $("${docker_cli[@]}" inspect -f '{{.State.Running}}' "$id" 2>/dev/null) != true ]]; then
         echo "Arm $label did not start. Last lines of $root/$label-serve.log:" >&2
         tail -n 20 "$root/$label-serve.log" >&2 || true
         exit 1
     fi
     "${docker_cli[@]}" exec "$id" chown -R "$(id -u):$(id -g)" "/results/$label" || true
-    # The collectors read endpoints, topics and capacities from policy.json.
-    py - "/results/$label/policy.json" "$((base+5))" "$block_size" "$prefill_slots" "$decode_slots" <<'PYPOLICY'
+    # The inventory observers read endpoints, topics and capacities from policy.json. They know
+    # one prefill and one decode pool, so they run only for an arm with one worker of each role.
+    if ((p == 1 && n == 1)); then
+        py - "/results/$label/policy.json" "$((base+5))" "$block_size" "$prefill_slots" "$decode_slots" <<'PYPOLICY'
 import json, sys
 from pathlib import Path
 path = Path(sys.argv[1])
@@ -215,6 +267,7 @@ pools = {
 path.write_text(json.dumps({"request_classifier": {"type": "kvcr-decode-spill",
     "parameters": {"block_size": block_size, **pools}}}, indent=2) + "\n")
 PYPOLICY
+    fi
 done
 
 all_ready() { local l; for l in "${labels[@]}"; do [[ -f "$root/$l/client-ready" ]] || return 1; done; }
@@ -225,33 +278,64 @@ measure() (
     base=${ports[i]}
     r="$root/$label"       # on the host
     c="/results/$label"    # the same directory in the containers
+    p=${prefill_workers[i]}
+    n=${decode_workers[i]}
+    names=(prefill)
+    for ((k=1; k<p; k++)); do names+=("prefill$k"); done
+    names+=(decode)
+    for ((k=1; k<n; k++)); do names+=("decode$k"); done
     IFS=, read -ra g <<<"${gpu_groups[i]}"
-    prefill_gpus=$(IFS=,; echo "${g[*]:0:tp}")
-    decode_gpus=$(IFS=,; echo "${g[*]:tp:tp}")
+    # Worker w's metrics are on base+2+w, and its GPUs are the w-th group of TP_SIZE.
+    load_workers=()
+    for w in "${!names[@]}"; do
+        load_workers+=(--worker "${names[w]}=$((base+2+w)):$(IFS=,; echo "${g[*]:w*tp:tp}")")
+    done
+    telemetry_workers=(--paired)
+    if ((p > 1 || n > 1)); then telemetry_workers=(--decode-workers "$n"); fi
+    if ((p > 1)); then telemetry_workers+=(--prefill-workers "$p"); fi
+    # The inventory observers leave these when they are listening. They run for one worker of
+    # each role.
+    observers_ready() { ((p > 1 || n > 1)) || [[ -f "$r/key-map-ready" && -f "$r/observer-ready" ]]; }
+    # Every worker serves, and with several workers of a role the router has added each worker.
+    workers_ready() {
+        local name
+        for name in "${names[@]:0:p}"; do
+            grep -Eaq 'Registered endpoint .*prefill\.generate' "$r/$name.log" || return 1
+        done
+        for name in "${names[@]:p}"; do
+            grep -Eaq 'Registered endpoint .*backend\.generate' "$r/$name.log" || return 1
+        done
+        ((p == 1 && n == 1)) || (($(grep -a 'Adding worker WorkerWithDpRank' "$r/frontend.log" 2>/dev/null |
+            grep -oE 'worker_id: [0-9]+' | sort -u | wc -l) >= p + n))
+    }
     collectors=()
     stop_capture() {
         touch "$r/observer-stop" "$r/load-stop"
         for pid in "${collectors[@]}"; do wait "$pid" || true; done
     }
     trap stop_capture EXIT
-    pyn "$bench/agentx/observe.py" "$c" --paired >"$r/observe.out" 2>&1 & collectors+=("$!")
-    pyn "$bench/agentx/trace_keys.py" "$c" >"$r/keys.out" 2>&1 & collectors+=("$!")
+    if ((p == 1 && n == 1)); then
+        pyn "$bench/agentx/observe.py" "$c" --paired >"$r/observe.out" 2>&1 & collectors+=("$!")
+        pyn "$bench/agentx/trace_keys.py" "$c" >"$r/keys.out" 2>&1 & collectors+=("$!")
+    fi
     pyn "$bench/agentx/load.py" capture "$c/load.jsonl" --until "$c/load-stop" \
-        --worker "prefill=$((base+2)):$prefill_gpus" --worker "decode=$((base+3)):$decode_gpus" >"$r/load.out" 2>&1 & collectors+=("$!")
-    for ((n=0; n<startup; n++)); do
+        "${load_workers[@]}" >"$r/load.out" 2>&1 & collectors+=("$!")
+    for ((t=0; t<startup; t++)); do
         check_observers
-        if [[ -f "$r/key-map-ready" && -f "$r/observer-ready" ]] && \
-            grep -Eaq 'Registered endpoint .*prefill\.generate' "$r/prefill.log" && \
-            grep -Eaq 'Registered endpoint .*backend\.generate' "$r/decode.log" && \
-            { [[ ${modes[i]} == off ]] || grep -aq 'installed linked request classifier' "$r/frontend.log"; } && \
+        if observers_ready && workers_ready && \
+            case ${modes[i]} in
+                off) true ;;
+                peer) grep -aq 'kvcr-peer-fetch installed' "$r/frontend.log" ;;
+                *) grep -aq 'installed linked request classifier' "$r/frontend.log" ;;
+            esac && \
             pyn -c 'import sys, urllib.request; sys.exit(0 if b"/model" in urllib.request.urlopen(sys.argv[1], timeout=5).read() else 1)' \
                 "http://127.0.0.1:$base/v1/models" 2>/dev/null && \
-            pyn "$bench/agentx/telemetry.py" capture "$c/before.json" --paired --base-port "$base" 2>"$r/preflight.err"; then
+            pyn "$bench/agentx/telemetry.py" capture "$c/before.json" "${telemetry_workers[@]}" --base-port "$base" 2>"$r/preflight.err"; then
             touch "$r/decode-ready" "$r/client-ready"
             break
         fi
         if [[ $("${docker_cli[@]}" inspect -f '{{.State.Running}}' "${containers[i+1]}" 2>/dev/null) != true ]]; then
-            echo "Arm $label stopped while starting; see $r/prefill.log, $r/decode.log and $r/frontend.log." >&2
+            echo "Arm $label stopped while starting; see the worker logs ($r/prefill*.log, $r/decode*.log) and $r/frontend.log." >&2
             echo "Last lines of $r-serve.log:" >&2
             tail -n 20 "$r-serve.log" >&2 || true
             touch "$root/abort"
@@ -261,12 +345,12 @@ measure() (
         sleep 1
     done
     if [[ ! -f $r/client-ready ]]; then
-        echo "Arm $label was not ready within STARTUP_TIMEOUT ($startup s); see $r/prefill.log, $r/decode.log and $r/frontend.log" >&2
+        echo "Arm $label was not ready within STARTUP_TIMEOUT ($startup s); see the worker logs ($r/prefill*.log, $r/decode*.log) and $r/frontend.log" >&2
         touch "$root/abort"
         exit 1
     fi
     # Every arm starts its replay together.
-    for ((n=0; n<startup; n++)); do
+    for ((t=0; t<startup; t++)); do
         check_observers
         all_ready && break
         [[ ! -e $root/abort ]] || exit 1
@@ -278,17 +362,18 @@ measure() (
     if [[ -n ${client_cpus[i]:-} ]]; then pin=(taskset -c "${client_cpus[i]}"); fi
     "${docker_cli[@]}" exec "$side" ${pin[@]+"${pin[@]}"} python3 "$bench/agentx/replay.py" "$manifest" --model /model \
         --url "http://127.0.0.1:$base" --concurrency "${CONCURRENCY:-32}" --time-scale "${TIME_SCALE:-0}" \
+        --timeout "${CLIENT_TIMEOUT:-900}" \
         --output "$c/requests.jsonl" </dev/null >"$r/client.log" 2>&1 || status=$?
     touch "$r/load-stop"
     sleep 3
     touch "$r/observer-stop"
     for pid in "${collectors[@]}"; do wait "$pid" || true; done
     trap - EXIT
-    pyn "$bench/agentx/telemetry.py" capture "$c/after.json" --paired --base-port "$base" || true
+    pyn "$bench/agentx/telemetry.py" capture "$c/after.json" "${telemetry_workers[@]}" --base-port "$base" || true
     pyn "$bench/agentx/telemetry.py" summarize "$c" "$c/requests.jsonl" --output "$c/telemetry.json" >"$r/telemetry.out" 2>&1 || true
     pyn "$bench/agentx/load.py" summarize "$c/load.jsonl" "$c/requests.jsonl" --run-dir "$c" \
         --output "$c/hardware.json" --timeline "$c/hardware-timeline.jsonl" >"$r/hardware.out" 2>&1 || true
-    { grep -a 'kvcr-decode-spill' "$r/frontend.log" || true; } | sed 's/\x1b\[[0-9;]*m//g' >"$r/spill-hints.log"
+    { grep -aE 'kvcr-(decode-spill|peer-fetch)' "$r/frontend.log" || true; } | sed 's/\x1b\[[0-9;]*m//g' >"$r/spill-hints.log"
     check_observers || true
     return "$status"
 )

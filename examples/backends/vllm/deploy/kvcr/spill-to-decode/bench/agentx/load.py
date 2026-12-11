@@ -220,9 +220,10 @@ def phase_report(a, b, points, ledger, rpcs):
     both = every = 0.0
     prev = a
     for timestamp, role, change in sorted(rpc_union):
-        if active["prefill"] > 0 and any(
-            v > 0 for k, v in active.items() if k != "prefill"
-        ):
+        # The prefill workers are prefill, prefill1, ...; every other role decodes.
+        prefilling = any(v > 0 for k, v in active.items() if k.startswith("prefill"))
+        decoding = any(v > 0 for k, v in active.items() if not k.startswith("prefill"))
+        if prefilling and decoding:
             both += timestamp - prev
         if all(active[k] > 0 for k in workers):
             every += timestamp - prev
