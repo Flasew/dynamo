@@ -11,6 +11,7 @@
 
 mod default;
 mod kvcr_decode_spill;
+mod kvcr_peer_fetch;
 mod output_length;
 pub mod router_modes;
 mod sticky_min_load;
@@ -55,6 +56,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     thunderagent::register(registry)?;
     output_length::register(registry)?;
     kvcr_decode_spill::register(registry)?;
+    kvcr_peer_fetch::register(registry)?;
     Ok(())
 }
 
