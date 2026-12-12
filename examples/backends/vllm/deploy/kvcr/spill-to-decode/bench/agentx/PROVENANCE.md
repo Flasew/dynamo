@@ -16,5 +16,11 @@ The AgentX replay client and collectors, taken from branch `kvcr-decode-poc` (co
 | `observe.py`, `trace_keys.py` | Follow both workers' KV events for the run's records. |
 | `select_trace.py` | How the `holdout32` cohort was cut from the AgentX trace. |
 
-One change: `replay.py` accepts a request that has no prefill worker, which is what a request
-prefilled on its decode worker looks like, and records it as `local_prefill`.
+Two changes, both in `replay.py`:
+
+- It accepts a request that has no prefill worker, which is what a request prefilled on its
+  decode worker looks like, and records it as `local_prefill`.
+- With `--harness-hints` it also sends what an agent harness knows about a session, in
+  request headers, and with the `--hint-...`, `--next-turn-...` and `--reuse-limit-...`
+  options it does so as a harness that is silent, coarse or wrong
+  ([POLICIES.md](../../POLICIES.md), section 6). Without the flag its requests are unchanged.

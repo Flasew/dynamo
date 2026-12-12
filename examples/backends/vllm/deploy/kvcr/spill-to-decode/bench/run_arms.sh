@@ -11,7 +11,7 @@
 # replaced.
 #
 #   MODEL_DIR=/models/glm-4-32b-0414 ARMS="off spill" ARM_GPUS="0,1,2,3 4,5,6,7" TP_SIZE=2 \
-#     bash run_arms.sh holdout32-div3.json /data/results/glm-first
+#     bash run_arms.sh holdout32-div3.json results/glm-first
 #
 # Arguments: MANIFEST (a file, or the name of one in manifests/) and RESULTS_DIR (must exist;
 # one subdirectory per arm is created in it).
@@ -42,6 +42,28 @@
 # overrides them; see the README's table. TIME_SCALE (default 0), CONCURRENCY (default 32) and
 # CLIENT_TIMEOUT (seconds the client waits for a response to start or to go on, default 900) go
 # to the replay.
+# HARNESS_HINTS    1: the replay client of every arm also sends what an agent harness knows, in
+#                  the header x-dynamo-session-final (agentx/replay.py --harness-hints, with
+#                  BLOCK_SIZE as the engine block). Unset or 0: no such header is sent. It
+#                  is a setting of the run, not of an arm: every arm gets the same requests,
+#                  and only an arm whose plugin parameters listen acts on the header.
+# NEXT_TURN_HEADER a header name, with HARNESS_HINTS=1: a request that says false also says, in
+#                  this header, how many new input tokens the next request that continues its
+#                  prompt will bring (agentx/replay.py --next-turn-header). Unset or empty:
+#                  no such header is sent. Also a setting of the run: only an arm whose
+#                  plugin has "next_turn_header" with this name reads it.
+# REUSE_LIMIT_HEADER a header name, with HARNESS_HINTS=1: every request also says, in this
+#                  header, how many leading tokens of its prompt a later request will start
+#                  with (agentx/replay.py --reuse-limit-header). Unset or empty: no such
+#                  header is sent. Also a setting of the run: only an arm whose plugin has
+#                  "reuse_limit_header" with this name reads it.
+# ARM_CLIENT_<label> words for that arm's replay client only, with HARNESS_HINTS=1: pairs of
+#                  an option and a number that make its harness silent, coarse or wrong
+#                  (--hint-silent-sessions, --hint-silent-requests, --next-turn-class,
+#                  --next-turn-noise, --hint-false-announce, --hint-missing-end, --hint-seed,
+#                  --reuse-limit-scale; see agentx/replay.py). So arms with different
+#                  information run side by side on the same requests. Unset or empty: that
+#                  arm's client is the run's.
 set -euo pipefail
 here=$(dirname "$(readlink -f "$0")")
 # shellcheck disable=SC1091
@@ -104,6 +126,27 @@ port_base=${PAIR_PORT_BASE:-29900}
 bench_host=${BENCH_DIR:-$here}
 [[ -d $bench_host/agentx ]] || bench_host=$here/bench
 [[ -f $bench_host/agentx/replay.py ]] || { echo "Set BENCH_DIR to the directory holding agentx/ and manifests/" >&2; exit 2; }
+[[ ${HARNESS_HINTS:-0} =~ ^[01]$ ]] || { echo "HARNESS_HINTS must be 0 or 1: ${HARNESS_HINTS}" >&2; exit 2; }
+[[ ${NEXT_TURN_HEADER:-} =~ ^([a-z0-9-]+)?$ ]] || { echo "NEXT_TURN_HEADER must be a header name in lower case: ${NEXT_TURN_HEADER}" >&2; exit 2; }
+[[ -z ${NEXT_TURN_HEADER:-} || ${HARNESS_HINTS:-0} == 1 ]] || { echo "NEXT_TURN_HEADER needs HARNESS_HINTS=1" >&2; exit 2; }
+[[ ${REUSE_LIMIT_HEADER:-} =~ ^([a-z0-9-]+)?$ ]] || { echo "REUSE_LIMIT_HEADER must be a header name in lower case: ${REUSE_LIMIT_HEADER}" >&2; exit 2; }
+[[ -z ${REUSE_LIMIT_HEADER:-} || ${HARNESS_HINTS:-0} == 1 ]] || { echo "REUSE_LIMIT_HEADER needs HARNESS_HINTS=1" >&2; exit 2; }
+[[ -z ${REUSE_LIMIT_HEADER:-} || ${REUSE_LIMIT_HEADER:-} != "${NEXT_TURN_HEADER:-}" ]] || { echo "REUSE_LIMIT_HEADER and NEXT_TURN_HEADER must differ" >&2; exit 2; }
+# What one arm's replay client may be given beyond the run's: an option and its number.
+client_options=" --hint-silent-sessions --hint-silent-requests --next-turn-class --next-turn-noise --hint-false-announce --hint-missing-end --hint-seed --reuse-limit-scale "
+for label in "${labels[@]}"; do
+    var="ARM_CLIENT_${label//-/_}"
+    read -ra words <<<"${!var:-}"
+    ((${#words[@]})) || continue
+    [[ ${HARNESS_HINTS:-0} == 1 ]] || { echo "$var needs HARNESS_HINTS=1" >&2; exit 2; }
+    ((${#words[@]} % 2 == 0)) || { echo "$var must be pairs of an option and a number: ${!var}" >&2; exit 2; }
+    for ((k=0; k<${#words[@]}; k+=2)); do
+        [[ $client_options == *" ${words[k]} "* ]] || { echo "$var: ${words[k]} is not an option an arm's client may have (${client_options# })" >&2; exit 2; }
+        [[ ${words[k+1]} =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "$var: ${words[k]} needs a number, not ${words[k+1]}" >&2; exit 2; }
+        if [[ ${words[k]} == --next-turn-* && -z ${NEXT_TURN_HEADER:-} ]]; then echo "$var: ${words[k]} needs NEXT_TURN_HEADER" >&2; exit 2; fi
+        if [[ ${words[k]} == --reuse-limit-* && -z ${REUSE_LIMIT_HEADER:-} ]]; then echo "$var: ${words[k]} needs REUSE_LIMIT_HEADER" >&2; exit 2; fi
+    done
+done
 bench_host=$(realpath "$bench_host")
 bench=/bench
 engine=/opt/decode-spill/examples/backends/vllm/deploy/kvcr/spill-to-decode
@@ -226,6 +269,11 @@ for i in "${!labels[@]}"; do
         printf 'DECODE_WORKERS=%s\n' "$n"
         printf 'PREFILL_HOST_BYTES=%s\nDECODE_HOST_BYTES=%s\nMAX_MODEL_LEN=%s\nCONCURRENCY=%s\nTIME_SCALE=%s\n' \
             "$prefill_host" "$decode_host" "$max_len" "${CONCURRENCY:-32}" "${TIME_SCALE:-0}"
+        if [[ ${HARNESS_HINTS:-0} == 1 ]]; then printf 'HARNESS_HINTS=1\n'; fi
+        if [[ -n ${NEXT_TURN_HEADER:-} ]]; then printf 'NEXT_TURN_HEADER=%s\n' "$NEXT_TURN_HEADER"; fi
+        if [[ -n ${REUSE_LIMIT_HEADER:-} ]]; then printf 'REUSE_LIMIT_HEADER=%s\n' "$REUSE_LIMIT_HEADER"; fi
+        client_var="ARM_CLIENT_${label//-/_}"
+        if [[ -n ${!client_var:-} ]]; then printf 'ARM_CLIENT=%s\n' "${!client_var}"; fi
         for name in "${settings[@]}" GPU_KV_BYTES; do
             if [[ -n ${!name:-} ]]; then printf '%s=%s\n' "$name" "${!name}"; fi
         done
@@ -360,9 +408,17 @@ measure() (
     status=0
     pin=()
     if [[ -n ${client_cpus[i]:-} ]]; then pin=(taskset -c "${client_cpus[i]}"); fi
+    hints=()
+    if [[ ${HARNESS_HINTS:-0} == 1 ]]; then hints=(--harness-hints --hint-block-tokens "$block_size"); fi
+    if [[ -n ${NEXT_TURN_HEADER:-} ]]; then hints+=(--next-turn-header "$NEXT_TURN_HEADER"); fi
+    if [[ -n ${REUSE_LIMIT_HEADER:-} ]]; then hints+=(--reuse-limit-header "$REUSE_LIMIT_HEADER"); fi
+    # This arm's own client options, checked above.
+    var="ARM_CLIENT_${label//-/_}"
+    read -ra arm_client <<<"${!var:-}"
+    hints+=(${arm_client[@]+"${arm_client[@]}"})
     "${docker_cli[@]}" exec "$side" ${pin[@]+"${pin[@]}"} python3 "$bench/agentx/replay.py" "$manifest" --model /model \
         --url "http://127.0.0.1:$base" --concurrency "${CONCURRENCY:-32}" --time-scale "${TIME_SCALE:-0}" \
-        --timeout "${CLIENT_TIMEOUT:-900}" \
+        --timeout "${CLIENT_TIMEOUT:-900}" ${hints[@]+"${hints[@]}"} \
         --output "$c/requests.jsonl" </dev/null >"$r/client.log" 2>&1 || status=$?
     touch "$r/load-stop"
     sleep 3
