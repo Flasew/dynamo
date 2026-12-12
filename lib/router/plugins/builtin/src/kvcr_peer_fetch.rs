@@ -111,6 +111,118 @@
 //! the pool it went to, so its slot is not given to another block and no second pool is told
 //! to move it there.
 //!
+//! Three more parameters use what an agent harness says about a session. Each is off unless
+//! asked for, and with all three off the plugin decides as it did before them. The harness speaks
+//! through the request header `x-dynamo-session-final`, which reaches the plugin with the
+//! session ID at every booking. A request without a session, or without that header, is
+//! treated as before.
+//!
+//! - `announce_ttl_ms` (next turn coming): a request that carries `false` says that a later
+//!   request will start with this request's prompt. At its decode booking, the last the
+//!   plugin hears of the turn, the whole prompt is kept for this many milliseconds as if a
+//!   request were already waiting for it. `prefetch` sends for it after every request that is
+//!   here already, oldest announcement first, and always as a copy (`kv.prefetch`), also
+//!   where a request's prefix is moved: the plugin cannot know whether the next turn will
+//!   run on the prefill worker or on its decode worker, and the turn that announced the
+//!   prompt may still have to read it. The prefill pool makes room for it only from blocks
+//!   nobody needs, and drops its blocks only for a request that is here or for the headroom,
+//!   newest announcement first and the tail of a prompt before its head. The next decode
+//!   booking of the session whose prompt starts with it releases it, and announces the
+//!   longer prompt if it says `false` again. So does one that says `false` and shares only
+//!   its first blocks, a turn whose history was rewritten: the new prompt takes its place.
+//!   A prefill booking of a request that continues it restarts its time and puts it last
+//!   in line. An earlier turn of the session that is booked late changes nothing.
+//! - `session_end` (session ended): a request that carries `true` says that nothing will
+//!   reuse its session's KV. At its decode booking, what was announced for the session stops
+//!   being kept and the request's own prompt is known as ended too. Every pool, a decode
+//!   worker's included, is told to drop the blocks of ended prompts with `kv.invalidate`,
+//!   except a block that a waiting, booked or announced request needs, and except a block
+//!   that bookings of two sessions have covered, such as a system prompt. A session that
+//!   sends again is alive again.
+//! - `announce_one_copy`: a block of an announced prompt that a prefill pool holds is dropped
+//!   from the decode pools, so that their slots go to announced prompts that found no room
+//!   in the prefill pool and not to second copies. Not the blocks of the announcement that
+//!   the prefill pool would give up next.
+//! - `drop_grace_ms`: neither of the last two drops a block that a booking covered within
+//!   this many milliseconds. A request booked on a decode worker with no prefill hop reads
+//!   its prefix from the pools after the booking.
+//!
+//! These drops take at most half of the actions a worker gets in one round and at most half
+//! of `max_inflight_blocks`, so they cannot keep a waiting request's prefix from being sent
+//! for. `spill` leaves alone what a harness spoke of: an announced prompt is sent for by
+//! `prefetch`, and an ended one is dropped where it is.
+//!
+//! The plugin cannot pin a block: a full pool evicts by arrival time, whatever was announced.
+//! It can only choose what leaves before that. It does not see a turn end either: the decode
+//! booking stands in for it, so what is announced is the request's prompt in full blocks and
+//! not what the turn adds to it. And it trusts the session ID and the word of every request:
+//! it is for clients that trust each other.
+//!
+//! Three parameters more use one further thing a harness can say and one further KVCR action,
+//! `kv.no_retain`. Each is off unless asked for, and with all three off the plugin decides as
+//! it did before them.
+//!
+//! - `next_turn_header` (how large the next turn is): the name of a request header in which
+//!   the harness says how many new input tokens the session's next request will bring. The
+//!   router prefills a turn on its decode worker when less than `local_prefill_tokens` of
+//!   its prompt is new there, and on a prefill worker otherwise, so with this number an
+//!   announced prompt has an aim. One whose next turn takes the prefill hop is kept and
+//!   sent for as before. One whose next turn stays on the decode worker is read from that
+//!   worker's GPU and from no pool: it is remembered, but it is not sent to a prefill pool
+//!   and not kept there, and `announce_one_copy` leaves its decode copy alone. A request
+//!   without the header, or with a value that is no whole number, is treated as without this
+//!   parameter. If the harness is wrong and the turn takes the hop after all, the request is
+//!   here like any other and its prefix is sent for then.
+//! - `announce_moves`: an announced prompt whose next turn takes the prefill hop is sent
+//!   with `kv.move`, not `kv.prefetch`. The copy was for a next turn that might run on the
+//!   decode worker, and the harness has said that this one does not. The decode pool then
+//!   holds no second copy to drop. A block that a booking covered within `drop_grace_ms` is
+//!   not moved yet: the turn that announced it may still be reading it.
+//! - `no_retain`: with `session_end`, the decode worker at whose booking a session ended
+//!   is told not to store that session's prompts in its pool (`kv.no_retain`): the last
+//!   turn's deposit, which `session_end` would have the pool drop a moment later, is then
+//!   never made. Never a block that a waiting or booked request needs, that an announced
+//!   prompt keeps, or that bookings of two sessions have covered. A mark rides on the
+//!   decode booking itself where the worker acts on a booking's hint, so that it is there
+//!   before the turn is stored, and otherwise in an envelope of the next round. KVCR keeps
+//!   a mark until it is told otherwise and reports nothing, so the plugin keeps the books:
+//!   at each round and each decode booking it compares what should be marked on a worker
+//!   with what it has marked there, and clears a mark (`"no_retain": false`) as soon as
+//!   the session sends again, the block is asked for or shared, or the ended prompt is
+//!   forgotten. A clearing that rode on a booking is said again in the next round, in
+//!   case the request never reached the worker. A mark removes nothing that is stored and
+//!   does not keep a transfer from filling the block: dropping is `kv.invalidate`, which
+//!   `session_end` sends.
+//!
+//! A prompt whose next turn stays on the decode worker is not marked. vLLM offers a block
+//! to its KVCR tier only when it writes the block into its own host tier, so a block whose
+//! deposit was refused comes back to the pool only after the host tier has dropped it and
+//! a later turn has stored it again. A mark that is meant to be lifted for the turn after
+//! next would leave the pool without the prompt when that turn follows quickly.
+//!
+//! One parameter more uses one further thing a harness can say. It is off unless asked for,
+//! and with it off the plugin decides as it did before it.
+//!
+//! - `reuse_limit_header` (how much of this prompt a later request starts with): the name
+//!   of a request header in which the harness says how many leading tokens of the
+//!   request's prompt a later request will start with, 0 for none. The blocks beyond that
+//!   limit, the tail, are asked for by nobody once the request's own turn is over, in a
+//!   session that goes on: a one-off call, the last request of a sub-agent, a turn after
+//!   which the history is rewritten. At the decode booking of a request that does not say
+//!   its session is over, a request that says `false` has its prompt announced only as
+//!   far as the limit, and the tail is remembered as an ended prompt of that request
+//!   alone: every pool is told to drop it (`kv.invalidate`) once `drop_grace_ms` is over,
+//!   and with `no_retain` the decode worker is told on the booking not to store what is
+//!   known of it. The session's announcements are left alone, which is what `true` cannot
+//!   say. Never a block that a waiting or booked request needs, that a live announcement
+//!   names, whatever its aim, or that bookings of two sessions have covered. A request
+//!   that says `true` is handled by `session_end` and its limit is not read; a request
+//!   without the header, or with a value that is no whole number, is treated as without this
+//!   parameter. A limit that is too high keeps blocks as before. One that is too low costs a
+//!   prefill and never a wrong answer: a request whose prompt runs past an earlier
+//!   request's limit takes that tail back at its first booking, and the limit of that
+//!   session is not read again.
+//!
 //! The plugin follows every worker's vLLM KV-event stream, because the router's index keeps
 //! no engine hashes and drops KVCR-owned blocks. Events are also its only evidence that a move
 //! or a prefetch finished.
@@ -124,6 +236,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -166,6 +279,37 @@ const LANDING_TIMEOUT: Duration = Duration::from_secs(5);
 /// With `prefetch_booked`: how long a request may take from its prefill booking to its decode
 /// booking and still be sent for and kept. Far longer than a hop is expected to take.
 const HOP_TIMEOUT: Duration = Duration::from_secs(600);
+/// Prompts remembered because a harness said that they will be continued or that their
+/// session has ended. Beyond it an ended prompt is forgotten first, then the oldest.
+const MAX_ANNOUNCED: usize = 1024;
+/// With `session_end`: how long an ended prompt is remembered, so that blocks of it that reach
+/// a pool later, such as the decode worker's deposit of the last turn, are dropped as well.
+const ENDED_LINGER: Duration = Duration::from_secs(120);
+/// With `no_retain`: the blocks one worker may be told not to store at a time. KVCR keeps
+/// one set of hashes per worker and never forgets one by itself.
+const MAX_MARKED: usize = 1 << 16;
+/// With `no_retain`: how long a mark that rides on a request may take to reach the worker's
+/// KVCR. A request's hint is applied when the worker's engine takes the request up, a frame
+/// on the control socket by KVCR's own thread, and the two are not ordered. A clearing that
+/// follows such a mark sooner than this is said once more when the time is over, by frame:
+/// if it overtook the mark, the mark would stay, and nothing would show it.
+const MARK_SETTLE: Duration = Duration::from_secs(1);
+/// With `next_turn_header`: the request headers of the two families a hint policy is handed
+/// that the frontend itself reads a request's agent session from
+/// (`lib/frontend/protocols/src/agents.rs`).
+const SESSION_HEADERS: [&str; 4] = [
+    "x-claude-code-session-id",
+    "x-claude-code-agent-id",
+    "x-claude-code-parent-agent-id",
+    "x-codex-parent-thread-id",
+];
+/// With `reuse_limit_header`: the sessions remembered whose limit is read no more, because
+/// a request ran past a limit their harness had said. Beyond it the oldest is believed again.
+const MAX_DISTRUSTED: usize = 1024;
+/// Who the bookings that covered a block were for: nobody yet, a request without an agent
+/// session, or a session, as a number above these two.
+const NOBODY: u64 = 0;
+const ANONYMOUS: u64 = 1;
 
 /// Where a worker holds a block.
 const GPU: u8 = 1;
@@ -302,6 +446,61 @@ struct Config {
     /// booking, so the prefill pool can drop it for the next prefix.
     #[serde(default)]
     release_promoted: bool,
+    /// With `prefetch` or `pool_headroom_blocks`: at the decode booking of a request whose
+    /// harness says that its session continues (`x-dynamo-session-final: false`), keep the
+    /// request's prompt for this many milliseconds as if a request were waiting for it. It is
+    /// sent for after the waiting prefixes and is dropped from the prefill pool only when a
+    /// request that is here, or the headroom, needs the room. 0 is off.
+    #[serde(default)]
+    announce_ttl_ms: u64,
+    /// At a booking of a request whose harness says that its session has ended
+    /// (`x-dynamo-session-final: true`), stop keeping what was announced for that session and
+    /// drop its blocks from every pool, except those a waiting, booked or announced request
+    /// needs.
+    #[serde(default)]
+    session_end: bool,
+    /// With `announce_ttl_ms`: drop a block of an announced prompt from the decode pools once
+    /// a prefill pool holds it. A decode pool then keeps only the announced prompts that
+    /// found no room in the prefill pool, and the one the prefill pool would give up next.
+    #[serde(default)]
+    announce_one_copy: bool,
+    /// With `session_end` and `announce_one_copy`: a block is not dropped because of what a
+    /// harness said while a booking covered it within this many milliseconds. A request
+    /// booked on a decode worker with no prefill hop reads its prefix from the pools after
+    /// the booking, and the grace is the time it is given to do so.
+    #[serde(default = "default_drop_grace_ms")]
+    drop_grace_ms: u64,
+    /// With `announce_ttl_ms`: the name of a request header whose value is the number of new
+    /// input tokens the harness expects of the session's next request. An announced prompt
+    /// whose next turn brings fewer than `local_prefill_tokens` will be prefilled on its
+    /// decode worker: it is not sent to a prefill pool and not kept there. The header has to
+    /// be one the frontend captures for hint policies, so its name starts with
+    /// `x-claude-code-` or `x-codex-`. Empty is off.
+    #[serde(default)]
+    next_turn_header: String,
+    /// With `next_turn_header` and `prefetch`: send an announced prompt whose next turn takes
+    /// the prefill hop with `kv.move` instead of `kv.prefetch`.
+    #[serde(default)]
+    announce_moves: bool,
+    /// With `session_end` and `direct`: tell the decode worker at whose booking a session
+    /// ended not to store that session's prompts in its pool (`kv.no_retain`), and tell it
+    /// otherwise when the session sends again, a block is asked for or shared, or the
+    /// ended prompt is forgotten.
+    #[serde(default)]
+    no_retain: bool,
+    /// With `session_end`: the name of a request header whose value is the number of leading
+    /// tokens of the request's prompt that a later request will start with. At the decode
+    /// booking of a request that does not say its session is over, the blocks beyond that
+    /// limit are dropped from every pool like an ended prompt of that request alone, and
+    /// with `announce_ttl_ms` only the blocks below it are announced. The header has to be
+    /// one the frontend captures for hint policies, so its name starts with
+    /// `x-claude-code-` or `x-codex-`. Empty is off.
+    #[serde(default)]
+    reuse_limit_header: String,
+}
+
+fn default_drop_grace_ms() -> u64 {
+    5_000
 }
 
 fn default_direct_tick_ms() -> u64 {
@@ -433,6 +632,130 @@ impl Config {
                 return Err(format!("{name} needs prefetch"));
             }
         }
+        // An announced prompt is read by `prefetch` and by the room the prefill pool makes,
+        // and an ended one by a pool. Without them the parameter would do nothing.
+        if self.announce_ttl_ms > 0 && !self.prefetch && self.pool_headroom_blocks == 0 {
+            return Err("announce_ttl_ms needs prefetch or pool_headroom_blocks".into());
+        }
+        if self.session_end && pools == 0 {
+            return Err("session_end needs a pool (pool_blocks) on a worker".into());
+        }
+        if self.announce_one_copy {
+            if self.announce_ttl_ms == 0 {
+                return Err("announce_one_copy needs announce_ttl_ms".into());
+            }
+            let pool_on = |role: Role| {
+                self.workers
+                    .iter()
+                    .any(|worker| worker.role == role && worker.pool_blocks > 0)
+            };
+            if !pool_on(Role::Prefill) || !pool_on(Role::Decode) {
+                return Err(
+                    "announce_one_copy needs a pool on the prefill worker and on a decode worker"
+                        .into(),
+                );
+            }
+        }
+        // Their drops take at most half of the actions of a round, so that what a waiting
+        // request needs is still sent for in it.
+        if (self.session_end || self.announce_one_copy) && self.max_actions_per_booking < 2 {
+            return Err(
+                "session_end and announce_one_copy need max_actions_per_booking of at least 2"
+                    .into(),
+            );
+        }
+        // The next turn's size says something of an announced prompt only, and only beside
+        // the router's threshold. A header the frontend does not capture never arrives, and
+        // the parameter would be ignored in silence.
+        if !self.next_turn_header.is_empty() {
+            if self.announce_ttl_ms == 0 {
+                return Err("next_turn_header needs announce_ttl_ms".into());
+            }
+            if self.local_prefill_tokens.is_none() {
+                return Err("next_turn_header needs local_prefill_tokens".into());
+            }
+            let name = self.next_turn_header.as_str();
+            let captured = ["x-claude-code-", "x-codex-"]
+                .iter()
+                .any(|family| name.len() > family.len() && name.starts_with(family));
+            let spelt = name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+            if !captured || !spelt {
+                return Err(
+                    "next_turn_header must be a header the frontend captures: lower case, \
+                     x-claude-code-... or x-codex-..."
+                        .into(),
+                );
+            }
+            // The headers of those families that the frontend reads the agent session from:
+            // their value is a session's name, never a number of tokens.
+            if SESSION_HEADERS.contains(&name) {
+                return Err(
+                    "next_turn_header must not be a header the frontend reads the session from"
+                        .into(),
+                );
+            }
+        }
+        // Without the harness's word that the next turn takes the prefill hop, a move takes
+        // the prompt away from a turn that may run on the decode worker.
+        if self.announce_moves {
+            if self.next_turn_header.is_empty() {
+                return Err("announce_moves needs next_turn_header".into());
+            }
+            if !self.prefetch {
+                return Err("announce_moves needs prefetch".into());
+            }
+        }
+        if self.no_retain {
+            // Only an ended session's prompt is one that nobody will ask a pool for.
+            if !self.session_end {
+                return Err("no_retain needs session_end".into());
+            }
+            // The marks go to the decode worker a session's end was heard at.
+            if !self
+                .workers
+                .iter()
+                .any(|worker| worker.role == Role::Decode && worker.pool_blocks > 0)
+            {
+                return Err("no_retain needs a pool (pool_blocks) on a decode worker".into());
+            }
+            // A mark is cleared when no request of its session is there to carry it.
+            if !self.direct {
+                return Err("no_retain needs direct".into());
+            }
+        }
+        // A tail is dropped by the code that drops an ended prompt. A header the frontend
+        // does not capture never arrives, and the parameter would be ignored in silence.
+        if !self.reuse_limit_header.is_empty() {
+            if !self.session_end {
+                return Err("reuse_limit_header needs session_end".into());
+            }
+            let name = self.reuse_limit_header.as_str();
+            let captured = ["x-claude-code-", "x-codex-"]
+                .iter()
+                .any(|family| name.len() > family.len() && name.starts_with(family));
+            let spelt = name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+            if !captured || !spelt {
+                return Err(
+                    "reuse_limit_header must be a header the frontend captures: lower case, \
+                     x-claude-code-... or x-codex-..."
+                        .into(),
+                );
+            }
+            if SESSION_HEADERS.contains(&name) {
+                return Err(
+                    "reuse_limit_header must not be a header the frontend reads the session from"
+                        .into(),
+                );
+            }
+            // One header cannot say both the next turn's size and this prompt's limit.
+            if name == self.next_turn_header {
+                return Err("reuse_limit_header must not be next_turn_header's name".into());
+            }
+        }
         if self.direct {
             if self.direct_tick_ms == 0 {
                 return Err("direct_tick_ms must be positive".into());
@@ -539,6 +862,21 @@ struct Worker {
     /// or it had no connection or too many envelopes waiting when the sender last looked, or
     /// it refused the last envelope. Nothing is moved or prefetched to such a worker.
     refusing: bool,
+    /// With `no_retain`: the blocks this worker has been told not to store in its pool and
+    /// has not been told otherwise since. KVCR keeps such a mark until it is cleared and
+    /// says nothing of it, so this is the only record.
+    marked: HashSet<u64>,
+    /// With `no_retain`: the blocks this worker is told once more, by direct frame, that it
+    /// may store again, each not before its time. They are the clearings a booking carried,
+    /// said again in the next round: if the request never reached the worker's KVCR, the
+    /// mark would stay there for good, and nothing would show it. And the clearings of a
+    /// mark that rode on a booking less than `MARK_SETTLE` before, said again when that time
+    /// is over: the clearing may have overtaken the mark. And what was marked when the
+    /// worker's inventory was reset.
+    said_again: HashMap<u64, Instant>,
+    /// With `no_retain`: the marks a booking on this worker carried within `MARK_SETTLE`,
+    /// with the time of the booking.
+    rode: HashMap<u64, Instant>,
 }
 
 /// When a booked request's prompt last covered a block, and where the block sits in it.
@@ -548,6 +886,14 @@ struct Meta {
     depth: u32,
     /// The first block of that prompt, which stands for the session.
     root: u64,
+    /// Who the last booking that covered it was for: `NOBODY` when the block arrived in a
+    /// pool and no booking has covered it, `ANONYMOUS` for a request without an agent
+    /// session, else the session as a number.
+    owner: u64,
+    /// Bookings of two sessions have covered it, or one of a session and one of a request
+    /// without a session. Such a block, a system prompt for one, is not dropped when one of
+    /// them ends. It stays so for as long as the block is tracked.
+    shared: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,9 +963,242 @@ impl Hop {
     }
 }
 
+/// A prompt a harness said something about. One it said will be continued is kept like a
+/// waiting request's prefix, with no request behind it yet. One whose session has ended is
+/// dropped from the pools.
+struct Announced {
+    session: String,
+    /// The token-block hashes of the request that announced it, as far as `max_prefix_blocks`
+    /// reaches: what a later prompt is compared with, and what `chain` grows from.
+    prompt: Vec<u64>,
+    /// The engine's hashes of those blocks, as far as their ancestry is known.
+    chain: Vec<u64>,
+    /// When it was announced, or when its session ended. A prefill booking of a request that
+    /// continues it sets it anew.
+    at: Instant,
+    /// For a prompt whose session has ended: from when it is kept no more. Until then its
+    /// blocks are kept, for a final request booked with no prefill hop, which still has to
+    /// read them: `drop_grace_ms` after its booking.
+    ended: Option<Instant>,
+    /// A request that continues it is booked on a prefill worker, and its decode booking
+    /// has not come. That session's next turn is further away than any other's, so this
+    /// prompt is sent for last and is the first to give way to a request that is here.
+    hopping: bool,
+    /// With `next_turn_header`: where the harness expects the session's next turn to be
+    /// prefilled. `Aim::Unknown` without the parameter or the header, and for an ended
+    /// prompt.
+    aim: Aim,
+    /// The decode worker whose booking announced or ended this prompt, when it is known.
+    /// With `no_retain` that worker is told not to store the blocks of an ended prompt.
+    heard_on: Option<usize>,
+    /// With `reuse_limit_header`, for a tail: the first block of `prompt` that no later
+    /// request starts with, by the request's harness. The blocks before it are not this
+    /// entry's to drop. 0 for every other entry, which speaks of its whole prompt.
+    dead_from: usize,
+    /// With `reuse_limit_header`: the request whose harness said the limit, for a tail. A
+    /// tail is the prompt of that request alone: it is dropped like an ended prompt from
+    /// block `dead_from` on, while its session goes on. `None` for every other entry.
+    tail_of: Option<String>,
+    /// With `reuse_limit_header`: this announcement is the head of a longer prompt, cut at
+    /// the limit its request's harness gave. A request of the session that starts with the
+    /// head need not be the turn the head is kept for (`State::listen_to`). `false` for
+    /// every other entry.
+    cut: bool,
+}
+
+/// With `reuse_limit_header`: a tail that was taken back, for its `overrun` line: its
+/// session, the request whose harness said the limit, the limit and the tail in blocks, and
+/// whether the booking ran past this limit itself or the tail went with its session's.
+#[derive(Debug, PartialEq, Eq)]
+struct Overrun {
+    session: String,
+    request_id: String,
+    limit_blocks: usize,
+    tail_blocks: usize,
+    proven: bool,
+}
+
+/// With `next_turn_header`: where the next turn of an announced prompt will be prefilled, by
+/// the new input tokens its harness expects and the router's `local_prefill_tokens`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Aim {
+    /// The harness did not say. The prompt is treated as without `next_turn_header`.
+    #[default]
+    Unknown,
+    /// On a prefill worker: the prompt is kept and sent to a prefill pool.
+    Hop,
+    /// On its decode worker, which has the prompt on its GPU: no pool is read for it.
+    Local,
+}
+
+impl Aim {
+    fn name(self) -> &'static str {
+        match self {
+            Aim::Unknown => "unknown",
+            Aim::Hop => "hop",
+            Aim::Local => "local",
+        }
+    }
+}
+
+impl Announced {
+    /// The harness said this prompt will be continued, and it is still waited for.
+    fn live(&self) -> bool {
+        self.ended.is_none()
+    }
+
+    /// Its blocks may not be dropped at `now`: it is waited for, or its final request may
+    /// still be reading it.
+    fn kept(&self, now: Instant) -> bool {
+        self.ended.is_none_or(|from| now < from)
+    }
+
+    /// With `next_turn_header`: the harness said that the next turn stays on the decode
+    /// worker. Such a prompt is remembered, so that the turn that continues it releases
+    /// it, but no pool is asked to hold it.
+    fn local(&self) -> bool {
+        self.ended.is_none() && self.aim == Aim::Local
+    }
+
+    /// With `reuse_limit_header`: the blocks of one request's prompt beyond what its harness
+    /// said a later request starts with.
+    fn tail(&self) -> bool {
+        self.tail_of.is_some()
+    }
+
+    /// The blocks this entry speaks of, as far as they are known: the whole prompt, or for
+    /// a tail the blocks from its limit on.
+    fn spoken(&self) -> &[u64] {
+        &self.chain[self.dead_from.min(self.chain.len())..]
+    }
+}
+
+/// What a request's harness says, as the router hands it to a hint policy at a booking: the
+/// agent session, the request's `x-dynamo-session-final`, and with `next_turn_header` the new
+/// input tokens it expects of the session's next request.
+#[derive(Clone, Copy, Debug)]
+struct Words<'a> {
+    session: &'a str,
+    last: Option<bool>,
+    next_tokens: Option<u64>,
+}
+
+/// With `no_retain`: what one worker is told about storing blocks in its pool: the blocks it
+/// may store again, and the blocks it is not to store from now on.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Marks {
+    clear: Vec<u64>,
+    set: Vec<u64>,
+}
+
+impl Marks {
+    fn is_empty(&self) -> bool {
+        self.clear.is_empty() && self.set.is_empty()
+    }
+}
+
+/// Where a request is being booked, for what its harness says: on a prefill worker, on a
+/// decode worker after its prefill hop, or on a decode worker with no hop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Booked {
+    Prefill,
+    Handoff,
+    Decode,
+}
+
+/// What became of the harness's words, for the `sessions` line.
+#[derive(Default)]
+struct Heard {
+    /// Prompts kept because their request said its session continues.
+    announced: u64,
+    /// Announced prompts released by the decode booking of a request that continued them.
+    replaced: u64,
+    /// Announced prompts released by the decode booking of a request of their session that
+    /// said `false` and shared only their first blocks: its prompt was announced in their
+    /// place.
+    rewritten: u64,
+    /// Announced prompts that no request continued within `announce_ttl_ms`.
+    expired: u64,
+    /// Prompts forgotten because more than `MAX_ANNOUNCED` were remembered.
+    forgotten: u64,
+    /// Blocks of announced prompts that a decode pool was told to send to a prefill pool,
+    /// with no request there for them yet.
+    sent_blocks: u64,
+    /// Blocks of announced prompts that the prefill pool was told to drop for a request that
+    /// was there or for the headroom, and how many of them no decode pool held then: those
+    /// are in no pool afterwards.
+    displaced_blocks: u64,
+    displaced_last_copies: u64,
+    /// Final requests heard at their decode booking, and sessions heard of again after it.
+    ended_sessions: u64,
+    revived: u64,
+    /// Blocks of ended prompts that pools were told to drop.
+    ended_blocks: u64,
+    /// With `announce_one_copy`: second copies that decode pools were told to drop.
+    copy_blocks: u64,
+    /// With `next_turn_header`: announced prompts whose next turn the harness said takes the
+    /// prefill hop, ones whose next turn it said stays on the decode worker, and ones it
+    /// said nothing of.
+    aimed_hop: u64,
+    aimed_local: u64,
+    unaimed: u64,
+    /// With `announce_moves`: blocks of announced prompts sent with `kv.move`.
+    moved_blocks: u64,
+    /// With `no_retain`: blocks workers were told not to store and blocks they were told
+    /// they may store again; how many of the first rode on a booking; how many of the
+    /// second were said again in a round after a booking had carried them; the envelopes
+    /// of marks a worker's socket took and the ones it refused.
+    marked_blocks: u64,
+    cleared_blocks: u64,
+    marked_on_bookings: u64,
+    repeated_clears: u64,
+    mark_frames: u64,
+    refused_mark_frames: u64,
+    /// With `reuse_limit_header`: requests whose limit at their decode booking was below
+    /// their prompt (a request that is booked again is counted once), and the blocks
+    /// beyond those limits; the blocks of tails that pools were told to drop
+    /// (they are among `ended_blocks` too); tails taken back because a booking ran past
+    /// their limit; and decode bookings whose limit was not read, because the header did
+    /// not come once with a whole number, or because the session is believed no more.
+    limited: u64,
+    tail_blocks: u64,
+    tail_dropped_blocks: u64,
+    limit_overruns: u64,
+    limits_unread: u64,
+    limits_distrusted: u64,
+}
+
+/// What a booking's harness words did, for its log lines: the blocks of the prompt that was
+/// announced and how many of them are known; the same for a prompt that was not announced
+/// because a longer prompt of its session is remembered already; and the prompts that ended
+/// with the session and their known blocks.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Said {
+    announced: Option<(usize, usize)>,
+    covered: Option<(usize, usize)>,
+    ended: Option<(usize, usize)>,
+    /// With `next_turn_header`: the aim of the prompt that was announced.
+    aim: Aim,
+    /// With `reuse_limit_header`: the limit in blocks when it is below the prompt, the
+    /// blocks beyond it, and how many of those are known. `None` when the request had a
+    /// tail already: a request that is booked again has one `limited` line.
+    limited: Option<(usize, usize, usize)>,
+}
+
 /// Actions for blocks other than the carrying request's: what to send, the pool the blocks go
 /// to, and the blocks.
 type Transfers = Vec<(Kind, usize, Vec<u64>)>;
+
+/// The block sets that planning one worker's transfers reads, built once for it: what
+/// waiting and booked requests need; what is kept for announced prompts; and the blocks of
+/// ended prompts that are to be dropped, which are those that are neither kept nor shared
+/// with a second session.
+#[derive(Default)]
+struct Sets {
+    needed: HashSet<u64>,
+    kept: HashSet<u64>,
+    doomed: HashSet<u64>,
+}
 
 struct State {
     workers: Vec<Worker>,
@@ -633,6 +1212,10 @@ struct State {
     hops: HashMap<String, Hop>,
     hop_order: VecDeque<String>,
     waiting: VecDeque<Waiting>,
+    /// With `announce_ttl_ms` or `session_end`: the prompts a harness said will be continued,
+    /// in the order they were announced, and the prompts of ended sessions.
+    announced: Vec<Announced>,
+    heard: Heard,
     /// Blocks of a move that the source pool has dropped and the pool they went to has not
     /// reported yet, with that pool and the time of the drop. A move is confirmed by its
     /// source, and the other pool's store event comes in its own worker's stream, later for
@@ -648,6 +1231,25 @@ struct State {
     messages: u64,
     sender: Option<std::thread::Thread>,
     counters: Counters,
+    /// With `reuse_limit_header`: the sessions whose limit is read no more, and the order
+    /// in which they were found out.
+    distrusted: HashSet<String>,
+    distrust_order: VecDeque<String>,
+    /// For the tests: the blocks that pools were told to drop for a tail.
+    #[cfg(test)]
+    harness_tail_dropped: Vec<u64>,
+    /// For the tests: how often the block sets were built, and the blocks that pools were
+    /// told to drop because of what a harness said.
+    #[cfg(test)]
+    built: usize,
+    #[cfg(test)]
+    harness_dropped: Vec<u64>,
+    /// For the tests: the blocks of announced prompts that were named in a `kv.move`, and
+    /// the blocks workers were told not to store.
+    #[cfg(test)]
+    harness_moved: Vec<u64>,
+    #[cfg(test)]
+    harness_marked: Vec<u64>,
 }
 
 impl State {
@@ -660,12 +1262,26 @@ impl State {
             hops: HashMap::new(),
             hop_order: VecDeque::new(),
             waiting: VecDeque::new(),
+            announced: Vec::new(),
+            heard: Heard::default(),
             landing: HashMap::new(),
             homes: HashMap::new(),
             parents: HashMap::new(),
             messages: 0,
             sender: None,
             counters: Counters::default(),
+            distrusted: HashSet::new(),
+            distrust_order: VecDeque::new(),
+            #[cfg(test)]
+            harness_tail_dropped: Vec::new(),
+            #[cfg(test)]
+            built: 0,
+            #[cfg(test)]
+            harness_dropped: Vec::new(),
+            #[cfg(test)]
+            harness_moved: Vec::new(),
+            #[cfg(test)]
+            harness_marked: Vec::new(),
         }
     }
 
@@ -715,6 +1331,8 @@ impl State {
                     last_use: now,
                     depth: meta.depth + depth,
                     root: meta.root,
+                    owner: NOBODY,
+                    shared: false,
                 };
             }
             block = *parent;
@@ -723,6 +1341,8 @@ impl State {
             last_use: now,
             depth: 0,
             root: hash,
+            owner: NOBODY,
+            shared: false,
         }
     }
 
@@ -781,6 +1401,15 @@ impl State {
         });
         state.pool = state.held.values().filter(|&&held| held & POOL != 0).count();
         if tiers & POOL != 0 {
+            // With `no_retain`: a worker that restarted has no marks, so none counts as told
+            // any more, and the next round marks again what is still not to be stored. If
+            // the worker did not restart, its KVCR still has them all: what was marked is
+            // cleared once by frame, or a mark that was due to be cleared would stay.
+            let now = Instant::now();
+            for hash in std::mem::take(&mut state.marked) {
+                state.said_again.insert(hash, now);
+            }
+            state.rode.clear();
             self.transfers
                 .retain(|_, transfer| transfer.from != worker && transfer.to != worker);
             self.landing.retain(|_, (to, _)| *to != worker);
@@ -838,6 +1467,716 @@ impl State {
                 );
             }
         }
+        if self.announced.is_empty() {
+            return;
+        }
+        // An announcement that never comes true is dropped after `announce_ttl_ms`, and its
+        // blocks are ordinary blocks again. An ended prompt is remembered for a while, for
+        // the blocks of it that reach a pool late.
+        let ttl = Duration::from_millis(config.announce_ttl_ms);
+        let outlived = |entry: &Announced| {
+            let age = now.saturating_duration_since(entry.at);
+            match entry.live() {
+                true => age >= ttl,
+                false => age >= ENDED_LINGER,
+            }
+        };
+        let live = |entries: &[Announced]| entries.iter().filter(|entry| entry.live()).count();
+        let before = live(&self.announced);
+        self.announced.retain(|entry| !outlived(entry));
+        self.heard.expired += (before - live(&self.announced)) as u64;
+        // A prompt is known as far as the stores of its blocks have been seen. One that was
+        // prefilled on its decode worker is announced before its last blocks exist.
+        for index in 0..self.announced.len() {
+            let entry = &self.announced[index];
+            let mut parent = entry.chain.last().copied();
+            let mut grown = Vec::new();
+            for &local in &entry.prompt[entry.chain.len()..] {
+                let Some(&hash) = self.children.get(&(parent, local)) else {
+                    break;
+                };
+                grown.push(hash);
+                parent = Some(hash);
+            }
+            self.announced[index].chain.extend(grown);
+        }
+    }
+
+    /// The blocks of the prompts a harness said will be continued, and of an ended prompt
+    /// whose final request may still be reading it. They are kept like the blocks waiting
+    /// requests need, but give way to those.
+    fn kept(&self, now: Instant) -> HashSet<u64> {
+        // Not a prompt whose next turn stays on the decode worker: no pool is read for it.
+        let kept = self.announced.iter();
+        let kept = kept.filter(|entry| entry.kept(now) && !entry.local());
+        kept.flat_map(|entry| entry.spoken().iter()).copied().collect()
+    }
+
+    /// The kept prompts in the order they give way to a request that is here: first those
+    /// whose own request is in its prefill hop, then the newest announcement first, since
+    /// the oldest is the next to be asked for.
+    fn giving_way(&self, now: Instant) -> impl Iterator<Item = &Announced> {
+        let kept = move |hopping: bool| {
+            let newest_first = self.announced.iter().rev();
+            newest_first.filter(move |entry| {
+                entry.kept(now) && !entry.local() && entry.hopping == hopping
+            })
+        };
+        kept(true).chain(kept(false))
+    }
+
+    /// The block sets for planning one worker's transfers at `now`. They are built here
+    /// once, under the state lock, and not again by each step of the planning.
+    fn sets(&mut self, now: Instant) -> Sets {
+        #[cfg(test)]
+        {
+            self.built += 1;
+        }
+        let needed = self.needed();
+        if self.announced.is_empty() {
+            return Sets {
+                needed,
+                ..Sets::default()
+            };
+        }
+        let kept = self.kept(now);
+        let shared = |hash: &u64| self.meta.get(hash).is_some_and(|meta| meta.shared);
+        // With `reuse_limit_header`: a tail is of a session that goes on, so it does not
+        // doom a block that a live announcement names, whatever the announcement's aim. The
+        // kept blocks leave out a prompt whose next turn stays on the decode worker, which
+        // is right for an ended session and not for a tail whose limit was too low.
+        let tails = self.announced.iter().any(|entry| entry.tail());
+        let asked: HashSet<u64> = match tails {
+            true => {
+                let live = self.announced.iter().filter(|entry| entry.live());
+                live.flat_map(|entry| entry.chain.iter()).copied().collect()
+            }
+            false => HashSet::new(),
+        };
+        let ended = self.announced.iter().filter(|entry| !entry.kept(now));
+        let doomed = ended
+            .flat_map(|entry| entry.spoken().iter().map(move |hash| (entry.tail(), *hash)))
+            .filter(|(tail, hash)| {
+                !kept.contains(hash) && !shared(hash) && !(*tail && asked.contains(hash))
+            })
+            .map(|(_, hash)| hash)
+            .collect();
+        Sets {
+            needed,
+            kept,
+            doomed,
+        }
+    }
+
+    /// What a harness says of the session of a request that is being booked: the session's ID
+    /// and the request's `x-dynamo-session-final`, which is `Some(false)` for "a later request
+    /// will start with this prompt" and `Some(true)` for "this session is over". `prompt` is
+    /// the request's token-block hashes and `chain` what is known of them.
+    ///
+    /// An announced prompt is released by a decode booking of its session that continues it:
+    /// one whose prompt starts with the announced prompt. A request of the session that
+    /// shares only some first blocks with it and says nothing, such as a one-off call
+    /// between two turns, leaves it alone. With `reuse_limit_header` the same holds for an
+    /// announcement that a limit cut short, which is only the head of its prompt: a request
+    /// that starts with the head and says nothing leaves it alone, unless its own limit is
+    /// below the head or its session's limits are believed no more (`listen_to`). One that
+    /// says `false` takes its place: the
+    /// session's history was rewritten, and the new prompt, which has those first blocks,
+    /// is the one a later request will start with. An earlier turn of the session that is
+    /// booked late changes nothing: that is a request whose prompt a remembered prompt of
+    /// the session starts with and goes on from. Two requests of a session can be on their
+    /// way at once, and the longer prompt is the one to keep. Such a request announces
+    /// nothing and is no sign that an ended session is alive.
+    ///
+    /// A session ends at the decode booking of a request that says `true`, not at its
+    /// prefill booking: a final request that fails in its hop is sent again, and finds
+    /// what was kept for it.
+    #[cfg(test)]
+    fn heard(
+        &mut self,
+        config: &Config,
+        booked: Booked,
+        (session, last): (&str, Option<bool>),
+        prompt: &[u64],
+        chain: &[u64],
+        now: Instant,
+    ) -> Said {
+        let words = Words {
+            session,
+            last,
+            next_tokens: None,
+        };
+        self.listen(config, (booked, None), words, prompt, chain, now)
+    }
+
+    /// `heard` with the worker the request is being booked on and, with `next_turn_header`,
+    /// the new input tokens the harness expects of the session's next request. A prompt
+    /// that is announced gets its aim from that number: at or above `local_prefill_tokens`
+    /// the next turn takes the prefill hop, below it the turn stays on the decode worker.
+    /// Without the number the aim is unknown and the prompt is treated as without the header.
+    #[cfg(test)]
+    fn listen(
+        &mut self,
+        config: &Config,
+        booked: (Booked, Option<usize>),
+        words: Words<'_>,
+        prompt: &[u64],
+        chain: &[u64],
+        now: Instant,
+    ) -> Said {
+        self.listen_to(config, booked, words, ("", None), prompt, chain, now)
+    }
+
+    /// With `reuse_limit_header`: how many leading blocks of a request's prompt a later
+    /// request will start with, by its harness, as read at a booking. `None` when it is
+    /// not read: the parameter is off; the booking is on a prefill worker, since a request
+    /// that fails in its hop is sent again and must find its prefix; the request says that
+    /// its session is over, which ends the whole session; a request has run past a limit
+    /// of this session before; or the header did not come once with a whole number. A
+    /// limit that cuts a block keeps the block, and one beyond the prompt is the prompt.
+    fn limit(
+        &mut self,
+        config: &Config,
+        booked: Booked,
+        words: Words<'_>,
+        tokens: Option<u64>,
+        blocks: usize,
+    ) -> Option<usize> {
+        if config.reuse_limit_header.is_empty()
+            || booked == Booked::Prefill
+            || words.last == Some(true)
+        {
+            return None;
+        }
+        if self.distrusted.contains(words.session) {
+            self.heard.limits_distrusted += 1;
+            return None;
+        }
+        let Some(tokens) = tokens else {
+            self.heard.limits_unread += 1;
+            return None;
+        };
+        let limit = tokens.div_ceil(config.block_size as u64);
+        Some(usize::try_from(limit).unwrap_or(usize::MAX).min(blocks))
+    }
+
+    /// With `reuse_limit_header`: the limit of `session` is read no more. Beyond
+    /// `MAX_DISTRUSTED` sessions the one found out first is believed again, which can cost
+    /// it one more prefill and nothing else.
+    fn distrust(&mut self, session: &str) {
+        if !self.distrusted.insert(session.to_owned()) {
+            return;
+        }
+        self.distrust_order.push_back(session.to_owned());
+        while self.distrust_order.len() > MAX_DISTRUSTED {
+            if let Some(oldest) = self.distrust_order.pop_front() {
+                self.distrusted.remove(&oldest);
+            }
+        }
+    }
+
+    /// With `reuse_limit_header`: the tails that a booking of `prompt` takes back. A
+    /// request whose prompt has a tail's first block in the same place, after the same
+    /// blocks, starts with more of that prompt than its harness said: the limit was too
+    /// low. The tail is forgotten before anything more of it is dropped, and with it every
+    /// other tail of its session, whose limit is not read again. What was dropped is
+    /// computed again. Any booking counts, on a prefill worker or a decode worker, of any
+    /// session or of none, but not one of the request that the tail is of: a handoff that
+    /// is booked again is no later request. The marks on the forgotten blocks are cleared
+    /// by the next `remark`, which a decode booking runs after this.
+    fn overrun(&mut self, config: &Config, request_id: &str, prompt: &[u64]) -> Vec<Overrun> {
+        if config.reuse_limit_header.is_empty() || !self.announced.iter().any(|entry| entry.tail())
+        {
+            return Vec::new();
+        }
+        let prompt = &prompt[..prompt.len().min(config.max_prefix_blocks)];
+        let past = |entry: &Announced| {
+            let first = entry.dead_from;
+            entry.tail_of.as_deref().is_some_and(|of| of != request_id)
+                && prompt.len() > first
+                && entry.prompt.len() > first
+                && entry.prompt[..=first] == prompt[..=first]
+        };
+        let sessions: HashSet<String> = self
+            .announced
+            .iter()
+            .filter(|entry| past(entry))
+            .map(|entry| entry.session.clone())
+            .collect();
+        if sessions.is_empty() {
+            return Vec::new();
+        }
+        let mut taken = Vec::new();
+        for entry in std::mem::take(&mut self.announced) {
+            if !entry.tail() || !sessions.contains(&entry.session) {
+                self.announced.push(entry);
+                continue;
+            }
+            let proven = past(&entry);
+            self.heard.limit_overruns += u64::from(proven);
+            self.distrust(&entry.session);
+            taken.push(Overrun {
+                limit_blocks: entry.dead_from,
+                tail_blocks: entry.prompt.len() - entry.dead_from,
+                request_id: entry.tail_of.unwrap_or_default(),
+                session: entry.session,
+                proven,
+            });
+        }
+        taken
+    }
+
+    /// `listen` with the request's ID and, with `reuse_limit_header`, the number of leading
+    /// tokens of its prompt that its harness says a later request will start with. At the
+    /// decode booking of a request that does not say its session is over, a limit below
+    /// the prompt does two things. A request that says `false` has its prompt announced
+    /// only as far as the limit: with a limit of 0 nothing is announced. And the blocks
+    /// beyond the limit are remembered as a tail, an ended prompt of this request alone:
+    /// from the booking after a prefill hop, and `drop_grace_ms` later with no hop, since
+    /// the request then still reads its prefix from the pools. A tail does not touch the
+    /// session's announcements, is no sign that a session has ended, and is not what an
+    /// earlier turn of the session is measured against.
+    ///
+    /// An announcement that a limit cut short is the head of its prompt, and every request
+    /// of the session that shares the head starts with it: the turn the head is kept for,
+    /// and a one-off call before that turn alike. With no limit the whole prompt is announced, and
+    /// such a call leaves it alone. So a decode booking that starts with a cut announcement
+    /// releases it only when the request says something of its session (`false` puts its
+    /// own prompt in the announcement's place, `true` ends the session), when its own limit
+    /// is below the head (its harness says that nothing later starts with all of it), or
+    /// when its session's limits are believed no more (the cut was made on such a word).
+    /// A request that says nothing and whose limit covers the head, or gives no number,
+    /// leaves the head for a later request, as its harness says or does not deny.
+    #[allow(clippy::too_many_arguments)]
+    fn listen_to(
+        &mut self,
+        config: &Config,
+        (booked, worker): (Booked, Option<usize>),
+        words: Words<'_>,
+        (request_id, limit_tokens): (&str, Option<u64>),
+        prompt: &[u64],
+        chain: &[u64],
+        now: Instant,
+    ) -> Said {
+        let (session, last) = (words.session, words.last);
+        let mut said = Said::default();
+        let prompt = &prompt[..prompt.len().min(config.max_prefix_blocks)];
+        // With `reuse_limit_header`: the blocks a later request will start with. `None`
+        // without the parameter and whenever the limit is not read: the whole prompt then.
+        let limit = self.limit(config, booked, words, limit_tokens, prompt.len());
+        // An earlier turn of the session, booked late: a remembered prompt of the session
+        // starts with this one and goes on.
+        let earlier = !prompt.is_empty()
+            && self.announced.iter().any(|entry| {
+                !entry.tail()
+                    && entry.session == session
+                    && entry.prompt.len() > prompt.len()
+                    && entry.prompt.starts_with(prompt)
+            });
+        // A session that sends again after its end is alive: nothing more of it is dropped.
+        // What was dropped meanwhile is computed again. Its tails stay: they are of
+        // requests of a session that goes on.
+        if last != Some(true) && !earlier {
+            let before = self.announced.len();
+            self.announced
+                .retain(|entry| entry.live() || entry.tail() || entry.session != session);
+            self.heard.revived += u64::from(self.announced.len() < before);
+        }
+        let continues = |entry: &Announced| {
+            entry.live() && entry.session == session && prompt.starts_with(&entry.prompt)
+        };
+        // With `reuse_limit_header`: a cut announcement that this request starts with and
+        // does not release (see above). No entry is cut with the parameter off.
+        let believed = !self.distrusted.contains(session);
+        let stays = |entry: &Announced| {
+            entry.cut
+                && last.is_none()
+                && believed
+                && limit.is_none_or(|own| own >= entry.prompt.len())
+        };
+        match booked {
+            // The announced request is here and its hop keeps the prefix. The announcement
+            // stays, for the time between the engine taking the prefix up and the decode
+            // booking, and its time starts anew. From now on it is last in line: see
+            // `Announced::hopping`.
+            Booked::Prefill => {
+                for entry in self.announced.iter_mut().filter(|entry| continues(entry)) {
+                    entry.at = now;
+                    entry.hopping = true;
+                }
+            }
+            Booked::Handoff | Booked::Decode => {
+                let before = self.announced.len();
+                self.announced
+                    .retain(|entry| !continues(entry) || stays(entry));
+                self.heard.replaced += (before - self.announced.len()) as u64;
+                // A cut announcement that stays waits for a later request again: if this
+                // request took the prefill hop, its hop is over.
+                for entry in self.announced.iter_mut().filter(|entry| continues(entry)) {
+                    entry.hopping = false;
+                }
+                // With a limit below the prompt, what is announced is the prompt as far as
+                // a later request will start with it. Without one it is the whole prompt.
+                let head = &prompt[..limit.unwrap_or(prompt.len())];
+                let known = match limit {
+                    Some(_) => &chain[..chain.len().min(head.len())],
+                    None => chain,
+                };
+                if last == Some(false) && config.announce_ttl_ms > 0 && earlier {
+                    said.covered = Some((prompt.len(), chain.len()));
+                } else if last == Some(false) && config.announce_ttl_ms > 0 && !head.is_empty() {
+                    // What is left of the session's announcements with the same first
+                    // block goes another way after some blocks: this turn rewrote its
+                    // history. Its prompt has the blocks they share and is announced in
+                    // their place, or each such turn would add a prompt that nothing
+                    // releases before `announce_ttl_ms`.
+                    let before = self.announced.len();
+                    self.announced.retain(|entry| {
+                        !(entry.live()
+                            && entry.session == session
+                            && entry.prompt.first() == prompt.first())
+                    });
+                    self.heard.rewritten += (before - self.announced.len()) as u64;
+                    let aim = match (words.next_tokens, config.local_prefill_tokens) {
+                        (Some(tokens), Some(threshold)) if !config.next_turn_header.is_empty() => {
+                            match tokens >= threshold as u64 {
+                                true => Aim::Hop,
+                                false => Aim::Local,
+                            }
+                        }
+                        _ => Aim::Unknown,
+                    };
+                    if !config.next_turn_header.is_empty() {
+                        match aim {
+                            Aim::Hop => self.heard.aimed_hop += 1,
+                            Aim::Local => self.heard.aimed_local += 1,
+                            Aim::Unknown => self.heard.unaimed += 1,
+                        }
+                    }
+                    self.announced.push(Announced {
+                        session: session.to_owned(),
+                        prompt: head.to_vec(),
+                        chain: known.to_vec(),
+                        at: now,
+                        ended: None,
+                        hopping: false,
+                        aim,
+                        heard_on: worker,
+                        dead_from: 0,
+                        tail_of: None,
+                        cut: head.len() < prompt.len(),
+                    });
+                    self.heard.announced += 1;
+                    said.announced = Some((head.len(), known.len()));
+                    said.aim = aim;
+                }
+            }
+        }
+        // With `reuse_limit_header`: the blocks beyond the limit are a tail, the prompt of
+        // this request alone from block `first` on. Only at a decode booking, where `limit`
+        // reads the header. The request reads its prompt through its hop until this
+        // booking, and with no hop for a moment after it, as a final request does.
+        if let Some(first) = limit.filter(|first| *first < prompt.len()) {
+            let from = match booked {
+                Booked::Decode => now + Duration::from_millis(config.drop_grace_ms),
+                _ => now,
+            };
+            // A request that is booked again has one tail, the one of its last booking, and
+            // is counted and logged once: the counters and the `limited` lines are of
+            // requests, as the client's ledger is.
+            let before = self.announced.len();
+            self.announced
+                .retain(|entry| entry.tail_of.as_deref() != Some(request_id));
+            let again = self.announced.len() < before;
+            self.announced.push(Announced {
+                session: session.to_owned(),
+                prompt: prompt.to_vec(),
+                chain: chain.to_vec(),
+                at: now,
+                ended: Some(from),
+                hopping: false,
+                aim: Aim::Unknown,
+                heard_on: worker,
+                dead_from: first,
+                tail_of: Some(request_id.to_owned()),
+                cut: false,
+            });
+            if !again {
+                self.heard.limited += 1;
+                self.heard.tail_blocks += (prompt.len() - first) as u64;
+                said.limited =
+                    Some((first, prompt.len() - first, chain.len().saturating_sub(first)));
+            }
+        }
+        // Not at the prefill booking: the request may fail in its hop and be sent again.
+        if last == Some(true) && config.session_end && booked != Booked::Prefill {
+            let (mut entries, mut blocks) = (0, 0);
+            let of_session = |entry: &&mut Announced| entry.live() && entry.session == session;
+            for entry in self.announced.iter_mut().filter(of_session) {
+                entry.ended = Some(now);
+                entry.at = now;
+                entries += 1;
+                blocks += entry.chain.len();
+            }
+            // The request's own prompt is needed until the request has read it: through its
+            // hop until this booking, and with no hop for a moment after it.
+            let from = match booked {
+                Booked::Decode => now + Duration::from_millis(config.drop_grace_ms),
+                _ => now,
+            };
+            if !prompt.is_empty() {
+                self.announced.push(Announced {
+                    session: session.to_owned(),
+                    prompt: prompt.to_vec(),
+                    chain: chain.to_vec(),
+                    at: now,
+                    ended: Some(from),
+                    hopping: false,
+                    aim: Aim::Unknown,
+                    heard_on: worker,
+                    dead_from: 0,
+                    tail_of: None,
+                    cut: false,
+                });
+                entries += 1;
+                blocks += chain.len();
+            }
+            self.heard.ended_sessions += 1;
+            said.ended = Some((entries, blocks));
+        }
+        // Beyond the bound an ended prompt goes first: forgetting it only leaves blocks to
+        // KVCR's own eviction. Then the oldest announcement.
+        while self.announced.len() > MAX_ANNOUNCED {
+            let ended = self.announced.iter().position(|entry| !entry.live());
+            self.announced.remove(ended.unwrap_or(0));
+            self.heard.forgotten += 1;
+        }
+        // With `direct`, what was said need not wait for the next round to be acted on.
+        if (said.announced.is_some() || said.ended.is_some() || said.limited.is_some())
+            && let Some(sender) = &self.sender
+        {
+            sender.unpark();
+        }
+        said
+    }
+
+    /// `drops_in` with the block sets built for this call.
+    #[cfg(test)]
+    fn drops(
+        &mut self,
+        config: &Config,
+        worker: usize,
+        budget: &mut usize,
+        now: Instant,
+        actions: &mut Transfers,
+    ) {
+        let sets = self.sets(now);
+        self.drops_in(config, worker, budget, now, &sets, actions);
+    }
+
+    /// With `session_end` and `announce_one_copy`: the blocks `worker`'s pool should drop
+    /// because of what a harness said. The blocks of ended prompts, the tail of a prompt
+    /// before its head, and never one that a waiting, booked or announced request needs or
+    /// that bookings of two sessions have covered. With `announce_one_copy`, in a decode
+    /// pool, the blocks of announced prompts that a prefill pool holds as well, unless a
+    /// waiting or booked request needs them, and not those of the announcement that a
+    /// prefill pool would give up first for a request that is here: they would then be
+    /// in no pool.
+    ///
+    /// No block is dropped here that a booking covered within `drop_grace_ms`: a request
+    /// booked with no prefill hop reads its prefix from the pools after the booking, its
+    /// own pool's or the one its fetch names.
+    ///
+    /// A decode pool has not been sent an invalidation before, and one is confirmed only
+    /// with its engine's next step. So these drops take at most half of the actions the
+    /// worker gets in this round, and at most half of `max_inflight_blocks`: they cannot
+    /// keep a waiting request's prefix from being sent for.
+    fn drops_in(
+        &mut self,
+        config: &Config,
+        worker: usize,
+        budget: &mut usize,
+        now: Instant,
+        sets: &Sets,
+        actions: &mut Transfers,
+    ) {
+        if config.workers[worker].pool_blocks == 0 || self.announced.is_empty() {
+            return;
+        }
+        let mut share = *budget / 2;
+        let dropping = self.transfers.values();
+        let dropping = dropping.filter(|transfer| transfer.kind == Kind::Invalidate).count();
+        let limit = self
+            .allowance(config, share)
+            .min((config.max_inflight_blocks / 2).saturating_sub(dropping));
+        if limit == 0 {
+            return;
+        }
+        // In this pool, and not on its way somewhere.
+        let here = |hash: &u64| {
+            self.workers[worker]
+                .held
+                .get(hash)
+                .is_some_and(|held| held & POOL != 0)
+                && !self.transfers.contains_key(hash)
+        };
+        // A booking covered it a moment ago: its request may still have to read it.
+        let grace = Duration::from_millis(config.drop_grace_ms);
+        let fresh = |hash: &u64| {
+            self.meta.get(hash).is_some_and(|meta| {
+                meta.owner != NOBODY && now.saturating_duration_since(meta.last_use) < grace
+            })
+        };
+        let mut seen = HashSet::new();
+        let mut ended = Vec::new();
+        // With `reuse_limit_header`: how many of them are a tail's, and for the tests which.
+        let mut tails = 0;
+        #[cfg(test)]
+        let mut of_tails = Vec::new();
+        if config.session_end && !sets.doomed.is_empty() {
+            for entry in self.announced.iter().filter(|entry| !entry.kept(now)) {
+                for hash in entry.spoken().iter().rev() {
+                    if ended.len() < limit
+                        && sets.doomed.contains(hash)
+                        && here(hash)
+                        && !sets.needed.contains(hash)
+                        && !fresh(hash)
+                        && seen.insert(*hash)
+                    {
+                        ended.push(*hash);
+                        if entry.tail() {
+                            tails += 1;
+                            #[cfg(test)]
+                            of_tails.push(*hash);
+                        }
+                    }
+                }
+            }
+        }
+        self.heard.tail_dropped_blocks += tails;
+        #[cfg(test)]
+        self.harness_tail_dropped.extend(of_tails);
+        let mut copies = Vec::new();
+        if config.announce_one_copy && config.workers[worker].role == Role::Decode {
+            let elsewhere = |hash: &u64| {
+                (0..self.workers.len()).any(|peer| {
+                    config.workers[peer].role == Role::Prefill && self.in_pool(peer, hash)
+                })
+            };
+            // The announcement a prefill pool would give up first for a request that is
+            // here, as `make_room` picks it. Its blocks keep their second copy.
+            let first = self
+                .giving_way(now)
+                .find(|entry| entry.live() && entry.chain.iter().any(|hash| elsewhere(hash)));
+            let next: HashSet<u64> = first
+                .map(|entry| entry.chain.iter().copied().collect())
+                .unwrap_or_default();
+            // Not the copy of a prompt whose next turn stays on the decode worker.
+            let announced = self.announced.iter();
+            for entry in announced.filter(|entry| entry.live() && !entry.local()) {
+                for hash in &entry.chain {
+                    if ended.len() + copies.len() < limit
+                        && here(hash)
+                        && !sets.needed.contains(hash)
+                        && !fresh(hash)
+                        && !next.contains(hash)
+                        && elsewhere(hash)
+                        && seen.insert(*hash)
+                    {
+                        copies.push(*hash);
+                    }
+                }
+            }
+        }
+        self.heard.ended_blocks += ended.len() as u64;
+        self.heard.copy_blocks += copies.len() as u64;
+        ended.extend(copies);
+        #[cfg(test)]
+        self.harness_dropped.extend(ended.iter().copied());
+        let before = share;
+        self.send(
+            config,
+            (Kind::Invalidate, worker, worker),
+            ended,
+            &mut share,
+            now,
+            actions,
+        );
+        *budget -= before - share;
+    }
+
+    /// With `no_retain`: the blocks `worker` should not store in its pool now. They are the
+    /// known blocks of the ended prompts that were heard at a booking on it. Not a block
+    /// that a waiting or booked request needs, that an announced prompt names, whatever
+    /// its aim, or that bookings of two sessions have covered: a mark there would keep the
+    /// worker from storing a block that somebody will ask for.
+    ///
+    /// An ended prompt is named from its booking on, also while `drop_grace_ms` keeps its
+    /// blocks from being dropped: a mark removes nothing, and the turn's deposit comes
+    /// within that time.
+    fn unwanted(&self, config: &Config, worker: usize) -> HashSet<u64> {
+        let named = |entry: &&Announced| entry.heard_on == Some(worker) && !entry.live();
+        if config.workers[worker].pool_blocks == 0 || !self.announced.iter().any(|e| named(&e)) {
+            return HashSet::new();
+        }
+        let needed = self.needed();
+        let asked = self.announced.iter().filter(|entry| entry.live());
+        let asked: HashSet<u64> = asked.flat_map(|entry| entry.chain.iter()).copied().collect();
+        let shared = |hash: &u64| self.meta.get(hash).is_some_and(|meta| meta.shared);
+        let named = self.announced.iter().filter(named);
+        named
+            .flat_map(|entry| entry.spoken().iter())
+            .copied()
+            .filter(|hash| !needed.contains(hash) && !asked.contains(hash) && !shared(hash))
+            .collect()
+    }
+
+    /// With `no_retain`: what `worker` has to be told so that the blocks it does not store
+    /// are the ones `unwanted` names: the marks to clear, then the marks to set, each in
+    /// ascending order. They are recorded as told. Clearing comes first when one envelope
+    /// cannot hold both: a mark that stays too long keeps a block out of the pool that
+    /// somebody asks for, a mark that comes late only lets a block in that nobody does.
+    fn remark(&mut self, config: &Config, worker: usize) -> Marks {
+        if !config.no_retain {
+            return Marks::default();
+        }
+        if self.workers[worker].marked.is_empty()
+            && self.announced.iter().all(|entry| entry.live())
+        {
+            return Marks::default();
+        }
+        let wanted = self.unwanted(config, worker);
+        let marked = &mut self.workers[worker].marked;
+        let mut clear: Vec<u64> = marked.difference(&wanted).copied().collect();
+        let mut set: Vec<u64> = wanted.difference(marked).copied().collect();
+        clear.sort_unstable();
+        set.sort_unstable();
+        clear.truncate(MAX_ENVELOPE_BLOCKS);
+        let room = MAX_MARKED.saturating_sub(marked.len() - clear.len());
+        set.truncate(room.min(MAX_ENVELOPE_BLOCKS - clear.len()));
+        for hash in &clear {
+            marked.remove(hash);
+        }
+        marked.extend(set.iter().copied());
+        self.heard.cleared_blocks += clear.len() as u64;
+        self.heard.marked_blocks += set.len() as u64;
+        #[cfg(test)]
+        self.harness_marked.extend(set.iter().copied());
+        Marks { clear, set }
+    }
+
+    /// Take back the marks of an envelope that `worker`'s socket refused, as if they had
+    /// not been planned, so that the next round plans them again.
+    fn unmark(&mut self, worker: usize, marks: &Marks) {
+        let marked = &mut self.workers[worker].marked;
+        for hash in &marks.set {
+            marked.remove(hash);
+        }
+        marked.extend(marks.clear.iter().copied());
+        let heard = &mut self.heard;
+        heard.cleared_blocks = heard.cleared_blocks.saturating_sub(marks.clear.len() as u64);
+        heard.marked_blocks = heard.marked_blocks.saturating_sub(marks.set.len() as u64);
+        heard.refused_mark_frames += 1;
     }
 
     /// The engine hashes of a prompt's leading blocks, as far as their ancestry is known.
@@ -854,15 +2193,27 @@ impl State {
         chain
     }
 
-    /// A booked request's prompt covers `chain` now.
+    /// A booked request's prompt covers `chain` now, when the request has no agent session.
+    #[cfg(test)]
     fn touch(&mut self, chain: &[u64], now: Instant) {
+        self.touch_for(chain, ANONYMOUS, now);
+    }
+
+    /// The prompt of a request booked for `owner` covers `chain` now. A block that a
+    /// booking for somebody else has covered before is from now on a shared one.
+    fn touch_for(&mut self, chain: &[u64], owner: u64, now: Instant) {
         for (depth, &hash) in chain.iter().enumerate() {
+            let shared = self.meta.get(&hash).is_some_and(|meta| {
+                meta.shared || (meta.owner != NOBODY && meta.owner != owner)
+            });
             self.meta.insert(
                 hash,
                 Meta {
                     last_use: now,
                     depth: depth as u32,
                     root: chain[0],
+                    owner,
+                    shared,
                 },
             );
         }
@@ -1438,14 +2789,30 @@ impl State {
     fn plan_transfers(&mut self, config: &Config, worker: usize, now: Instant) -> Transfers {
         let mut transfers = Transfers::new();
         let mut budget = config.max_actions_per_booking;
+        // What requests need and what a harness spoke of, once for all that follows. None
+        // of it reads them for a worker without a pool.
+        let plans = config.session_end
+            || config.announce_one_copy
+            || config.prefetch
+            || config.pool_headroom_blocks > 0
+            || config.spill;
+        let sets = match plans && config.workers[worker].pool_blocks > 0 {
+            true => self.sets(now),
+            false => Sets::default(),
+        };
+        // First what a harness said nobody will ask for: the room it leaves is then there
+        // for what follows. It takes at most half of the actions.
+        if config.session_end || config.announce_one_copy {
+            self.drops_in(config, worker, &mut budget, now, &sets, &mut transfers);
+        }
         if config.prefetch || config.pool_headroom_blocks > 0 {
-            self.make_room(config, worker, &mut budget, now, &mut transfers);
+            self.make_room_in(config, worker, &mut budget, now, &sets, &mut transfers);
         }
         if config.prefetch {
             self.prefetches(config, worker, &mut budget, now, &mut transfers);
         }
         if config.spill {
-            self.spill(config, worker, &mut budget, now, &mut transfers);
+            self.spill_in(config, worker, &mut budget, now, &sets, &mut transfers);
         }
         transfers
     }
@@ -1469,6 +2836,25 @@ impl State {
     /// what the requests already booked on a prefill worker need in that worker's pool, in
     /// the order they were booked: its engine runs them in that order, ahead of any request
     /// that still waits. The pools are sent for in the order their first block was picked.
+    /// With `announce_ttl_ms`, after all of them the prompts a harness said will be
+    /// continued, oldest announcement first: no request is here for them yet. Those are
+    /// copied (`kv.prefetch`) also with `prefetch_moves`. A request's prefix can be moved
+    /// because its request is known to run on a prefill worker. Of an announced prompt the
+    /// plugin knows neither where the next turn will run, and the router prefills a turn
+    /// with little that is new on its decode worker, nor whether the turn that announced it
+    /// has read it yet. The decode pool's copy stays until KVCR evicts it, or until
+    /// `announce_one_copy` drops it.
+    ///
+    /// With `next_turn_header`, a prompt whose next turn the harness said stays on the
+    /// decode worker is not sent for at all. With `announce_moves`, one whose next turn it
+    /// said takes the prefill hop is moved (`kv.move`), since then both of those doubts are
+    /// answered: the harness has said where the next turn runs, and a block that a booking
+    /// covered within `drop_grace_ms`, which the announcing turn may still be reading, is
+    /// left for a later round with every block behind it: a prompt is moved head first or
+    /// not yet, since its tail is of no use in the prefill pool without its head. A block
+    /// that bookings of two sessions have covered is copied also then: the harness spoke
+    /// for one of them, and the other's next request may start with the block on the
+    /// decode worker.
     fn prefetches(
         &mut self,
         config: &Config,
@@ -1483,9 +2869,13 @@ impl State {
         let prefills: Vec<usize> = (0..self.workers.len())
             .filter(|&worker| config.workers[worker].role == Role::Prefill)
             .collect();
-        // Each prefix in the order it is served, with the pool it goes to and, for a booked
-        // request, the prefill worker it runs on.
-        let mut prefixes: Vec<(usize, Option<usize>, &[u64])> = Vec::new();
+        let moved = match config.prefetch_moves {
+            true => Kind::Move,
+            false => Kind::Prefetch,
+        };
+        // Each prefix in the order it is served, with the pool it goes to, for a booked
+        // request the prefill worker it runs on, and the kind of action that sends it.
+        let mut prefixes: Vec<(usize, Option<usize>, &[u64], Kind)> = Vec::new();
         if config.prefetch_booked {
             for hop in self.hop_order.iter().filter_map(|id| self.hops.get(id)) {
                 // Not once the engine has taken the prefix up, and as for a waiting prefix
@@ -1496,18 +2886,40 @@ impl State {
                         && !self.workers[worker].refusing
                 });
                 if let Some(worker) = pool {
-                    prefixes.push((worker, Some(worker), &hop.chain));
+                    prefixes.push((worker, Some(worker), &hop.chain, moved));
                 }
             }
         }
-        if let Some(target) = self.prefetch_target(config) {
+        let target = self.prefetch_target(config);
+        if let Some(target) = target {
             let mut waiting: Vec<&Waiting> = self.waiting.iter().collect();
             if config.prefetch_queue_order {
                 // Requests that cost the same stay in the order they arrived, as in the queue.
                 waiting.sort_by_key(|waiting| waiting.cost);
             }
             let waiting = waiting.into_iter();
-            prefixes.extend(waiting.map(|waiting| (target, None, waiting.chain.as_slice())));
+            let waiting = waiting.map(|waiting| (target, None, waiting.chain.as_slice(), moved));
+            prefixes.extend(waiting);
+        }
+        // From here on the prefixes are announced prompts, with no request here yet. Like a
+        // waiting request's, one may run on any prefill worker when its request comes.
+        let requests = prefixes.len();
+        if let Some(target) = target {
+            // Last those whose own request is in its prefill hop: that request has its
+            // prefix, or is sent it above, and the turn after it is far away.
+            for hopping in [false, true] {
+                // Not a prompt whose next turn stays on the decode worker.
+                let live = self.announced.iter();
+                let live = live.filter(|entry| entry.live() && !entry.local());
+                let announced = live.filter(|entry| entry.hopping == hopping);
+                prefixes.extend(announced.map(|entry| {
+                    let kind = match config.announce_moves && entry.aim == Aim::Hop {
+                        true => Kind::Move,
+                        false => Kind::Prefetch,
+                    };
+                    (target, None, entry.chain.as_slice(), kind)
+                }));
+            }
         }
         // Only into free slots: KVCR would make room by dropping the oldest prefix there, and
         // what leaves that pool is decided in `make_room`.
@@ -1516,11 +2928,26 @@ impl State {
         // The blocks for each pool, the pools in the order they were first picked for. One
         // action names blocks for one pool, so with several pools the actions may run out
         // before the blocks do: a block is picked only if an action is left to name it in,
-        // or a later prefix would be sent for in the place of an earlier one.
-        let mut picked: Vec<(usize, Vec<u64>)> = Vec::new();
+        // or a later prefix would be sent for in the place of an earlier one. An action is
+        // also of one kind, and an announced prompt is copied where a request's prefix is
+        // moved.
+        let mut picked: Vec<((usize, Kind), Vec<u64>)> = Vec::new();
         let mut spare = *budget;
         let mut seen = HashSet::new();
-        for (target, booked_on, chain) in prefixes {
+        // How many of the picked blocks are an announced prompt's.
+        let mut announced = 0;
+        // With `announce_moves`: the announced blocks picked for a move. A block that a
+        // booking covered a moment ago is not among them.
+        let mut announced_moves: Vec<u64> = Vec::new();
+        let grace = Duration::from_millis(config.drop_grace_ms);
+        let fresh = |hash: &u64| {
+            self.meta.get(hash).is_some_and(|meta| {
+                meta.owner != NOBODY && now.saturating_duration_since(meta.last_use) < grace
+            })
+        };
+        let shared = |hash: &u64| self.meta.get(hash).is_some_and(|meta| meta.shared);
+        for (index, (target, booked_on, chain, kind)) in prefixes.into_iter().enumerate() {
+            let announced_move = index >= requests && kind == Kind::Move;
             // A waiting request may run on any prefill worker.
             let runs_on = match &booked_on {
                 Some(worker) => std::slice::from_ref(worker),
@@ -1529,8 +2956,26 @@ impl State {
             let room = rooms
                 .entry(target)
                 .or_insert_with(|| self.room(config, target));
+            // An announced prompt leaves the headroom free. `make_room` would restore it by
+            // dropping announced blocks, the ones that had just been copied in.
+            let floor = match index < requests {
+                true => 0,
+                false => config.pool_headroom_blocks,
+            };
             for hash in chain {
-                if left == 0 || *room == 0 {
+                if left == 0 || *room <= floor {
+                    break;
+                }
+                // Of an announced prompt that is moved, a block that a second session has
+                // booked is copied: that session did not say where its next turn runs.
+                let kind = match announced_move && shared(hash) {
+                    true => Kind::Prefetch,
+                    false => kind,
+                };
+                let moves_announced = announced_move && kind == Kind::Move;
+                // The turn that announced it may still be reading it from the decode pool.
+                // The blocks behind it wait with it: the prompt is moved head first.
+                if moves_announced && fresh(hash) {
                     break;
                 }
                 // A prefill worker has it, or it is on its way somewhere.
@@ -1543,7 +2988,7 @@ impl State {
                     continue;
                 }
                 if self.in_pool(source, hash) {
-                    let at = picked.iter().position(|(pool, _)| *pool == target);
+                    let at = picked.iter().position(|(to, _)| *to == (target, kind));
                     let named = at.map_or(0, |at| picked[at].1.len());
                     if named % config.max_blocks_per_action == 0 {
                         // This block starts an action for its pool. If none is left, the
@@ -1556,10 +3001,14 @@ impl State {
                     }
                     match at {
                         Some(at) => picked[at].1.push(*hash),
-                        None => picked.push((target, vec![*hash])),
+                        None => picked.push(((target, kind), vec![*hash])),
                     }
                     left -= 1;
                     *room -= 1;
+                    announced += u64::from(index >= requests);
+                    if moves_announced {
+                        announced_moves.push(*hash);
+                    }
                 } else if config.prefetch_over_gpu
                     && runs_on
                         .iter()
@@ -1574,19 +3023,17 @@ impl State {
                 }
             }
         }
-        let kind = match config.prefetch_moves {
-            true => Kind::Move,
-            false => Kind::Prefetch,
-        };
-        for (target, hashes) in picked {
+        self.heard.sent_blocks += announced;
+        self.heard.moved_blocks += announced_moves.len() as u64;
+        #[cfg(test)]
+        self.harness_moved.extend(announced_moves);
+        for ((target, kind), hashes) in picked {
             self.send(config, (kind, source, target), hashes, budget, now, actions);
         }
     }
 
-    /// Blocks to drop from the prefill worker's pool so that the prefixes of waiting requests
-    /// fit and `pool_headroom_blocks` stay free: the ones no waiting or running request needs,
-    /// oldest first. With `prefetch_booked` the prefixes of the requests booked on this worker
-    /// are made room for as well.
+    /// `make_room_in` with the block sets built for this call.
+    #[cfg(test)]
     fn make_room(
         &mut self,
         config: &Config,
@@ -1595,13 +3042,30 @@ impl State {
         now: Instant,
         actions: &mut Transfers,
     ) {
+        let sets = self.sets(now);
+        self.make_room_in(config, worker, budget, now, &sets, actions);
+    }
+
+    /// Blocks to drop from the prefill worker's pool so that the prefixes of waiting requests
+    /// fit and `pool_headroom_blocks` stay free: the ones no waiting or running request needs,
+    /// oldest first. With `prefetch_booked` the prefixes of the requests booked on this worker
+    /// are made room for as well.
+    fn make_room_in(
+        &mut self,
+        config: &Config,
+        worker: usize,
+        budget: &mut usize,
+        now: Instant,
+        sets: &Sets,
+        actions: &mut Transfers,
+    ) {
         if config.workers[worker].role != Role::Prefill || config.workers[worker].pool_blocks == 0 {
             return;
         }
         // Waiting prefixes go to one prefill pool, so only that one makes room for them; any
         // prefill pool keeps its headroom.
         let target = self.prefetch_target(config) == Some(worker);
-        let needed = self.needed();
+        let (needed, kept) = (&sets.needed, &sets.kept);
         // A block that is not on its way somewhere and that a decode pool could send.
         let sendable = |hash: &u64| {
             !self.transfers.contains_key(hash)
@@ -1635,6 +3099,25 @@ impl State {
                     .filter(|hash| !self.landed(config, worker, hash) && sendable(hash)),
             );
         }
+        // With `announce_ttl_ms`: what the announced prompts still lack here and a decode
+        // pool could send. Room for these is made only from blocks nobody needs or announced,
+        // so an announced prompt displaces neither a request's prefix nor another
+        // announced prompt.
+        let mut hoped: HashSet<u64> = HashSet::new();
+        if target && config.prefetch {
+            // Not for a prompt whose next turn stays on the decode worker.
+            let announced = self.announced.iter();
+            let announced = announced.filter(|entry| entry.live() && !entry.local());
+            let announced = announced.flat_map(|entry| entry.chain.iter());
+            hoped.extend(announced.copied().filter(|hash| {
+                !wanted.contains(hash)
+                    && (0..self.workers.len()).all(|peer| match config.workers[peer].role {
+                        Role::Prefill => !self.landed(config, peer, hash),
+                        Role::Decode => true,
+                    })
+                    && sendable(hash)
+            }));
+        }
         let wanted = wanted.len();
         // With `direct` this runs every round, not once per prefill booking, and the events
         // that confirm an invalidation come only with the prefill engine's next step. Until
@@ -1648,9 +3131,13 @@ impl State {
                 .count(),
             false => 0,
         };
-        let short = (wanted + config.pool_headroom_blocks)
-            .saturating_sub(self.room(config, worker) + freeing);
-        let limit = short.min(self.allowance(config, *budget));
+        let free = self.room(config, worker) + freeing;
+        // What the requests that are here and the headroom lack, and with it what the
+        // announced prompts lack.
+        let short = (wanted + config.pool_headroom_blocks).saturating_sub(free);
+        let hoped = (wanted + hoped.len() + config.pool_headroom_blocks).saturating_sub(free);
+        let allowance = self.allowance(config, *budget);
+        let limit = hoped.min(allowance);
         if limit == 0 {
             return;
         }
@@ -1658,12 +3145,51 @@ impl State {
             .held
             .iter()
             .filter(|&(hash, &held)| {
-                held & POOL != 0 && !needed.contains(hash) && !self.transfers.contains_key(hash)
+                held & POOL != 0
+                    && !needed.contains(hash)
+                    && !kept.contains(hash)
+                    && !self.transfers.contains_key(hash)
             })
             .filter_map(|(hash, _)| Some((self.meta.get(hash)?.last_use, *hash)))
             .collect();
         victims.sort_unstable();
-        let dropped: Vec<u64> = victims.into_iter().take(limit).map(|(_, hash)| hash).collect();
+        let mut dropped: Vec<u64> =
+            victims.into_iter().take(limit).map(|(_, hash)| hash).collect();
+        // If that is not enough for the requests that are here and the headroom, announced
+        // blocks go: first those of a prompt whose own request is in its prefill hop, then
+        // the newest announcement first, since the oldest is the next to be asked for.
+        // Within a prompt the tail goes before the head, since a prefix is of use only from
+        // its first block.
+        let short = short.min(allowance);
+        if dropped.len() < short {
+            let before = dropped.len();
+            let mut seen: HashSet<u64> = dropped.iter().copied().collect();
+            let held = &self.workers[worker].held;
+            for hash in self.giving_way(now).flat_map(|entry| entry.spoken().iter().rev()) {
+                if dropped.len() == short {
+                    break;
+                }
+                if held.get(hash).is_some_and(|held| held & POOL != 0)
+                    && !needed.contains(hash)
+                    && !self.transfers.contains_key(hash)
+                    && seen.insert(*hash)
+                {
+                    dropped.push(*hash);
+                }
+            }
+            // An announced prompt is copied here, so a decode pool may still hold the
+            // block. If none does, it is in no pool once this pool has dropped it.
+            let last_copies = dropped[before..]
+                .iter()
+                .filter(|hash| {
+                    !(0..self.workers.len()).any(|peer| {
+                        config.workers[peer].role == Role::Decode && self.in_pool(peer, hash)
+                    })
+                })
+                .count();
+            self.heard.displaced_blocks += (dropped.len() - before) as u64;
+            self.heard.displaced_last_copies += last_copies as u64;
+        }
         self.send(
             config,
             (Kind::Invalidate, worker, worker),
@@ -1674,14 +3200,31 @@ impl State {
         );
     }
 
-    /// The blocks a tight pool gives up, coldest first and within a prompt the tail before
-    /// the head, each with the pool it goes to.
+    /// `spill_in` with the block sets built for this call.
+    #[cfg(test)]
     fn spill(
         &mut self,
         config: &Config,
         source: usize,
         budget: &mut usize,
         now: Instant,
+        actions: &mut Transfers,
+    ) {
+        let sets = self.sets(now);
+        self.spill_in(config, source, budget, now, &sets, actions);
+    }
+
+    /// The blocks a tight pool gives up, coldest first and within a prompt the tail before
+    /// the head, each with the pool it goes to. Not a block a harness spoke of: an announced
+    /// prompt is sent for by `prefetch`, in its order and without going into the headroom,
+    /// and a block of an ended prompt is dropped where it is, not moved first.
+    fn spill_in(
+        &mut self,
+        config: &Config,
+        source: usize,
+        budget: &mut usize,
+        now: Instant,
+        sets: &Sets,
         actions: &mut Transfers,
     ) {
         let capacity = config.workers[source].pool_blocks;
@@ -1693,10 +3236,13 @@ impl State {
         {
             return;
         }
+        // What is already leaving this pool: its moves, and with `session_end` or
+        // `announce_one_copy` the blocks it was told to drop, which no decode pool was
+        // before.
         let leaving = self
             .transfers
             .values()
-            .filter(|transfer| transfer.kind == Kind::Move && transfer.from == source)
+            .filter(|transfer| transfer.kind != Kind::Prefetch && transfer.from == source)
             .count();
         let occupancy = self.workers[source].pool.saturating_sub(leaving);
         let high = (config.high_watermark * capacity as f64) as usize;
@@ -1705,17 +3251,22 @@ impl State {
             return;
         }
         if config.spill_whole_prompts {
-            return self.spill_prompts(config, source, occupancy - low, budget, now, actions);
+            let excess = occupancy - low;
+            return self.spill_prompts(config, source, excess, budget, now, sets, actions);
         }
         let limit = (occupancy - low).min(self.allowance(config, *budget));
         let min_idle = Duration::from_millis(config.min_idle_ms);
         // A waiting request's prefix stays where a prefetch or a fetch can find it.
-        let needed = self.needed();
+        let needed = &sets.needed;
+        let spoken = |hash: &u64| sets.kept.contains(hash) || sets.doomed.contains(hash);
         let mut victims: Vec<(Instant, Reverse<u32>, u64)> = self.workers[source]
             .held
             .iter()
             .filter(|&(hash, &held)| {
-                held & POOL != 0 && !self.transfers.contains_key(hash) && !needed.contains(hash)
+                held & POOL != 0
+                    && !self.transfers.contains_key(hash)
+                    && !needed.contains(hash)
+                    && !spoken(hash)
             })
             .filter_map(|(hash, _)| {
                 let meta = self.meta.get(hash)?;
@@ -1810,7 +3361,8 @@ impl State {
     /// blocks of one session in this pool, and it leaves whole or stays: for a peer pool that
     /// holds it from its first block at least as far as this pool, which copies nothing and
     /// drops the copy here, or else for a pool that can take what it lacks of the prompt and
-    /// stay at or below its low watermark.
+    /// stay at or below its low watermark. A prompt with a block a harness spoke of stays.
+    #[allow(clippy::too_many_arguments)]
     fn spill_prompts(
         &mut self,
         config: &Config,
@@ -1818,10 +3370,12 @@ impl State {
         excess: usize,
         budget: &mut usize,
         now: Instant,
+        sets: &Sets,
         actions: &mut Transfers,
     ) {
         let min_idle = Duration::from_millis(config.min_idle_ms);
-        let needed = self.needed();
+        let needed = &sets.needed;
+        let spoken = |hash: &u64| sets.kept.contains(hash) || sets.doomed.contains(hash);
         // Prompts with blocks on their way into this pool, such as a tail that follows its
         // head here. What the pool holds of one must not leave before the rest has arrived.
         let arriving: HashSet<u64> = self
@@ -1843,8 +3397,10 @@ impl State {
                 Vec::new(),
             ));
             prompt.0 = prompt.0.max(meta.last_use);
-            // A waiting or running request needs it, or part of it is on its way already.
-            prompt.1 |= needed.contains(hash) || self.transfers.contains_key(hash);
+            // A waiting or running request needs it, or part of it is on its way already,
+            // or a harness spoke of it.
+            prompt.1 |=
+                needed.contains(hash) || self.transfers.contains_key(hash) || spoken(hash);
             prompt.2.push((meta.depth, *hash));
         }
         // A booking may have named this pool as the source of its fetch, which the engine
@@ -2067,6 +3623,121 @@ impl State {
         )
     }
 
+    /// How many of `blocks` a prefill worker's pool holds, how many a decode worker's, and
+    /// how many are in no pool.
+    fn pooled<'a>(
+        &self,
+        config: &Config,
+        blocks: impl IntoIterator<Item = &'a u64>,
+    ) -> (usize, usize, usize) {
+        let in_pool_of = |role: Role, hash: &u64| {
+            (0..self.workers.len())
+                .any(|worker| config.workers[worker].role == role && self.in_pool(worker, hash))
+        };
+        let (mut prefill, mut decode, mut neither) = (0, 0, 0);
+        for hash in blocks {
+            let (there, here) = (in_pool_of(Role::Prefill, hash), in_pool_of(Role::Decode, hash));
+            prefill += usize::from(there);
+            decode += usize::from(here);
+            neither += usize::from(!there && !here);
+        }
+        (prefill, decode, neither)
+    }
+
+    /// With `announce_ttl_ms`, `session_end` or `announce_one_copy`: what is kept and
+    /// remembered because of what a harness said, where the kept blocks are, and what became
+    /// of the harness's words, for the `sessions` line.
+    fn sessions(&self, config: &Config, now: Instant) -> Option<String> {
+        if config.announce_ttl_ms == 0 && !config.session_end {
+            return None;
+        }
+        let live = self.announced.iter().filter(|entry| entry.live()).count();
+        let kept = self.kept(now);
+        let (in_prefill_pools, in_decode_pools, in_no_pool) = self.pooled(config, &kept);
+        let h = &self.heard;
+        let line = format!(
+            "live {} kept_blocks {} kept_in_prefill_pools {} kept_in_decode_pools {} \
+             kept_in_no_pool {} ended {} | announced {} replaced {} rewritten {} expired {} \
+             forgotten {} sent_blocks {} displaced_blocks {} displaced_last_copies {} \
+             ended_sessions {} revived {} ended_blocks {} copy_blocks {}",
+            live,
+            kept.len(),
+            in_prefill_pools,
+            in_decode_pools,
+            in_no_pool,
+            self.announced.len() - live,
+            h.announced,
+            h.replaced,
+            h.rewritten,
+            h.expired,
+            h.forgotten,
+            h.sent_blocks,
+            h.displaced_blocks,
+            h.displaced_last_copies,
+            h.ended_sessions,
+            h.revived,
+            h.ended_blocks,
+            h.copy_blocks,
+        );
+        // Only with `next_turn_header` or `no_retain`, so that the line of an arm without them
+        // is unchanged.
+        if config.next_turn_header.is_empty() && !config.no_retain {
+            return Some(self.limits(config, line));
+        }
+        // The prompts whose next turn stays on the decode worker: they are among the live
+        // ones above and not among the kept ones.
+        let local = || self.announced.iter().filter(|entry| entry.local());
+        let local_blocks: HashSet<u64> =
+            local().flat_map(|entry| entry.chain.iter()).copied().collect();
+        let (local_in_prefill_pools, local_in_decode_pools, _) = self.pooled(config, &local_blocks);
+        let marks: usize = self.workers.iter().map(|worker| worker.marked.len()).sum();
+        let line = format!(
+            "{line} | aimed_hop {} aimed_local {} unaimed {} local {} local_blocks {} \
+             local_in_prefill_pools {} local_in_decode_pools {} moved_blocks {} marks {} \
+             marked_blocks {} cleared_blocks {} marked_on_bookings {} repeated_clears {} \
+             mark_frames {} refused_mark_frames {}",
+            h.aimed_hop,
+            h.aimed_local,
+            h.unaimed,
+            local().count(),
+            local_blocks.len(),
+            local_in_prefill_pools,
+            local_in_decode_pools,
+            h.moved_blocks,
+            marks,
+            h.marked_blocks,
+            h.cleared_blocks,
+            h.marked_on_bookings,
+            h.repeated_clears,
+            h.mark_frames,
+            h.refused_mark_frames,
+        );
+        Some(self.limits(config, line))
+    }
+
+    /// The `sessions` line with what became of the reuse limits after it, only with
+    /// `reuse_limit_header`, so that the line of an arm without it is unchanged. `tails`
+    /// are remembered now and are among `ended`; `distrusted` are the sessions whose limit
+    /// is read no more; the others count since the start.
+    fn limits(&self, config: &Config, line: String) -> String {
+        if config.reuse_limit_header.is_empty() {
+            return line;
+        }
+        let h = &self.heard;
+        format!(
+            "{line} | limited {} tail_blocks {} tail_dropped_blocks {} limit_overruns {} \
+             limits_unread {} limits_distrusted {} tails {} distrusted {}",
+            h.limited,
+            h.tail_blocks,
+            h.tail_dropped_blocks,
+            h.limit_overruns,
+            h.limits_unread,
+            h.limits_distrusted,
+            self.announced.iter().filter(|entry| entry.tail()).count(),
+            self.distrusted.len(),
+        )
+    }
+
     /// What the `plan` line says of a booking of `chain` on `worker`, given the fetch it got.
     /// Without a fetch, the peer is the one that came closest to one and `added` is what it
     /// would have added.
@@ -2162,6 +3833,17 @@ fn tier(ownership: Option<&str>, medium: Option<&str>) -> Option<u8> {
     }
 }
 
+/// Who a booking is for, as `Meta` keeps it: a request's agent session as a number, or
+/// `ANONYMOUS` for a request without one.
+fn owner(session: Option<&str>) -> u64 {
+    let Some(session) = session else {
+        return ANONYMOUS;
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    session.hash(&mut hasher);
+    hasher.finish().max(ANONYMOUS + 1)
+}
+
 /// A KVCR `@1.0` action naming a peer and blocks by the engine's hashes.
 fn action(action_type: &str, peer_key: &str, peer: &str, hashes: &[u64]) -> KvHintAction {
     KvHintAction::unnumbered(
@@ -2180,15 +3862,72 @@ struct Shared {
 }
 
 impl Shared {
-    /// The actions a booking carries: at most one fetch for the request itself, then prefetches
-    /// and moves of other requests' blocks out of the booked worker's pool. With `direct` it
-    /// carries the fetch alone.
+    /// The actions of a booking whose request has no agent session.
+    #[cfg(test)]
     fn actions(
         &self,
         booked_on: Option<&str>,
         router_id: u64,
         request_id: &str,
         prompt: impl IntoIterator<Item = u64>,
+    ) -> Vec<KvHintAction> {
+        self.booked(booked_on, router_id, request_id, prompt, None)
+    }
+
+    /// The actions of a booking whose harness says nothing of the next turn's size.
+    #[cfg(test)]
+    fn booked(
+        &self,
+        booked_on: Option<&str>,
+        router_id: u64,
+        request_id: &str,
+        prompt: impl IntoIterator<Item = u64>,
+        session: Option<(&str, Option<bool>)>,
+    ) -> Vec<KvHintAction> {
+        let words = session.map(|(session, last)| Words {
+            session,
+            last,
+            next_tokens: None,
+        });
+        self.book(booked_on, router_id, request_id, prompt, words)
+    }
+
+    /// The actions a booking carries: at most one fetch for the request itself, then prefetches
+    /// and moves of other requests' blocks out of the booked worker's pool. With `direct` it
+    /// carries the fetch alone. `words` is the request's agent session and what its harness
+    /// said: `x-dynamo-session-final`, which `announce_ttl_ms` and `session_end` read, and
+    /// the next turn's new input tokens, which `next_turn_header` reads.
+    ///
+    /// With `no_retain`, a decode booking also carries the marks its worker is due
+    /// (`kv.no_retain`), also with `direct`: KVCR applies a mark when the request enters the
+    /// worker, which is before the worker stores anything of the turn. A handoff carries
+    /// them only when the decode workers act on its hint; otherwise the next round sends
+    /// them.
+    #[cfg(test)]
+    fn book(
+        &self,
+        booked_on: Option<&str>,
+        router_id: u64,
+        request_id: &str,
+        prompt: impl IntoIterator<Item = u64>,
+        words: Option<Words<'_>>,
+    ) -> Vec<KvHintAction> {
+        self.book_with(booked_on, router_id, request_id, prompt, words, None)
+    }
+
+    /// `book` with, for `reuse_limit_header`, the number of leading tokens of the prompt
+    /// that the request's harness says a later request will start with. Any booking takes
+    /// back the tails that its prompt runs past, before its harness is listened to; a
+    /// decode booking then makes the request's own tail, and with `no_retain` carries the
+    /// marks for what is known of it.
+    fn book_with(
+        &self,
+        booked_on: Option<&str>,
+        router_id: u64,
+        request_id: &str,
+        prompt: impl IntoIterator<Item = u64>,
+        words: Option<Words<'_>>,
+        limit: Option<u64>,
     ) -> Vec<KvHintAction> {
         let Some(worker) = self
             .config
@@ -2203,12 +3942,12 @@ impl Shared {
         let prompt: Vec<u64> = prompt.into_iter().collect();
         let mut actions = Vec::new();
         let mut transfers = Transfers::new();
-        let (plan, summary) = {
+        let (plan, summary, said, pools, marks, overruns) = {
             let mut state = self.state.lock();
             state.expire(config, now);
             state.workers[worker].router_id = Some(router_id);
             let chain = state.chain(config, prompt.iter().copied());
-            state.touch(&chain, now);
+            state.touch_for(&chain, owner(words.map(|words| words.session)), now);
             let mut handoff = false;
             match config.workers[worker].role {
                 Role::Prefill => {
@@ -2232,6 +3971,50 @@ impl Shared {
             if !handoff {
                 state.counters.bookings += 1;
             }
+            // With `reuse_limit_header`: a request that runs past an earlier request's
+            // limit takes that tail back, whoever it is from.
+            let overruns = state.overrun(config, request_id, &prompt);
+            // What the request's harness says of its session, if it says anything and a
+            // parameter listens.
+            let said = match words {
+                Some(words) if config.announce_ttl_ms > 0 || config.session_end => {
+                    let booked = match (config.workers[worker].role, handoff) {
+                        (Role::Prefill, _) => Booked::Prefill,
+                        (Role::Decode, true) => Booked::Handoff,
+                        (Role::Decode, false) => Booked::Decode,
+                    };
+                    let at = (booked, Some(worker));
+                    state.listen_to(config, at, words, (request_id, limit), &prompt, &chain, now)
+                }
+                _ => Said::default(),
+            };
+            // With `no_retain`: what this worker is due after what was just said, on the
+            // booking itself where the worker acts on it.
+            let carries = !handoff || config.hop_carriers;
+            let marks = match config.no_retain && config.workers[worker].role == Role::Decode {
+                true if carries => state.remark(config, worker),
+                _ => Marks::default(),
+            };
+            state.heard.marked_on_bookings += marks.set.len() as u64;
+            // A clearing is said again in the next round, and not before a mark that rode
+            // on a booking a moment ago has had the time to arrive. The marks of this
+            // booking are remembered for that time in turn.
+            let held = &mut state.workers[worker];
+            if !marks.is_empty() {
+                held.rode.retain(|_, at| *at + MARK_SETTLE > now);
+            }
+            for hash in &marks.clear {
+                let due = held.rode.get(hash).map_or(now, |at| *at + MARK_SETTLE);
+                // Bounded like the marks themselves, for a worker whose socket stays shut.
+                if held.said_again.len() < MAX_MARKED {
+                    held.said_again.insert(*hash, due);
+                }
+            }
+            for hash in &marks.set {
+                held.rode.insert(*hash, now);
+            }
+            // For the `announced` line: where the request's prompt is at this moment.
+            let pools = said.announced.or(said.covered).map(|_| state.pooled(config, &chain));
             // A handed-off request gets its KV from the prefill worker, so it fetches nothing.
             let fetch = match handoff {
                 true => None,
@@ -2259,8 +4042,107 @@ impl Shared {
             if !config.direct && (!handoff || config.hop_carriers) {
                 transfers = state.plan_transfers(config, worker, now);
             }
-            (plan, (!transfers.is_empty()).then(|| state.summary(config)))
+            let summary = (!transfers.is_empty()).then(|| state.summary(config));
+            (plan, summary, said, pools, marks, overruns)
         };
+        let next_tokens = words.and_then(|words| words.next_tokens);
+        let session = words.map_or("-", |words| words.session);
+        for (no_retain, hashes) in [(false, &marks.clear), (true, &marks.set)] {
+            if hashes.is_empty() {
+                continue;
+            }
+            actions.push(KvHintAction::unnumbered(
+                "kv.no_retain",
+                "1.0",
+                BTreeMap::from([
+                    ("block_hashes".to_string(), serde_json::json!(hashes)),
+                    ("no_retain".to_string(), serde_json::json!(no_retain)),
+                ]),
+            ));
+        }
+        if !marks.is_empty() {
+            tracing::info!(
+                session,
+                request_id,
+                booked = %config.workers[worker].name,
+                set_blocks = marks.set.len(),
+                cleared_blocks = marks.clear.len(),
+                on_booking = true,
+                "kvcr-peer-fetch marked"
+            );
+        }
+        // One line for every decode booking that said its session continues. `covered` says
+        // that nothing new is kept for it: a longer prompt of its session is remembered.
+        if let Some((prompt_blocks, known_blocks)) = said.announced.or(said.covered) {
+            let (prefill_pool_blocks, decode_pool_blocks, _) = pools.unwrap_or_default();
+            if config.next_turn_header.is_empty() {
+                tracing::info!(
+                    session,
+                    request_id,
+                    booked = %config.workers[worker].name,
+                    prompt_blocks,
+                    known_blocks,
+                    prefill_pool_blocks,
+                    decode_pool_blocks,
+                    covered = said.covered.is_some(),
+                    "kvcr-peer-fetch announced"
+                );
+            } else {
+                // The same line with what the harness said of the next turn and what the
+                // plugin made of it.
+                let next_tokens = next_tokens.map_or_else(|| "-".to_string(), |n| n.to_string());
+                tracing::info!(
+                    session,
+                    request_id,
+                    booked = %config.workers[worker].name,
+                    prompt_blocks,
+                    known_blocks,
+                    prefill_pool_blocks,
+                    decode_pool_blocks,
+                    covered = said.covered.is_some(),
+                    next_tokens = %next_tokens,
+                    aim = said.aim.name(),
+                    "kvcr-peer-fetch announced"
+                );
+            }
+        }
+        if let Some((entries, blocks)) = said.ended {
+            tracing::info!(
+                session,
+                request_id,
+                booked = %config.workers[worker].name,
+                entries,
+                blocks,
+                "kvcr-peer-fetch ended"
+            );
+        }
+        // With `reuse_limit_header`: one line for every decode booking whose limit is below
+        // its prompt, and one for every tail a booking took back.
+        if let Some((limit_blocks, tail_blocks, known_tail_blocks)) = said.limited {
+            tracing::info!(
+                session,
+                request_id,
+                booked = %config.workers[worker].name,
+                prompt_blocks = limit_blocks + tail_blocks,
+                limit_tokens = limit.unwrap_or(0),
+                limit_blocks,
+                tail_blocks,
+                known_tail_blocks,
+                "kvcr-peer-fetch limited"
+            );
+        }
+        for taken in &overruns {
+            tracing::info!(
+                session = %taken.session,
+                request_id,
+                booked = %config.workers[worker].name,
+                tail_request_id = %taken.request_id,
+                limit_blocks = taken.limit_blocks,
+                tail_blocks = taken.tail_blocks,
+                proven = taken.proven,
+                "kvcr-peer-fetch overrun"
+            );
+        }
         let peer = plan.peer.map_or("-", |peer| config.workers[peer].name.as_str());
         tracing::info!(
             request_id,
@@ -2356,6 +4238,10 @@ impl Shared {
     /// `send` without the lock. `send` says whether the worker's socket took the envelope. One
     /// it refused is not sent again: its transfers are taken back, and the next round plans
     /// from what the inventory then says. Returns what was sent, by worker.
+    ///
+    /// With `no_retain`, each worker is first sent the marks it is due, in an envelope of
+    /// their own: a mark is confirmed by no event, so it is not a transfer and takes no
+    /// part in `max_inflight_blocks`.
     fn round(
         &self,
         stamp: u64,
@@ -2364,6 +4250,9 @@ impl Shared {
         let config = &self.config;
         let mut sent = Vec::new();
         for worker in 0..config.workers.len() {
+            if config.no_retain {
+                self.mark(stamp, worker, send);
+            }
             let name = &config.workers[worker].name;
             let now = Instant::now();
             let (message_id, transfers) = {
@@ -2418,6 +4307,87 @@ impl Shared {
             sent.push((worker, transfers));
         }
         sent
+    }
+}
+
+impl Shared {
+    /// With `no_retain` and `direct`: send `worker` the marks it is due, if any, in one
+    /// envelope, and with them once more the clearings that a booking on it carried since
+    /// the last round. Marks that its socket refuses are taken back and planned again.
+    /// Nothing is sent to a worker whose socket takes no envelope. Returns what was sent.
+    fn mark(&self, stamp: u64, worker: usize, send: &mut dyn FnMut(usize, &[u8]) -> bool) -> Marks {
+        let config = &self.config;
+        let (message_id, marks, again, told) = {
+            let mut state = self.state.lock();
+            if state.workers[worker].refusing {
+                return Marks::default();
+            }
+            let now = Instant::now();
+            state.expire(config, now);
+            let marks = state.remark(config, worker);
+            let held = &mut state.workers[worker];
+            // A clearing by frame may overtake a mark that rode on a request: the worker's
+            // KVCR would then keep the mark, and the books here would say it is gone. So
+            // the clearing of a mark that a booking carried less than `MARK_SETTLE` ago is
+            // said once more when that time is over.
+            for hash in &marks.clear {
+                if let Some(at) = held.rode.get(hash).filter(|at| **at + MARK_SETTLE > now) {
+                    held.said_again.insert(*hash, *at + MARK_SETTLE);
+                }
+            }
+            held.rode.retain(|_, at| *at + MARK_SETTLE > now);
+            // What is due to be said again. Not a block that has been marked again
+            // meanwhile, and no more than the envelope still holds: the rest waits for the
+            // next round.
+            let due = held.said_again.iter().filter(|(_, due)| **due <= now);
+            let due = due.map(|(hash, _)| *hash);
+            let mut again: Vec<u64> = due.filter(|hash| !held.marked.contains(hash)).collect();
+            again.sort_unstable();
+            again.truncate(MAX_ENVELOPE_BLOCKS - marks.clear.len() - marks.set.len());
+            let sent: HashSet<u64> = again.iter().copied().collect();
+            held.said_again
+                .retain(|hash, _| !held.marked.contains(hash) && !sent.contains(hash));
+            if marks.is_empty() && again.is_empty() {
+                return marks;
+            }
+            let mut clear: Vec<u64> = marks.clear.iter().chain(&again).copied().collect();
+            clear.sort_unstable();
+            clear.dedup();
+            let told = Marks {
+                clear,
+                set: marks.set.clone(),
+            };
+            state.messages += 1;
+            (format!("{TYPE}-{stamp}-{}", state.messages), marks, again, told)
+        };
+        let taken = send(worker, &mark_envelope(&message_id, &told));
+        {
+            let mut state = self.state.lock();
+            match taken {
+                true => {
+                    state.heard.mark_frames += 1;
+                    state.heard.repeated_clears += again.len() as u64;
+                }
+                false => {
+                    state.unmark(worker, &marks);
+                    let now = Instant::now();
+                    let held = &mut state.workers[worker];
+                    held.said_again.extend(again.iter().map(|hash| (*hash, now)));
+                }
+            }
+        }
+        if !taken {
+            return Marks::default();
+        }
+        tracing::info!(
+            %message_id,
+            booked = %config.workers[worker].name,
+            set_blocks = told.set.len(),
+            cleared_blocks = told.clear.len(),
+            on_booking = false,
+            "kvcr-peer-fetch marked"
+        );
+        told
     }
 }
 
@@ -2524,6 +4494,44 @@ fn envelope(config: &Config, message_id: &str, transfers: &Transfers) -> Vec<u8>
     out
 }
 
+/// The envelope that carries `marks` to a worker's KVCR control endpoint, in the form of
+/// `envelope`: at most two `kv.no_retain` actions, first the blocks the worker may store
+/// again (`"no_retain": false`), then the blocks it is not to store (`true`). The payload is a
+/// map of the blocks and that boolean. KVCR applies such an action while it parses the
+/// envelope and reports nothing.
+fn mark_envelope(message_id: &str, marks: &Marks) -> Vec<u8> {
+    let actions: Vec<(bool, &Vec<u64>)> = [(false, &marks.clear), (true, &marks.set)]
+        .into_iter()
+        .filter(|(_, hashes)| !hashes.is_empty())
+        .collect();
+    let mut out = vec![0x83];
+    pack_str(&mut out, "protocol_version");
+    pack_str(&mut out, "0.1");
+    pack_str(&mut out, "message_id");
+    pack_str(&mut out, message_id);
+    pack_str(&mut out, "actions");
+    pack_array(&mut out, actions.len());
+    for (index, (no_retain, hashes)) in actions.into_iter().enumerate() {
+        out.push(0x84);
+        pack_str(&mut out, "action_id");
+        pack_str(&mut out, &format!("a{}", index + 1));
+        pack_str(&mut out, "action_type");
+        pack_str(&mut out, "kv.no_retain");
+        pack_str(&mut out, "action_version");
+        pack_str(&mut out, "1.0");
+        pack_str(&mut out, "payload");
+        out.push(0x82);
+        pack_str(&mut out, "block_hashes");
+        pack_array(&mut out, hashes.len());
+        for &hash in hashes {
+            pack_uint(&mut out, hash);
+        }
+        pack_str(&mut out, "no_retain");
+        out.push(0xc2 + no_retain as u8);
+    }
+    out
+}
+
 /// The installed plugin. A frontend routes one model with this proof of concept, so one slot.
 static ACTIVE: RwLock<Option<Arc<Shared>>> = RwLock::new(None);
 
@@ -2570,8 +4578,17 @@ fn observe(shared: Weak<Shared>, worker: usize) {
         };
         if worker == 0 && last_summary.elapsed() >= Duration::from_secs(30) {
             last_summary = Instant::now();
-            let summary = shared.state.lock().summary(&shared.config);
+            let (summary, sessions) = {
+                let state = shared.state.lock();
+                (
+                    state.summary(&shared.config),
+                    state.sessions(&shared.config, last_summary),
+                )
+            };
             tracing::info!(%summary, "kvcr-peer-fetch inventory");
+            if let Some(sessions) = sessions {
+                tracing::info!(%sessions, "kvcr-peer-fetch sessions");
+            }
         }
         if !readable {
             continue;
@@ -2774,7 +4791,80 @@ fn install(config: Config) -> Result<Arc<Shared>, String> {
         release_promoted = shared.config.release_promoted,
         "kvcr-peer-fetch installed"
     );
+    // Only when a parameter listens to a harness, so that the lines of an arm without them
+    // are unchanged.
+    if shared.config.announce_ttl_ms > 0 || shared.config.session_end {
+        tracing::info!(
+            announce_ttl_ms = shared.config.announce_ttl_ms,
+            session_end = shared.config.session_end,
+            announce_one_copy = shared.config.announce_one_copy,
+            drop_grace_ms = shared.config.drop_grace_ms,
+            "kvcr-peer-fetch harness"
+        );
+    }
+    // Only with `next_turn_header` or `no_retain`.
+    if !shared.config.next_turn_header.is_empty() || shared.config.no_retain {
+        tracing::info!(
+            next_turn_header = %shared.config.next_turn_header,
+            local_prefill_tokens = shared.config.local_prefill_tokens.unwrap_or(0),
+            announce_moves = shared.config.announce_moves,
+            no_retain = shared.config.no_retain,
+            "kvcr-peer-fetch next-turn"
+        );
+    }
+    // Only with `reuse_limit_header`.
+    if !shared.config.reuse_limit_header.is_empty() {
+        tracing::info!(
+            reuse_limit_header = %shared.config.reuse_limit_header,
+            block_size = shared.config.block_size,
+            drop_grace_ms = shared.config.drop_grace_ms,
+            no_retain = shared.config.no_retain,
+            "kvcr-peer-fetch reuse-limit"
+        );
+    }
     Ok(shared)
+}
+
+/// The value of the header `next_turn_header` names, as the frontend captured it: the new
+/// input tokens of the session's next request. `None` unless the header came once with a
+/// whole number: the plugin then knows nothing of the next turn, as without the header.
+fn next_turn_tokens(values: Option<&Vec<String>>) -> Option<u64> {
+    match values?.as_slice() {
+        // Digits only: the number parser would also take a sign.
+        [value] => Some(value.trim())
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse().ok()),
+        _ => None,
+    }
+}
+
+/// What a request's harness says, from the session the router hands a hint policy at a
+/// booking: the agent session and its `x-dynamo-session-final`, and with `next_turn_header`
+/// the value of the header `header` names, which the frontend captures with the session.
+/// `None` for a request without an agent session.
+fn harness_words<'a>(header: &str, session: Option<&'a SessionContext>) -> Option<Words<'a>> {
+    let session = session.filter(|session| !session.session_id().is_empty())?;
+    Some(Words {
+        session: session.session_id(),
+        last: session.session_final(),
+        next_tokens: match header.is_empty() {
+            true => None,
+            false => next_turn_tokens(session.agent_headers().get(header)),
+        },
+    })
+}
+
+/// With `reuse_limit_header`: the value of the header `header` names, as the frontend
+/// captured it with the request's agent session: the number of leading tokens of the
+/// request's prompt that a later request will start with. `None` without the parameter,
+/// for a request without an agent session, and unless the header came once with a whole
+/// number: the request is then handled as without the parameter.
+fn reuse_limit(header: &str, session: Option<&SessionContext>) -> Option<u64> {
+    if header.is_empty() {
+        return None;
+    }
+    let session = session.filter(|session| !session.session_id().is_empty())?;
+    next_turn_tokens(session.agent_headers().get(header))
 }
 
 /// After worker selection, hand the booked request its actions.
@@ -2782,11 +4872,22 @@ struct PeerFetch(Arc<Shared>);
 
 impl HintPolicy for PeerFetch {
     fn build_hints(&self, context: &HintContext<'_>) -> Result<Vec<KvHintAction>, HintPolicyError> {
-        Ok(self.0.actions(
+        // The request's agent session and its `x-dynamo-session-final`, which the router
+        // hands every hint policy at every booking. With `next_turn_header`, also the value
+        // of that header, which the frontend captures with the session: a whole number of
+        // tokens, or it is as if the header were not there.
+        let header = self.0.config.next_turn_header.as_str();
+        let words = harness_words(header, context.session_context());
+        // With `reuse_limit_header`, the value of that header in the same way.
+        let header = self.0.config.reuse_limit_header.as_str();
+        let limit = reuse_limit(header, context.session_context());
+        Ok(self.0.book_with(
             context.worker_control_endpoint(),
             context.worker().worker_id,
             context.request_id(),
             context.routing_hashes().iter().map(|hash| hash.0),
+            words,
+            limit,
         ))
     }
 }
@@ -5713,5 +7814,4602 @@ mod tests {
         state.apply(&shared.config, P, on_gpu(&[14], Some(13), &tokens[12..]), start + secs(2));
         assert_eq!(state.counters.released_hops, 1);
         assert_eq!(state.hops["hop"].waited(start + secs(2)), (2000, None));
+    }
+
+    // What an agent harness says: `announce_ttl_ms`, `session_end` and `announce_one_copy`.
+
+    /// What a request says of its session in `x-dynamo-session-final`.
+    const CONTINUES: Option<bool> = Some(false);
+    const FINAL: Option<bool> = Some(true);
+
+    /// `pooled` without spill, listening to a harness: an announced prompt is kept for five
+    /// minutes, and a final request ends its session.
+    fn harness(decodes: usize, switch: impl Fn(&mut Config)) -> Config {
+        let mut config = pooled(decodes);
+        config.spill = false;
+        config.announce_ttl_ms = 300_000;
+        config.session_end = true;
+        switch(&mut config);
+        config.validate().unwrap();
+        config
+    }
+
+    /// What the plugin hears at a booking of `prompt` whose harness said `words` of its
+    /// session, as `Shared::booked` passes it on.
+    fn say(
+        state: &mut State,
+        config: &Config,
+        booked: Booked,
+        words: (&str, Option<bool>),
+        prompt: Vec<u64>,
+        now: Instant,
+    ) -> Said {
+        let chain = state.chain(config, prompt.iter().copied());
+        state.heard(config, booked, words, &prompt, &chain, now)
+    }
+
+    /// Teach `state` a prompt of `len` blocks that shares its first `shared` blocks with
+    /// session 1's prompt and then goes its own way, with engine hashes 500 + i. Returns its
+    /// token-block hashes.
+    fn forked(state: &mut State, shared: u64, len: u64) -> Vec<u64> {
+        let mut parent = shared.checked_sub(1).map(|i| 100 + i);
+        let mut prompt = prompt(1, shared);
+        for i in shared..len {
+            state.children.insert((parent, 5000 + i), 500 + i);
+            parent = Some(500 + i);
+            prompt.push(5000 + i);
+        }
+        prompt
+    }
+
+    /// The blocks kept at `now` for what was announced, in order.
+    fn kept(state: &State, now: Instant) -> Vec<u64> {
+        let mut kept: Vec<u64> = state.kept(now).into_iter().collect();
+        kept.sort_unstable();
+        kept
+    }
+
+    /// The blocks a booking's `kv.fetch` names.
+    fn fetched(actions: &[KvHintAction]) -> Vec<u64> {
+        let mut hashes = Vec::new();
+        for action in actions.iter().filter(|action| action.action_type == "kv.fetch") {
+            let payload = serde_json::to_value(&action.payload).unwrap();
+            let named: Vec<u64> = serde_json::from_value(payload["block_hashes"].clone()).unwrap();
+            hashes.extend(named);
+        }
+        hashes
+    }
+
+    /// The blocks a round names for `worker` in actions of one kind.
+    fn told(sent: &[(usize, Transfers)], worker: usize, kind: Kind) -> Vec<u64> {
+        sent.iter()
+            .filter(|(to, _)| *to == worker)
+            .flat_map(|(_, transfers)| transfers.iter())
+            .filter(|(sent, _, _)| *sent == kind)
+            .flat_map(|(_, _, hashes)| hashes.iter().copied())
+            .collect()
+    }
+
+    /// Let `by` pass since the bookings so far and since what a harness said so far.
+    fn age(state: &mut State, by: Duration) {
+        for meta in state.meta.values_mut() {
+            meta.last_use -= by;
+        }
+        for entry in &mut state.announced {
+            entry.at -= by;
+            entry.ended = entry.ended.map(|from| from - by);
+        }
+    }
+
+    #[test]
+    fn with_the_harness_parameters_off_a_session_and_its_final_flag_change_nothing() {
+        let start = Instant::now();
+        // The same four bookings, with what each one's harness says of its session.
+        let run = |words: [Option<(&str, Option<bool>)>; 4]| {
+            let config = pooled(1);
+            assert!(config.announce_ttl_ms == 0 && !config.session_end);
+            assert!(!config.announce_one_copy);
+            let mut state = known(&config, 3, 6);
+            for session in 1..=3 {
+                state.store(D, &blocks(session, 0..3), POOL, start);
+            }
+            state.store(P, &[901, 902], POOL, start);
+            let waiting = prompt(1, 6);
+            state.credit(&config, &query("a", 5, &waiting, 0), start);
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            let carried = vec![
+                shared.booked(Some("tcp://p:1"), 1, "a", prompt(1, 6), words[0]),
+                shared.booked(Some("tcp://d0:1"), 2, "a", prompt(1, 6), words[1]),
+                shared.booked(Some("tcp://d0:1"), 2, "b", prompt(2, 6), words[2]),
+                shared.booked(Some("tcp://p:1"), 1, "c", prompt(3, 6), words[3]),
+            ];
+            let state = shared.state.lock();
+            assert!(state.announced.is_empty());
+            assert_eq!(state.sessions(&shared.config, start), None);
+            let mut needed: Vec<u64> = state.needed().into_iter().collect();
+            needed.sort_unstable();
+            let mut flying: Vec<u64> = state.transfers.keys().copied().collect();
+            flying.sort_unstable();
+            let summary = state.summary(&shared.config);
+            let summary = summary.split(" move_confirm_mean_ms").next().unwrap();
+            (carried, needed, flying, summary.to_string())
+        };
+        // Without a session, as `actions` books.
+        let plain = run([None; 4]);
+        assert!(plain.0.iter().any(|actions| !actions.is_empty()));
+        assert!(!plain.2.is_empty());
+        // With sessions that continue and sessions that end, and with one that says nothing.
+        let spoken = [
+            Some(("s1", CONTINUES)),
+            Some(("s1", CONTINUES)),
+            Some(("s2", FINAL)),
+            Some(("s3", FINAL)),
+        ];
+        assert_eq!(run(spoken), plain);
+        assert_eq!(run([Some(("s1", None)); 4]), plain);
+    }
+
+    #[test]
+    fn a_decode_booking_that_says_the_session_continues_keeps_its_prompt() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        // The prefill pool of ten is full: four blocks of session 1, the oldest in it, and
+        // six that nobody needs. With `announce`, session 1's turn was handed off with the
+        // word that the session continues. Then session 2's request starts waiting, with
+        // four blocks in the decode pool, and the prefill pool makes room for them.
+        let full = |announce: bool| {
+            let mut state = known(&config, 2, 6);
+            state.store(P, &blocks(1, 0..4), POOL, start);
+            state.store(P, &[901, 902, 903, 904, 905, 906], POOL, start + secs(5));
+            state.store(D, &blocks(2, 0..4), POOL, start);
+            if announce {
+                let words = ("s1", CONTINUES);
+                let at = start + secs(6);
+                let said = say(&mut state, &config, Booked::Handoff, words, prompt(1, 4), at);
+                assert_eq!(
+                    said,
+                    Said {
+                        announced: Some((4, 4)),
+                        ..Said::default()
+                    }
+                );
+            }
+            let waiting = prompt(2, 6);
+            state.credit(&config, &query("b", 5, &waiting, 0), start + secs(7));
+            assert_eq!(state.waiting.len(), 1);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.make_room(&config, P, &mut budget, start + secs(7), &mut actions);
+            (state, actions)
+        };
+        // Without the word the oldest blocks go, which are session 1's.
+        let (state, actions) = full(false);
+        assert_eq!(actions, vec![(Kind::Invalidate, P, blocks(1, 0..4))]);
+        assert!(kept(&state, start + secs(7)).is_empty());
+        // With it they are kept, and other blocks go.
+        let (state, actions) = full(true);
+        assert_eq!(
+            actions,
+            vec![(Kind::Invalidate, P, vec![901, 902, 903, 904])]
+        );
+        assert_eq!(kept(&state, start + secs(7)), blocks(1, 0..4));
+        assert_eq!(state.heard.announced, 1);
+        // No request is behind the announced prompt: what requests need is as before.
+        let mut needed: Vec<u64> = state.needed().into_iter().collect();
+        needed.sort_unstable();
+        assert_eq!(needed, blocks(2, 0..6));
+        assert_eq!(state.counters.expected_hops, 1);
+    }
+
+    #[test]
+    fn an_announced_prefix_is_copied_to_the_prefill_pool_once_the_decode_pool_has_it() {
+        let start = Instant::now();
+        // A turn of six blocks is handed off and its harness says that the session
+        // continues. With `gpu` the prefill worker still has the turn on its GPU. What the
+        // decode worker is told to send, before and after it has put the turn in its pool.
+        let sent = |config: &Config, gpu: bool| {
+            let mut state = known(config, 1, 6);
+            if gpu {
+                state.store(P, &blocks(1, 0..6), GPU, start);
+            }
+            let words = ("s1", CONTINUES);
+            let said = say(&mut state, config, Booked::Handoff, words, prompt(1, 6), start);
+            assert_eq!(said.announced, (config.announce_ttl_ms > 0).then_some((6, 6)));
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.prefetches(config, D, &mut budget, start, &mut actions);
+            assert!(actions.is_empty());
+            state.store(D, &blocks(1, 0..6), POOL, start + secs(1));
+            state.prefetches(config, D, &mut budget, start + secs(1), &mut actions);
+            // What is on its way is not sent for again, and a prefill worker is no source.
+            state.prefetches(config, D, &mut budget, start + secs(1), &mut actions);
+            state.prefetches(config, P, &mut budget, start + secs(1), &mut actions);
+            (state, actions)
+        };
+        let copied = harness(1, |_| {});
+        let (mut state, actions) = sent(&copied, false);
+        assert_eq!(actions, vec![(Kind::Prefetch, P, blocks(1, 0..6))]);
+        assert_eq!(state.heard.sent_blocks, 6);
+        // No request waits or is booked: the announcement alone sent for the prefix.
+        assert!(state.needed().is_empty() && state.waiting.is_empty());
+        // Once the prefill pool has it, nothing more is sent.
+        state.store(P, &blocks(1, 0..6), POOL, start + secs(2));
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.prefetches(&copied, D, &mut budget, start + secs(2), &mut actions);
+        assert!(actions.is_empty());
+        // It is copied also where a waiting prefix is moved: the turn that announced it may
+        // still have to read it, and the next turn may run on the decode worker.
+        let moved = harness(1, |config| config.prefetch_moves = true);
+        assert_eq!(
+            sent(&moved, false).1,
+            vec![(Kind::Prefetch, P, blocks(1, 0..6))]
+        );
+        // As for a waiting prefix, a copy on the prefill worker's GPU counts as there, and
+        // with `prefetch_over_gpu` only one in its pool does.
+        assert_eq!(sent(&copied, true).1, Transfers::new());
+        let over = harness(1, |config| config.prefetch_over_gpu = true);
+        assert_eq!(
+            sent(&over, true).1,
+            vec![(Kind::Prefetch, P, blocks(1, 0..6))]
+        );
+        // Without the parameter the word is not listened to and nothing is sent.
+        let off = harness(1, |config| config.announce_ttl_ms = 0);
+        let (state, actions) = sent(&off, false);
+        assert!(actions.is_empty() && state.announced.is_empty());
+    }
+
+    #[test]
+    fn waiting_prefixes_are_sent_for_before_announced_ones_and_older_announcements_first() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        // The decode pool holds three blocks of each of three sessions, and the prefill pool
+        // has six free slots. `first` and `second` are announced in this order, then
+        // session 3's request starts waiting.
+        let sent = |first: u64, second: u64| {
+            let mut state = known(&config, 3, 6);
+            for session in 1..=3 {
+                state.store(D, &blocks(session, 0..3), POOL, start);
+            }
+            state.store(P, &[901, 902, 903, 904], POOL, start);
+            for (session, at) in [(first, secs(1)), (second, secs(2))] {
+                let name = format!("s{session}");
+                let words = (name.as_str(), CONTINUES);
+                say(&mut state, &config, Booked::Handoff, words, prompt(session, 3), start + at);
+            }
+            let third = prompt(3, 6);
+            state.credit(&config, &query("c", 5, &third, 0), start + secs(3));
+            assert_eq!(state.waiting.len(), 1);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.prefetches(&config, D, &mut budget, start + secs(3), &mut actions);
+            assert_eq!(actions.len(), 1);
+            // Three of the six blocks are an announced prompt's, three a request's.
+            assert_eq!(state.heard.sent_blocks, 3);
+            let (kind, target, hashes) = actions.remove(0);
+            assert_eq!((kind, target), (Kind::Prefetch, P));
+            hashes
+        };
+        let of = |sessions: [u64; 2]| -> Vec<u64> {
+            let prefixes = sessions.into_iter().map(|session| blocks(session, 0..3));
+            prefixes.flatten().collect()
+        };
+        // The request that is here first, although it came last. Then the announcement
+        // that was made first: it is the next to be asked for. The other finds no room.
+        assert_eq!(sent(1, 2), of([3, 1]));
+        assert_eq!(sent(2, 1), of([3, 2]));
+    }
+
+    #[test]
+    fn the_next_decode_booking_that_continues_the_prompt_replaces_its_announcement() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        let mut state = known(&config, 1, 8);
+        let aside = forked(&mut state, 2, 4);
+        let first = ("s1", CONTINUES);
+        say(&mut state, &config, Booked::Handoff, first, prompt(1, 4), start);
+        assert_eq!(state.announced.len(), 1);
+        // A one-off call of the session between two turns shares the first two blocks and
+        // goes its own way. It is not the announced turn, at neither of its bookings.
+        let quiet = ("s1", None);
+        say(&mut state, &config, Booked::Prefill, quiet, aside.clone(), start + secs(1));
+        say(&mut state, &config, Booked::Handoff, quiet, aside, start + secs(2));
+        assert_eq!((state.announced.len(), state.heard.replaced), (1, 0));
+        assert_eq!(state.announced[0].at, start);
+        // Nor is a request of another session with the same prompt.
+        let other = ("s2", None);
+        say(&mut state, &config, Booked::Handoff, other, prompt(1, 6), start + secs(2));
+        assert_eq!((state.announced.len(), state.heard.replaced), (1, 0));
+        // The announced turn comes. Its prefill booking restarts the time of the
+        // announcement and leaves it in place.
+        say(&mut state, &config, Booked::Prefill, first, prompt(1, 6), start + secs(3));
+        assert_eq!(state.announced.len(), 1);
+        assert_eq!(state.announced[0].at, start + secs(3));
+        assert_eq!(state.announced[0].chain, blocks(1, 0..4));
+        // Its decode booking releases it and announces the longer prompt.
+        let said = say(&mut state, &config, Booked::Handoff, first, prompt(1, 6), start + secs(4));
+        assert_eq!(said.announced, Some((6, 6)));
+        assert_eq!(state.announced.len(), 1);
+        assert_eq!(state.announced[0].chain, blocks(1, 0..6));
+        assert_eq!((state.heard.announced, state.heard.replaced), (2, 1));
+        // An earlier turn of the session whose decode booking comes late: two requests of
+        // a session can be on their way at once. The longer prompt stays announced, the
+        // shorter one is not announced beside it, and its prefill booking restarts nothing.
+        say(&mut state, &config, Booked::Prefill, first, prompt(1, 4), start + secs(5));
+        let said = say(&mut state, &config, Booked::Handoff, first, prompt(1, 4), start + secs(5));
+        assert_eq!(
+            said,
+            Said {
+                covered: Some((4, 4)),
+                ..Said::default()
+            }
+        );
+        assert_eq!(state.announced.len(), 1);
+        assert_eq!(state.announced[0].chain, blocks(1, 0..6));
+        assert_eq!(state.announced[0].at, start + secs(4));
+        assert_eq!((state.heard.announced, state.heard.replaced), (2, 1));
+        // The same prompt again, a retry, is the announced turn: it takes the place of
+        // its announcement.
+        let said = say(&mut state, &config, Booked::Handoff, first, prompt(1, 6), start + secs(5));
+        assert_eq!(said.announced, Some((6, 6)));
+        assert_eq!((state.announced.len(), state.heard.replaced), (1, 2));
+        // A turn that says nothing releases the announcement and makes none, also when it
+        // is prefilled on its decode worker.
+        let said = say(&mut state, &config, Booked::Decode, quiet, prompt(1, 8), start + secs(6));
+        assert_eq!(said, Said::default());
+        assert!(state.announced.is_empty());
+        assert_eq!((state.heard.announced, state.heard.replaced), (3, 3));
+        assert!(kept(&state, start + secs(6)).is_empty());
+    }
+
+    #[test]
+    fn an_announcement_that_never_comes_true_is_dropped_after_announce_ttl_ms() {
+        let config = harness(1, |_| {});
+        assert_eq!(config.announce_ttl_ms, 300_000);
+        let start = Instant::now();
+        let mut state = known(&config, 2, 6);
+        let words = ("s1", CONTINUES);
+        say(&mut state, &config, Booked::Handoff, words, prompt(1, 4), start);
+        let other = ("s2", CONTINUES);
+        say(&mut state, &config, Booked::Handoff, other, prompt(2, 4), start);
+        state.expire(&config, start + secs(299));
+        assert_eq!(state.announced.len(), 2);
+        // A prefill booking of the request that continues session 1's prompt restarts its
+        // time: the request is in the engine now, and its decode booking is still to come.
+        say(&mut state, &config, Booked::Prefill, words, prompt(1, 6), start + secs(299));
+        // Nothing came for session 2: after five minutes its blocks are ordinary again.
+        state.expire(&config, start + secs(300));
+        assert_eq!(state.announced.len(), 1);
+        assert_eq!(kept(&state, start + secs(300)), blocks(1, 0..4));
+        assert_eq!(state.heard.expired, 1);
+        state.expire(&config, start + secs(598));
+        assert_eq!(state.announced.len(), 1);
+        state.expire(&config, start + secs(599));
+        assert!(state.announced.is_empty());
+        assert_eq!(state.heard.expired, 2);
+        assert!(kept(&state, start + secs(599)).is_empty());
+        // An expired prompt is dropped from the prefill pool like any block nobody needs.
+        let mut config = config;
+        config.pool_headroom_blocks = 8;
+        let mut state = known(&config, 1, 6);
+        state.store(P, &blocks(1, 0..4), POOL, start);
+        say(&mut state, &config, Booked::Handoff, words, prompt(1, 4), start);
+        state.expire(&config, start + secs(300));
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.make_room(&config, P, &mut budget, start + secs(300), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, P, vec![100, 101])]);
+        assert_eq!(state.heard.displaced_blocks, 0);
+    }
+
+    #[test]
+    fn an_announced_chain_grows_when_events_teach_the_rest_of_the_prompt() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        let (tokens, spoken) = spoken();
+        // A turn of four blocks is prefilled on its decode worker with no prefill hop: at
+        // its only booking the last two blocks have not been computed, so no worker has
+        // stored them and their engine hashes are unknown.
+        let mut state = State::new(2);
+        state.apply(&config, D, on_gpu(&[11, 12], None, &tokens[..8]), start);
+        let words = ("s1", CONTINUES);
+        let said = say(&mut state, &config, Booked::Decode, words, spoken.clone(), start);
+        assert_eq!(said.announced, Some((4, 2)));
+        assert_eq!(kept(&state, start), vec![11, 12]);
+        // The decode worker computes them and stores them. The announced prompt reaches as
+        // far as is known whenever the plugin looks.
+        state.apply(&config, D, on_gpu(&[13], Some(12), &tokens[8..12]), start + secs(1));
+        state.expire(&config, start + secs(1));
+        assert_eq!(kept(&state, start + secs(1)), vec![11, 12, 13]);
+        state.apply(&config, D, on_gpu(&[14], Some(13), &tokens[12..]), start + secs(2));
+        state.expire(&config, start + secs(2));
+        assert_eq!(state.announced[0].chain, vec![11, 12, 13, 14]);
+        // Its deposit in the decode pool is then sent for in full.
+        let pool = stored_event(&[11, 12, 13, 14], None, tokens.clone(), Some("CPU"), Some("kvcr"));
+        state.apply(&config, D, pool, start + secs(3));
+        state.apply(&config, D, removed_event(&[11, 12, 13, 14], None, None), start + secs(3));
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.prefetches(&config, D, &mut budget, start + secs(3), &mut actions);
+        assert_eq!(actions, vec![(Kind::Prefetch, P, vec![11, 12, 13, 14])]);
+
+        // A prompt of which nothing is known when it is announced grows from its first
+        // block. `max_prefix_blocks` bounds what is kept of it.
+        let mut config = config;
+        config.max_prefix_blocks = 3;
+        let mut state = State::new(2);
+        let said = say(&mut state, &config, Booked::Decode, words, spoken, start);
+        assert_eq!(said.announced, Some((3, 0)));
+        assert!(kept(&state, start).is_empty());
+        state.apply(&config, D, on_gpu(&[11, 12, 13, 14], None, &tokens), start);
+        state.expire(&config, start + secs(1));
+        assert_eq!(state.announced[0].chain, vec![11, 12, 13]);
+    }
+
+    #[test]
+    fn a_waiting_request_displaces_announced_blocks_newest_first_and_tail_first() {
+        let start = Instant::now();
+        // The prefill pool of ten is full: sessions 1 and 2, announced in this order with
+        // four blocks each, and two blocks nobody needs. The decode pool holds session 3's
+        // blocks.
+        let full = |config: &Config| {
+            let mut state = known(config, 3, 8);
+            state.store(P, &blocks(1, 0..4), POOL, start);
+            state.store(P, &blocks(2, 0..4), POOL, start);
+            state.store(P, &[901, 902], POOL, start + secs(1));
+            state.store(D, &blocks(3, 0..5), POOL, start);
+            for (session, at) in [(1, secs(2)), (2, secs(3))] {
+                let name = format!("s{session}");
+                let words = (name.as_str(), CONTINUES);
+                say(&mut state, config, Booked::Handoff, words, prompt(session, 4), start + at);
+            }
+            state
+        };
+        let config = harness(1, |_| {});
+        let mut state = full(&config);
+        // Nothing waits: nothing is dropped, however full the pool.
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.make_room(&config, P, &mut budget, start + secs(4), &mut actions);
+        assert!(actions.is_empty());
+        // Session 3's request starts waiting for its five blocks. The two blocks nobody
+        // needs go first. For the other three the announcement made last gives way, from
+        // its tail: a prefix is of use only from its first block.
+        let third = prompt(3, 8);
+        state.credit(&config, &query("c", 5, &third, 0), start + secs(4));
+        assert_eq!(state.waiting.len(), 1);
+        state.make_room(&config, P, &mut budget, start + secs(4), &mut actions);
+        assert_eq!(
+            actions,
+            vec![(Kind::Invalidate, P, vec![901, 902, 203, 202, 201])]
+        );
+        assert_eq!(state.heard.displaced_blocks, 3);
+        // Their removal makes the room, and the waiting prefix is sent into it.
+        state.remove(P, &[901, 902, 203, 202, 201], POOL);
+        actions.clear();
+        state.make_room(&config, P, &mut budget, start + secs(5), &mut actions);
+        state.prefetches(&config, D, &mut budget, start + secs(5), &mut actions);
+        assert_eq!(actions, vec![(Kind::Prefetch, P, blocks(3, 0..5))]);
+
+        // The headroom is kept free of announced blocks the same way: a prefill worker
+        // that keeps what it computes is about to store there.
+        let config = harness(1, |config| config.pool_headroom_blocks = 3);
+        let mut state = full(&config);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.make_room(&config, P, &mut budget, start + secs(4), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, P, vec![901, 902, 203])]);
+        assert_eq!(state.heard.displaced_blocks, 1);
+    }
+
+    #[test]
+    fn announced_prefixes_never_displace_each_other_or_a_needed_block() {
+        let start = Instant::now();
+        // The prefill pool of ten is full: session 1, announced, four blocks; a request of
+        // session 4 running there, four blocks; and two blocks nobody needs. Session 2 is
+        // announced next, with four blocks in the decode pool.
+        let full = |config: &Config| {
+            let mut state = known(config, 4, 6);
+            state.store(P, &blocks(1, 0..4), POOL, start);
+            state.store(P, &blocks(4, 0..4), POOL, start);
+            state.hop_started("running", &blocks(4, 0..4));
+            state.store(P, &[901, 902], POOL, start + secs(1));
+            state.store(D, &blocks(2, 0..4), POOL, start);
+            for (session, at) in [(1, secs(2)), (2, secs(3))] {
+                let name = format!("s{session}");
+                let words = (name.as_str(), CONTINUES);
+                say(&mut state, config, Booked::Handoff, words, prompt(session, 4), start + at);
+            }
+            state
+        };
+        let config = harness(1, |_| {});
+        let mut state = full(&config);
+        // Room is made for session 2 only from the blocks nobody needs or announced.
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.make_room(&config, P, &mut budget, start + secs(4), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, P, vec![901, 902])]);
+        assert_eq!(state.heard.displaced_blocks, 0);
+        state.remove(P, &[901, 902], POOL);
+        // Its first two blocks go into those slots. For the others nothing more is dropped.
+        actions.clear();
+        state.make_room(&config, P, &mut budget, start + secs(5), &mut actions);
+        state.prefetches(&config, D, &mut budget, start + secs(5), &mut actions);
+        assert_eq!(actions, vec![(Kind::Prefetch, P, vec![200, 201])]);
+        state.store(P, &[200, 201], POOL, start + secs(6));
+        actions.clear();
+        state.make_room(&config, P, &mut budget, start + secs(6), &mut actions);
+        state.prefetches(&config, D, &mut budget, start + secs(6), &mut actions);
+        assert!(actions.is_empty());
+        assert_eq!(state.workers[P].pool, 10);
+
+        // An announced prompt is not sent into the headroom either: it would be dropped
+        // from there again. With three slots to keep free, room is made for the headroom
+        // and for session 2 from the two blocks nobody needs, then the headroom takes one
+        // announced block, and nothing of session 2 is sent while no slot beyond it is free.
+        let config = harness(1, |config| config.pool_headroom_blocks = 3);
+        let mut state = full(&config);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.make_room(&config, P, &mut budget, start + secs(4), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, P, vec![901, 902, 103])]);
+        state.remove(P, &[901, 902, 103], POOL);
+        actions.clear();
+        state.make_room(&config, P, &mut budget, start + secs(5), &mut actions);
+        state.prefetches(&config, D, &mut budget, start + secs(5), &mut actions);
+        assert!(actions.is_empty());
+        assert_eq!(state.room(&config, P), 3);
+    }
+
+    /// One prefill and one decode worker with pools, sending directly. Session 1's turn of
+    /// four blocks was handed off with the word that the session continues. The prefill pool
+    /// holds its first two blocks and the decode pool all four.
+    fn announced_in_both_pools(config: Config) -> Shared {
+        let start = Instant::now();
+        let mut state = known(&config, 2, 6);
+        state.store(P, &blocks(1, 0..2), POOL, start);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        let words = ("s1", CONTINUES);
+        say(&mut state, &config, Booked::Handoff, words, prompt(1, 4), start);
+        Shared {
+            config,
+            state: Mutex::new(state),
+        }
+    }
+
+    #[test]
+    fn a_final_request_ends_its_session_and_its_blocks_are_dropped_from_both_pools() {
+        // No grace here: a block may be dropped the moment its session has ended.
+        let config = harness(1, |config| {
+            config.direct = true;
+            config.drop_grace_ms = 0;
+        });
+        let shared = announced_in_both_pools(config);
+        let config = &shared.config;
+        let last = Some(("s1", FINAL));
+        // The session's last request, six blocks, is booked on the prefill worker. The
+        // session has not ended: the request may fail in its hop and be sent again. What
+        // was announced stays kept, and the rest of it is still sent for.
+        shared.booked(Some("tcp://p:1"), 1, "last", prompt(1, 6), last);
+        {
+            let state = shared.state.lock();
+            assert_eq!(kept(&state, Instant::now()), blocks(1, 0..4));
+            assert_eq!(state.needed().len(), 6);
+            assert_eq!(state.heard.ended_sessions, 0);
+        }
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(sent, vec![(D, vec![(Kind::Prefetch, P, vec![102, 103])])]);
+        shared.state.lock().store(P, &[102, 103], POOL, Instant::now());
+        // Its decode booking ends the hop, and with it the session.
+        shared.booked(Some("tcp://d0:1"), 2, "last", prompt(1, 6), last);
+        assert_eq!(shared.state.lock().heard.ended_sessions, 1);
+        // The prefill pool is told to drop what it holds of the prompt, the tail first. A
+        // block is named in one action at a time, so the decode pool's copies of those
+        // blocks wait for that to be confirmed.
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(
+            sent,
+            vec![(P, vec![(Kind::Invalidate, P, vec![103, 102, 101, 100])])]
+        );
+        // What is being dropped is not named again, and that pool no longer offers it.
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        {
+            let mut state = shared.state.lock();
+            assert!(!state.copyable(P, &100) && state.copyable(D, &100));
+            // The pool's removal events confirm it: the two copied blocks and these four.
+            let gone = removed_event(&[103, 102, 101, 100], Some("CPU"), Some("kvcr"));
+            state.apply(config, P, gone, Instant::now());
+            assert_eq!(state.counters.confirmed_blocks, 6);
+            assert!(state.transfers.is_empty());
+        }
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(
+            sent,
+            vec![(D, vec![(Kind::Invalidate, D, vec![103, 102, 101, 100])])]
+        );
+        {
+            let mut state = shared.state.lock();
+            let gone = removed_event(&[103, 102, 101, 100], Some("CPU"), Some("kvcr"));
+            state.apply(config, D, gone, Instant::now());
+            assert_eq!(state.counters.confirmed_blocks, 10);
+            assert_eq!((state.workers[P].pool, state.workers[D].pool), (0, 0));
+            assert_eq!(state.heard.ended_blocks, 8);
+            // The decode worker deposits the last turn in its pool a moment later.
+            state.store(D, &blocks(1, 0..6), POOL, Instant::now());
+        }
+        // That is dropped too, while the ended prompt is remembered.
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(
+            sent,
+            vec![(D, vec![(Kind::Invalidate, D, vec![105, 104, 103, 102, 101, 100])])]
+        );
+        assert_eq!(shared.state.lock().heard.ended_blocks, 14);
+    }
+
+    #[test]
+    fn a_final_requests_own_prefix_stays_until_its_decode_booking() {
+        let start = Instant::now();
+        let config = harness(1, |_| {});
+        // Session 1's four blocks are in both pools, announced. Its final request is
+        // prefilled on its decode worker with no prefill hop, and reads them after its
+        // only booking.
+        let mut state = known(&config, 2, 6);
+        state.store(P, &blocks(1, 0..4), POOL, start);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        let words = ("s1", CONTINUES);
+        say(&mut state, &config, Booked::Handoff, words, prompt(1, 4), start);
+        let said = say(&mut state, &config, Booked::Decode, ("s1", FINAL), prompt(1, 6), start);
+        assert_eq!(
+            said,
+            Said {
+                ended: Some((1, 6)),
+                ..Said::default()
+            }
+        );
+        // The announcement is released, and the request's own prompt is kept for the
+        // moment it takes the request to read it: neither pool drops it, for an ended
+        // session or for room.
+        assert_eq!((state.heard.replaced, state.heard.ended_sessions), (1, 1));
+        assert_eq!(kept(&state, start + secs(4)), blocks(1, 0..6));
+        for worker in [P, D] {
+            assert!(state.plan_transfers(&config, worker, start + secs(4)).is_empty());
+        }
+        // Then it is dropped from both.
+        let late = start + Duration::from_millis(config.drop_grace_ms);
+        assert!(kept(&state, late).is_empty());
+        assert_eq!(
+            state.plan_transfers(&config, P, late),
+            vec![(Kind::Invalidate, P, vec![103, 102, 101, 100])]
+        );
+        state.remove(P, &blocks(1, 0..4), POOL);
+        assert_eq!(
+            state.plan_transfers(&config, D, late),
+            vec![(Kind::Invalidate, D, vec![103, 102, 101, 100])]
+        );
+
+        // A final request that is waiting for its prefill hop, or in it, keeps its prefix
+        // through the hop: its session ends at its decode booking.
+        let mut state = known(&config, 2, 6);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        say(&mut state, &config, Booked::Handoff, words, prompt(1, 4), start);
+        let chain = state.chain(&config, prompt(1, 6));
+        state.hop_booked("last", &chain, Some(P), None, start + secs(1));
+        let said = say(&mut state, &config, Booked::Prefill, ("s1", FINAL), prompt(1, 6), start + secs(1));
+        assert_eq!(said, Said::default());
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(60), &mut actions);
+        assert!(actions.is_empty());
+        assert!(state.hop_finished("last"));
+        let said = say(&mut state, &config, Booked::Handoff, ("s1", FINAL), prompt(1, 6), start + secs(61));
+        assert_eq!(said.ended, Some((1, 6)));
+        state.drops(&config, D, &mut budget, start + secs(61), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![103, 102, 101, 100])]);
+    }
+
+    #[test]
+    fn a_block_another_live_session_shares_is_not_dropped_when_a_session_ends() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        let mut state = known(&config, 2, 6);
+        // Sessions 1 and 2 share their first two blocks, a common system prompt, and each
+        // goes on with two of its own. The decode pool holds both prompts, and both are
+        // announced.
+        let second = forked(&mut state, 2, 4);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        state.store(D, &[502, 503], POOL, start);
+        say(&mut state, &config, Booked::Handoff, ("s1", CONTINUES), prompt(1, 4), start);
+        say(&mut state, &config, Booked::Handoff, ("s2", CONTINUES), second.clone(), start);
+        assert_eq!(kept(&state, start), vec![100, 101, 102, 103, 502, 503]);
+        // Session 2 ends. The engine's hash of a block covers every token before it, so
+        // the shared blocks are the same blocks in both prompts: they stay for session 1,
+        // and only session 2's own are dropped.
+        let mut longer = second.clone();
+        longer.push(5004);
+        state.children.insert((Some(503), 5004), 504);
+        state.store(D, &[504], POOL, start);
+        let said = say(&mut state, &config, Booked::Handoff, ("s2", FINAL), longer, start + secs(1));
+        assert_eq!(said.ended, Some((1, 5)));
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![504, 503, 502])]);
+        assert_eq!(kept(&state, start + secs(1)), blocks(1, 0..4));
+
+        // A block that a waiting or booked request needs stays as well, whoever it is.
+        let mut state = known(&config, 2, 6);
+        let second = forked(&mut state, 2, 4);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        state.store(D, &[502, 503], POOL, start);
+        state.wait("w", vec![100, 101, 502], start);
+        say(&mut state, &config, Booked::Handoff, ("s2", FINAL), second, start + secs(1));
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![503])]);
+        // Blocks that are not in the ended prompt are not looked at.
+        assert!(state.in_pool(D, &102) && state.in_pool(D, &103));
+
+        // What this does not cover: a session the plugin holds nothing for and has seen no
+        // booking of. Session 1 said nothing and none of its requests was booked since the
+        // plugin started, so the blocks it shares with session 2 go with session 2, and
+        // its next request computes them. One booking of session 1 is enough to keep them:
+        // `a_block_that_two_sessions_have_booked_is_not_dropped_when_one_ends`.
+        let mut state = known(&config, 2, 6);
+        let second = forked(&mut state, 2, 4);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        state.store(D, &[502, 503], POOL, start);
+        say(&mut state, &config, Booked::Handoff, ("s2", FINAL), second, start + secs(1));
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![503, 502, 101, 100])]);
+    }
+
+    #[test]
+    fn a_session_that_sends_again_after_its_end_is_alive_again() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        let mut state = known(&config, 1, 8);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        let said = say(&mut state, &config, Booked::Handoff, ("s1", FINAL), prompt(1, 4), start);
+        assert_eq!(said.ended, Some((1, 4)));
+        // The harness was wrong: the session's next request is booked before anything was
+        // dropped. Nothing of the session is dropped from then on.
+        let said = say(&mut state, &config, Booked::Prefill, ("s1", None), prompt(1, 6), start + secs(1));
+        assert_eq!(said, Said::default());
+        assert!(state.announced.is_empty());
+        assert_eq!(state.heard.revived, 1);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert!(actions.is_empty());
+        // Its decode booking announces it like any other turn.
+        let said = say(&mut state, &config, Booked::Handoff, ("s1", CONTINUES), prompt(1, 6), start + secs(2));
+        assert_eq!(said.announced, Some((6, 6)));
+        assert_eq!(kept(&state, start + secs(2)), blocks(1, 0..6));
+
+        // If its blocks were dropped meanwhile, the request computes them: the plugin
+        // names them in nothing, so the cost is a prefill and never a wrong answer.
+        let mut state = known(&config, 1, 8);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        say(&mut state, &config, Booked::Handoff, ("s1", FINAL), prompt(1, 4), start);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![103, 102, 101, 100])]);
+        state.remove(D, &blocks(1, 0..4), POOL);
+        say(&mut state, &config, Booked::Prefill, ("s1", None), prompt(1, 6), start + secs(2));
+        assert_eq!(fetch(&mut state, &config, P, prompt(1, 6)), None);
+        assert_eq!(state.heard.revived, 1);
+
+        // An earlier turn of the ended session whose decode booking comes after the end is
+        // no sign of life: the ended prompt starts with its prompt and goes on. It announces
+        // nothing, and the session's blocks are dropped as before.
+        let mut state = known(&config, 1, 8);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        say(&mut state, &config, Booked::Handoff, ("s1", FINAL), prompt(1, 6), start);
+        let said = say(&mut state, &config, Booked::Handoff, ("s1", CONTINUES), prompt(1, 4), start + secs(1));
+        assert_eq!(said.covered, Some((4, 4)));
+        assert_eq!((said.announced, state.heard.revived, state.announced.len()), (None, 0, 1));
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert_eq!(
+            actions,
+            vec![(Kind::Invalidate, D, vec![105, 104, 103, 102, 101, 100])]
+        );
+    }
+
+    #[test]
+    fn ended_entries_are_forgotten_after_the_linger() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        let mut state = known(&config, 1, 6);
+        say(&mut state, &config, Booked::Handoff, ("s1", FINAL), prompt(1, 4), start);
+        state.expire(&config, start + ENDED_LINGER - secs(1));
+        assert_eq!(state.announced.len(), 1);
+        // A block of it that reaches a pool within that time is dropped.
+        state.store(D, &[100], POOL, start + secs(100));
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(100), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![100])]);
+        // After it the prompt is forgotten, and a block of it is an ordinary block.
+        state.expire(&config, start + ENDED_LINGER);
+        assert!(state.announced.is_empty());
+        state.store(D, &[101], POOL, start + secs(130));
+        actions.clear();
+        state.drops(&config, D, &mut budget, start + secs(130), &mut actions);
+        assert!(actions.is_empty());
+        // That time is not `announce_ttl_ms`: an ended prompt is forgotten after it also
+        // when announcements are kept longer or not at all.
+        let alone = harness(1, |config| config.announce_ttl_ms = 0);
+        let mut state = known(&alone, 1, 6);
+        say(&mut state, &alone, Booked::Handoff, ("s1", FINAL), prompt(1, 4), start);
+        state.expire(&alone, start + secs(1));
+        assert_eq!(state.announced.len(), 1);
+        state.expire(&alone, start + ENDED_LINGER);
+        assert!(state.announced.is_empty());
+        assert_eq!(state.heard.expired, 0);
+    }
+
+    #[test]
+    fn the_harness_parameters_are_off_unless_asked_for_and_are_checked() {
+        let config: Config = serde_json::from_value(parameters(1, 10)).unwrap();
+        assert_eq!(config.announce_ttl_ms, 0);
+        assert!(!config.session_end && !config.announce_one_copy);
+        assert_eq!(config.drop_grace_ms, 5_000);
+        // The grace is a whole number of milliseconds, and 0 is none.
+        assert!(check(|v| v["drop_grace_ms"] = 0.into()).is_ok());
+        assert!(check(|v| v["drop_grace_ms"] = true.into()).is_err());
+        // The drops take at most half of a round's actions, so a round needs two.
+        for name in ["session_end", "announce_one_copy"] {
+            assert_eq!(
+                check(|v| {
+                    v[name] = true.into();
+                    v["announce_ttl_ms"] = 300_000.into();
+                    v["prefetch"] = true.into();
+                    v["local_prefill_tokens"] = 2048.into();
+                    v["max_actions_per_booking"] = 1.into();
+                }),
+                Err(
+                    "session_end and announce_one_copy need max_actions_per_booking of at least 2"
+                        .to_string()
+                )
+            );
+        }
+        let prefetch = |v: &mut serde_json::Value| {
+            v["prefetch"] = true.into();
+            v["local_prefill_tokens"] = 2048.into();
+        };
+        // An announced prompt is read by `prefetch` or by the headroom.
+        assert_eq!(
+            check(|v| v["announce_ttl_ms"] = 300_000.into()),
+            Err("announce_ttl_ms needs prefetch or pool_headroom_blocks".to_string())
+        );
+        assert!(
+            check(|v| {
+                v["announce_ttl_ms"] = 300_000.into();
+                v["pool_headroom_blocks"] = 128.into();
+            })
+            .is_ok()
+        );
+        assert!(
+            check(|v| {
+                v["announce_ttl_ms"] = 300_000.into();
+                prefetch(v);
+            })
+            .is_ok()
+        );
+        // 0 is off, and only a whole number of milliseconds is taken.
+        assert!(check(|v| v["announce_ttl_ms"] = 0.into()).is_ok());
+        assert!(check(|v| v["announce_ttl_ms"] = true.into()).is_err());
+        assert!(check(|v| v["announce_ttl_ms"] = (-1).into()).is_err());
+        assert!(check(|v| v["announce_ttl_ms"] = 1.5.into()).is_err());
+        // An ended session's blocks are dropped from pools.
+        assert!(check(|v| v["session_end"] = true.into()).is_ok());
+        assert!(check(|v| v["session_end"] = 1.into()).is_err());
+        let no_pool = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = parameters(1, 0);
+            edit(&mut value);
+            let config: Config = serde_json::from_value(value).unwrap();
+            config.validate()
+        };
+        assert!(no_pool(&|_| {}).is_ok());
+        assert_eq!(
+            no_pool(&|v| v["session_end"] = true.into()),
+            Err("session_end needs a pool (pool_blocks) on a worker".to_string())
+        );
+        // One copy is one of an announced prompt, in a prefill pool, dropped from a decode
+        // pool.
+        assert_eq!(
+            check(|v| v["announce_one_copy"] = true.into()),
+            Err("announce_one_copy needs announce_ttl_ms".to_string())
+        );
+        assert!(
+            check(|v| {
+                v["announce_one_copy"] = true.into();
+                v["announce_ttl_ms"] = 300_000.into();
+                prefetch(v);
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            check(|v| {
+                v["announce_one_copy"] = true.into();
+                v["announce_ttl_ms"] = 300_000.into();
+                v["pool_headroom_blocks"] = 128.into();
+                v["workers"][1]["pool_blocks"] = 0.into();
+            }),
+            Err(
+                "announce_one_copy needs a pool on the prefill worker and on a decode worker"
+                    .to_string()
+            )
+        );
+        assert!(check(|v| v["announce_one_copy"] = 1.into()).is_err());
+        assert!(check(|v| v["announce_ttl"] = 300_000.into()).is_err());
+        // Parameter strings as a launcher passes them, on top of its own: move on request
+        // with the two parameters, with the third, each alone, and the reserve layout.
+        let land = concat!(
+            r#"{"insure":true,"prefetch":true,"prefetch_moves":true,"pool_headroom_blocks":128,"#,
+            r#""waiting_ttl_ms":600000,"max_actions_per_booking":8,"max_inflight_blocks":1024,"#,
+            r#""direct":true,"prefetch_over_gpu":true,"prefetch_booked":true,"#,
+            r#""prefetch_queue_order":true,"release_promoted":true"#,
+        );
+        let reserve = concat!(
+            r#"{"insure":true,"spill":true,"spill_whole_prompts":true,"high_watermark":0.9,"#,
+            r#""low_watermark":0.8,"min_idle_ms":2000,"max_actions_per_booking":8,"#,
+            r#""max_inflight_blocks":1024,"direct":true,"session_end":true}"#,
+        );
+        let arms = [
+            (format!(r#"{land},"announce_ttl_ms":300000,"session_end":true}}"#), (300_000, true, false)),
+            (
+                format!(r#"{land},"announce_ttl_ms":300000,"session_end":true,"announce_one_copy":true}}"#),
+                (300_000, true, true),
+            ),
+            (format!(r#"{land},"announce_ttl_ms":300000}}"#), (300_000, false, false)),
+            (format!(r#"{land},"session_end":true}}"#), (0, true, false)),
+            (reserve.to_string(), (0, true, false)),
+        ];
+        for (arm, expected) in arms {
+            let mut value = parameters(1, 2831);
+            value["workers"][0]["pool_blocks"] = 2696.into();
+            value["local_prefill_tokens"] = 4332.into();
+            let arm: serde_json::Value = serde_json::from_str(&arm).unwrap();
+            for (key, setting) in arm.as_object().unwrap() {
+                value[key.as_str()] = setting.clone();
+            }
+            let config: Config = serde_json::from_value(value).unwrap();
+            config.validate().unwrap();
+            assert_eq!(
+                (config.announce_ttl_ms, config.session_end, config.announce_one_copy),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn with_direct_a_round_sends_a_decode_worker_its_invalidations() {
+        // Session 1's four blocks are in the decode pool only. The session ends with a
+        // turn that is handed off, or with `hop` false with one prefilled on its decode
+        // worker.
+        let ended = |hop: bool| {
+            // After a hop, with no grace: the blocks may go in the round that follows.
+            let config = harness(1, |config| {
+                config.direct = true;
+                config.drop_grace_ms = if hop { 0 } else { 5_000 };
+            });
+            let mut state = known(&config, 1, 6);
+            state.store(D, &blocks(1, 0..4), POOL, Instant::now());
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            let last = Some(("s1", FINAL));
+            if hop {
+                shared.booked(Some("tcp://p:1"), 1, "last", prompt(1, 4), last);
+            }
+            shared.booked(Some("tcp://d0:1"), 2, "last", prompt(1, 4), last);
+            shared
+        };
+        let shared = ended(true);
+        let mut envelopes = Vec::new();
+        let sent = shared.round(7, &mut |worker, envelope| {
+            envelopes.push((worker, envelope.to_vec()));
+            true
+        });
+        // A decode worker's pool has not been told to drop a block before. Its envelope is
+        // the one a prefill worker gets: `kv.invalidate`, the blocks, and no destination.
+        let dropped: Transfers = vec![(Kind::Invalidate, D, vec![103, 102, 101, 100])];
+        assert_eq!(sent, vec![(D, dropped.clone())]);
+        let expected = envelope(&shared.config, "kvcr-peer-fetch-7-1", &dropped);
+        assert_eq!(envelopes, vec![(D, expected.clone())]);
+        let text = String::from_utf8_lossy(&expected);
+        assert!(text.contains("kv.invalidate") && text.contains("block_hashes"));
+        assert!(!text.contains("destination_control_endpoint") && !text.contains("tcp://"));
+        {
+            let state = shared.state.lock();
+            assert_eq!(state.counters.direct_frames, 1);
+            assert_eq!(state.counters.invalidated_blocks, 4);
+            assert!(state.transfers.values().all(|t| t.kind == Kind::Invalidate && t.from == D));
+        }
+
+        // A turn booked with no prefill hop reads its prefix after the booking: its prompt
+        // is dropped a moment later, not in the round that follows.
+        let shared = ended(false);
+        assert!(shared.round(7, &mut |_, _| true).is_empty());
+        age(&mut shared.state.lock(), secs(5));
+        // A decode worker whose socket refuses the envelope is planned for again.
+        assert!(shared.round(7, &mut |_, _| false).is_empty());
+        {
+            let state = shared.state.lock();
+            assert_eq!(state.counters.refused_sends, 1);
+            assert!(state.transfers.is_empty() && state.copyable(D, &100));
+            assert_eq!(state.counters.invalidated_blocks, 0);
+        }
+        assert_eq!(shared.round(7, &mut |_, _| true), vec![(D, dropped)]);
+    }
+
+    #[test]
+    fn at_most_max_announced_entries_are_kept() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        let mut state = known(&config, 1, 2);
+        // An ended prompt, then announcements up to the bound. Every session has its own
+        // prompt of one block.
+        say(&mut state, &config, Booked::Handoff, ("gone", FINAL), vec![60_000], start);
+        let announce = |state: &mut State, session: usize| {
+            let name = format!("s{session}");
+            let prompt = vec![70_000 + session as u64];
+            say(state, &config, Booked::Decode, (name.as_str(), CONTINUES), prompt, start);
+        };
+        for session in 0..MAX_ANNOUNCED - 1 {
+            announce(&mut state, session);
+        }
+        assert_eq!((state.announced.len(), state.heard.forgotten), (MAX_ANNOUNCED, 0));
+        // One more: the ended prompt is forgotten, not an announcement. Its blocks are
+        // then left to KVCR's own eviction.
+        announce(&mut state, MAX_ANNOUNCED);
+        assert_eq!((state.announced.len(), state.heard.forgotten), (MAX_ANNOUNCED, 1));
+        assert!(state.announced.iter().all(|entry| entry.live()));
+        assert_eq!(state.announced[0].session, "s0");
+        // With no ended prompt left, the oldest announcement goes. Each one is counted.
+        for session in MAX_ANNOUNCED + 1..MAX_ANNOUNCED + 5 {
+            announce(&mut state, session);
+        }
+        assert_eq!(state.announced.len(), MAX_ANNOUNCED);
+        assert_eq!(state.announced[0].session, "s4");
+        assert_eq!(state.heard.forgotten, 5);
+        assert_eq!(state.heard.announced, MAX_ANNOUNCED as u64 + 4);
+        let line = state.sessions(&config, start).unwrap();
+        assert!(line.contains(" forgotten 5 "), "{line}");
+    }
+
+    #[test]
+    fn with_announce_one_copy_a_decode_pool_drops_what_a_prefill_pool_holds() {
+        let start = Instant::now();
+        // A round may name two actions of two blocks. Session 1's four blocks are
+        // announced first: the prefill pool holds the first two and the decode pool all
+        // four, since a turn's deposit is the whole context again. Session 2's four blocks
+        // are announced after it, and both pools hold them. Session 3 said nothing.
+        let both = |config: &Config| {
+            let mut state = known(config, 3, 6);
+            state.store(P, &blocks(1, 0..2), POOL, start);
+            state.store(D, &blocks(1, 0..4), POOL, start);
+            state.store(P, &blocks(2, 0..4), POOL, start);
+            state.store(D, &blocks(2, 0..4), POOL, start);
+            state.store(D, &blocks(3, 0..2), POOL, start);
+            say(&mut state, config, Booked::Handoff, ("s1", CONTINUES), prompt(1, 4), start);
+            say(&mut state, config, Booked::Handoff, ("s2", CONTINUES), prompt(2, 4), start);
+            state
+        };
+        let small = |config: &mut Config| {
+            config.max_actions_per_booking = 2;
+            config.max_blocks_per_action = 2;
+        };
+        let config = harness(1, |config| {
+            small(config);
+            config.announce_one_copy = true;
+        });
+        let mut state = both(&config);
+        // The decode pool gives up its second copies of session 1's blocks and sends the
+        // prefill pool the rest of that prompt. Session 2's stay in both pools: its
+        // announcement is the newest, so it is what the prefill pool would give up first
+        // for a request that is here, and its blocks would then be in no pool.
+        assert_eq!(
+            state.plan_transfers(&config, D, start + secs(1)),
+            vec![
+                (Kind::Invalidate, D, vec![100, 101]),
+                (Kind::Prefetch, P, vec![102, 103]),
+            ]
+        );
+        assert_eq!((state.heard.copy_blocks, state.heard.ended_blocks), (2, 0));
+        // The prefill pool keeps its copy, and what is on its way is not named again.
+        assert!(state.plan_transfers(&config, P, start + secs(1)).is_empty());
+        assert!(state.plan_transfers(&config, D, start + secs(1)).is_empty());
+        // Without the parameter the second copies stay until KVCR evicts them.
+        let plain = harness(1, |config| small(config));
+        let mut state = both(&plain);
+        assert_eq!(
+            state.plan_transfers(&plain, D, start + secs(1)),
+            vec![(Kind::Prefetch, P, vec![102, 103])]
+        );
+        // When session 1's own request is in its prefill hop, session 1's prompt is the
+        // first to give way, and session 2's second copies go.
+        let mut state = both(&config);
+        say(&mut state, &config, Booked::Prefill, ("s1", CONTINUES), prompt(1, 6), start);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert_eq!(
+            actions,
+            vec![
+                (Kind::Invalidate, D, vec![200, 201]),
+                (Kind::Invalidate, D, vec![202, 203]),
+            ]
+        );
+        // A single announced prompt is the first in line and keeps both copies.
+        let mut state = both(&config);
+        state.announced.pop();
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert!(actions.is_empty());
+        // A copy on the prefill worker's GPU or in its host tier is none: those are pushed
+        // out by the requests that run. Nor is a block that is leaving the prefill pool.
+        let mut state = both(&config);
+        state.remove(P, &blocks(1, 0..2), POOL);
+        state.store(P, &blocks(1, 0..2), GPU | HOST, start);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert!(actions.is_empty());
+        let mut state = both(&config);
+        state.send(&config, (Kind::Invalidate, P, P), vec![100], &mut budget, start, &mut actions);
+        actions.clear();
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![101])]);
+        // What a waiting or booked request needs keeps both copies, as before, and a
+        // prompt nobody announced is not looked at.
+        let mut state = both(&config);
+        state.store(P, &blocks(3, 0..2), POOL, start);
+        state.wait("w", vec![100], start);
+        actions.clear();
+        state.drops(&config, D, &mut budget, start + secs(1), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![101])]);
+        // A block that a booking covered within `drop_grace_ms` keeps its second copy too:
+        // a turn booked on its decode worker with no prefill hop reads its own pool.
+        let mut state = both(&config);
+        let chain = state.chain(&config, prompt(1, 1));
+        state.touch_for(&chain, owner(Some("s1")), start);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start + secs(4), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![101])]);
+        actions.clear();
+        state.drops(&config, D, &mut budget, start + secs(5), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![100])]);
+    }
+
+    #[test]
+    fn harness_drops_take_at_most_half_of_what_may_be_in_flight() {
+        let start = Instant::now();
+        let mut config = harness(1, |_| {});
+        config.max_inflight_blocks = 6;
+        let mut state = known(&config, 1, 8);
+        state.store(D, &blocks(1, 0..8), POOL, start);
+        say(&mut state, &config, Booked::Handoff, ("s1", FINAL), prompt(1, 8), start);
+        // Eight blocks to drop. A decode pool's drops are confirmed only with its engine's
+        // next step, and until then they must not take up what moves need.
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start, &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![107, 106, 105])]);
+        state.drops(&config, D, &mut budget, start, &mut actions);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(state.allowance(&config, 4), 3);
+        // Each confirmed block lets the next one go.
+        state.remove(D, &[107, 106], POOL);
+        actions.clear();
+        state.drops(&config, D, &mut budget, start, &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![104, 103])]);
+    }
+
+    #[test]
+    fn with_one_of_the_two_parameters_the_other_word_is_not_listened_to() {
+        let start = Instant::now();
+        // Announcements alone: a final request releases what was announced, as any request
+        // that continues it does, and ends nothing.
+        let announce = harness(1, |config| config.session_end = false);
+        let mut state = known(&announce, 1, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        say(&mut state, &announce, Booked::Handoff, ("s1", CONTINUES), prompt(1, 4), start);
+        let said = say(&mut state, &announce, Booked::Handoff, ("s1", FINAL), prompt(1, 6), start);
+        assert_eq!(said, Said::default());
+        assert!(state.announced.is_empty());
+        assert_eq!((state.heard.replaced, state.heard.ended_sessions), (1, 0));
+        assert!(state.plan_transfers(&announce, D, start + secs(1)).is_empty());
+        // Session ends alone: nothing is announced or sent for, and an ended prompt is
+        // dropped.
+        let end = harness(1, |config| config.announce_ttl_ms = 0);
+        let mut state = known(&end, 1, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        let said = say(&mut state, &end, Booked::Handoff, ("s1", CONTINUES), prompt(1, 4), start);
+        assert_eq!(said, Said::default());
+        assert!(state.plan_transfers(&end, D, start + secs(1)).is_empty());
+        let said = say(&mut state, &end, Booked::Handoff, ("s1", FINAL), prompt(1, 6), start);
+        assert_eq!(said.ended, Some((1, 6)));
+        assert_eq!(
+            state.plan_transfers(&end, D, start + secs(1)),
+            vec![(Kind::Invalidate, D, vec![105, 104, 103, 102, 101, 100])]
+        );
+        // It needs no `prefetch` and no headroom, only a pool: the reserve layout.
+        let mut value = parameters(1, 10);
+        value["session_end"] = true.into();
+        let reserve: Config = serde_json::from_value(value).unwrap();
+        reserve.validate().unwrap();
+        let mut state = known(&reserve, 1, 6);
+        state.store(P, &blocks(1, 0..4), POOL, start);
+        say(&mut state, &reserve, Booked::Handoff, ("s1", FINAL), prompt(1, 4), start);
+        assert_eq!(
+            state.plan_transfers(&reserve, P, start + secs(1)),
+            vec![(Kind::Invalidate, P, vec![103, 102, 101, 100])]
+        );
+    }
+
+    #[test]
+    fn what_a_harness_says_reaches_the_plugin_at_a_booking_and_wakes_the_direct_sender() {
+        let start = Instant::now();
+        let config = harness(1, |config| config.direct = true);
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        // The sender, here this thread.
+        state.sender = Some(std::thread::current());
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        // A turn prefilled on its decode worker says that its session continues. The
+        // sender is woken, and its round sends for the prompt.
+        let session = Some(("s1", CONTINUES));
+        shared.booked(Some("tcp://d0:1"), 2, "turn", prompt(1, 4), session);
+        std::thread::park_timeout(secs(10));
+        assert!(start.elapsed() < secs(5));
+        {
+            let state = shared.state.lock();
+            assert_eq!(state.announced.len(), 1);
+            assert_eq!(state.announced[0].session, "s1");
+            let line = state.sessions(&shared.config, Instant::now()).unwrap();
+            assert_eq!(
+                line,
+                "live 1 kept_blocks 4 kept_in_prefill_pools 0 kept_in_decode_pools 4 \
+                 kept_in_no_pool 0 ended 0 | announced 1 replaced 0 rewritten 0 expired 0 \
+                 forgotten 0 sent_blocks 0 displaced_blocks 0 displaced_last_copies 0 \
+                 ended_sessions 0 revived 0 ended_blocks 0 copy_blocks 0"
+            );
+        }
+        assert_eq!(
+            shared.round(1, &mut |_, _| true),
+            vec![(D, vec![(Kind::Prefetch, P, blocks(1, 0..4))])]
+        );
+        assert_eq!(shared.state.lock().heard.sent_blocks, 4);
+        // A booking on a worker the plugin does not know, one without a session and one
+        // with a session that says nothing change nothing.
+        shared.booked(Some("tcp://x:1"), 9, "stray", prompt(1, 6), Some(("s1", FINAL)));
+        shared.booked(Some("tcp://d0:1"), 2, "other", vec![1, 2, 3], None);
+        shared.booked(Some("tcp://d0:1"), 2, "other", vec![1, 2, 3], Some(("s9", None)));
+        assert_eq!(shared.state.lock().announced.len(), 1);
+        // The final request of the session wakes the sender too.
+        shared.booked(Some("tcp://d0:1"), 2, "last", prompt(1, 6), Some(("s1", FINAL)));
+        let woken = Instant::now();
+        std::thread::park_timeout(secs(10));
+        assert!(woken.elapsed() < secs(5));
+        let state = shared.state.lock();
+        assert_eq!((state.heard.replaced, state.heard.ended_sessions), (1, 1));
+        assert!(state.announced.iter().all(|entry| !entry.live()));
+    }
+
+    // Tests added after a code review of the session parameters: one for each finding that
+    // no test above shows.
+
+    #[test]
+    fn a_block_a_booking_has_just_covered_is_not_dropped_for_an_ended_session() {
+        // Session 2 shares its first two blocks with session 1 and goes its own way. The
+        // prefill pool holds both prompts. Session 1's final request was handed off, so its
+        // prompt has ended. Then a request of session 2, which says nothing, is booked on
+        // its decode worker with no prefill hop: it is told to fetch its prefix from the
+        // prefill pool, and reads it after the booking.
+        let run = |grace: u64| {
+            let config = harness(1, |config| {
+                config.direct = true;
+                config.drop_grace_ms = grace;
+            });
+            let start = Instant::now();
+            let mut state = known(&config, 2, 6);
+            let second = forked(&mut state, 2, 4);
+            state.store(P, &blocks(1, 0..4), POOL, start);
+            state.store(P, &[502, 503], POOL, start);
+            say(&mut state, &config, Booked::Handoff, ("s1", FINAL), prompt(1, 4), start);
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            let actions = shared.booked(Some("tcp://d0:1"), 2, "x", second, Some(("s2", None)));
+            assert_eq!(fetched(&actions), vec![100, 101, 502, 503]);
+            let sent = shared.round(5, &mut |_, _| true);
+            (shared, told(&sent, P, Kind::Invalidate))
+        };
+        // The round that follows drops what the request does not read, and not the two
+        // blocks of the ended prompt that its fetch names.
+        let (shared, dropped) = run(5_000);
+        assert_eq!(dropped, vec![103, 102]);
+        // They go when the grace is over: session 2 said nothing, and only its own
+        // booking has covered them.
+        age(&mut shared.state.lock(), secs(5));
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(told(&sent, P, Kind::Invalidate), vec![101, 100]);
+        // With no grace all four go in the round after the booking, and the request
+        // computes its whole prompt.
+        assert_eq!(run(0).1, vec![103, 102, 101, 100]);
+
+        // The same for an earlier turn of the ended session that is booked after the
+        // final one. The replay client can send the two in that order.
+        let config = harness(1, |config| config.direct = true);
+        let start = Instant::now();
+        let mut state = known(&config, 1, 8);
+        state.store(P, &blocks(1, 0..6), POOL, start);
+        say(&mut state, &config, Booked::Handoff, ("s1", FINAL), prompt(1, 6), start);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let early = Some(("s1", CONTINUES));
+        let actions = shared.booked(Some("tcp://d0:1"), 2, "early", prompt(1, 4), early);
+        assert_eq!(fetched(&actions), blocks(1, 0..4));
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(told(&sent, P, Kind::Invalidate), vec![105, 104]);
+        age(&mut shared.state.lock(), secs(5));
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(told(&sent, P, Kind::Invalidate), vec![103, 102, 101, 100]);
+        let state = shared.state.lock();
+        assert_eq!((state.heard.revived, state.heard.announced), (0, 0));
+    }
+
+    #[test]
+    fn an_announced_prompt_is_copied_also_where_a_requests_prefix_is_moved() {
+        let start = Instant::now();
+        // The decode pool holds three blocks of sessions 1 and 2. Session 1's turn was
+        // handed off with the word that the session continues, and session 2's request is
+        // waiting for its prefill hop. Prefixes are sent with `kv.move`.
+        let config = harness(1, |config| config.prefetch_moves = true);
+        let mut state = known(&config, 2, 6);
+        state.store(D, &blocks(1, 0..3), POOL, start);
+        state.store(D, &blocks(2, 0..3), POOL, start);
+        say(&mut state, &config, Booked::Handoff, ("s1", CONTINUES), prompt(1, 3), start);
+        let waiting = prompt(2, 6);
+        state.credit(&config, &query("w", 5, &waiting, 0), start + secs(1));
+        assert_eq!(state.waiting.len(), 1);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.prefetches(&config, D, &mut budget, start + secs(1), &mut actions);
+        // The request's prefix is moved: the request is known to run on the prefill
+        // worker. The announced prompt is copied, in an action of its own.
+        assert_eq!(
+            actions,
+            vec![
+                (Kind::Move, P, blocks(2, 0..3)),
+                (Kind::Prefetch, P, blocks(1, 0..3)),
+            ]
+        );
+        assert_eq!(state.heard.sent_blocks, 3);
+        // The decode pool no longer serves a block that is being moved out of it. It
+        // serves one that is being copied.
+        assert!(!state.copyable(D, &200) && state.copyable(D, &100));
+
+        // So a turn booked on its decode worker with no prefill hop, which gets no fetch
+        // because its own pool holds its prefix, still finds the prefix there after the
+        // round that follows its announcement. And the next turn, booked the same way,
+        // reads its own pool again and fetches nothing back.
+        let run = |announce_ttl_ms: u64| {
+            let config = harness(1, |config| {
+                config.direct = true;
+                config.prefetch_moves = true;
+                config.announce_ttl_ms = announce_ttl_ms;
+            });
+            let mut state = known(&config, 1, 8);
+            state.store(D, &blocks(1, 0..4), POOL, start);
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            let words = Some(("s1", CONTINUES));
+            let first = shared.booked(Some("tcp://d0:1"), 2, "n", prompt(1, 4), words);
+            let sent = shared.round(5, &mut |_, _| true);
+            let served = {
+                let mut state = shared.state.lock();
+                let served = blocks(1, 0..4).iter().all(|hash| state.copyable(D, hash));
+                // The copy lands in the prefill pool.
+                state.store(P, &told(&sent, D, Kind::Prefetch), POOL, Instant::now());
+                served
+            };
+            let next = shared.booked(Some("tcp://d0:1"), 2, "n1", prompt(1, 5), words);
+            (fetched(&first), sent, served, fetched(&next))
+        };
+        let copy: Transfers = vec![(Kind::Prefetch, P, blocks(1, 0..4))];
+        assert_eq!(run(300_000), (vec![], vec![(D, copy)], true, vec![]));
+        assert_eq!(run(0), (vec![], vec![], true, vec![]));
+    }
+
+    #[test]
+    fn a_block_that_two_sessions_have_booked_is_not_dropped_when_one_ends() {
+        // Two prompts with the same first two blocks, a system prompt, in the decode
+        // pool. A request with the first prompt is booked, or with `first` none is. Then
+        // session 2's final request with the second prompt is booked, and a round
+        // follows. No grace, so that what is to be dropped is dropped in that round.
+        let ended = |first: Option<Option<(&str, Option<bool>)>>| {
+            let config = harness(1, |config| {
+                config.direct = true;
+                config.drop_grace_ms = 0;
+            });
+            let start = Instant::now();
+            let mut state = known(&config, 2, 6);
+            let second = forked(&mut state, 2, 4);
+            state.store(D, &blocks(1, 0..4), POOL, start);
+            state.store(D, &[502, 503], POOL, start);
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            if let Some(session) = first {
+                shared.booked(Some("tcp://d0:1"), 2, "a", prompt(1, 4), session);
+            }
+            shared.booked(Some("tcp://d0:1"), 2, "b", second, Some(("s2", FINAL)));
+            let sent = shared.round(5, &mut |_, _| true);
+            let shared_blocks = {
+                let state = shared.state.lock();
+                let marked = |hash: &u64| state.meta.get(hash).is_some_and(|meta| meta.shared);
+                [100, 101, 102, 103, 502, 503].iter().filter(|hash| marked(hash)).count()
+            };
+            (told(&sent, D, Kind::Invalidate), shared_blocks)
+        };
+        // Session 1 says nothing, so nothing is announced for it. That one of its
+        // requests was booked is enough: the two blocks stay, and only session 2's own go.
+        assert_eq!(ended(Some(Some(("s1", None)))), (vec![503, 502], 2));
+        // So is the booking of a request that has no session at all.
+        assert_eq!(ended(Some(None)), (vec![503, 502], 2));
+        // An earlier request of the ended session itself is no second session.
+        assert_eq!(ended(Some(Some(("s2", None)))), (vec![503, 502, 101, 100], 0));
+        // And blocks that no other booking has covered go, whoever put them there.
+        assert_eq!(ended(None), (vec![503, 502, 101, 100], 0));
+    }
+
+    /// This is a limit, not a fix: the plugin is for clients that trust each other.
+    #[test]
+    fn the_plugin_trusts_the_session_id_and_the_word_of_any_request() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        let mut state = known(&config, 2, 6);
+        state.store(P, &blocks(1, 0..4), POOL, start);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        say(&mut state, &config, Booked::Handoff, ("s1", CONTINUES), prompt(1, 4), start);
+        assert_eq!(kept(&state, start), blocks(1, 0..4));
+        // One block of an unrelated prompt, sent with the ID "s1" and `true`, ends
+        // session 1: its announced prompt stops being kept and the pools drop it. The
+        // session computes its prompt again at its next request, which revives it.
+        let said = say(&mut state, &config, Booked::Decode, ("s1", FINAL), prompt(2, 1), start + secs(1));
+        assert_eq!(said.ended, Some((2, 5)));
+        assert_eq!(kept(&state, start + secs(1)), vec![200]);
+        assert_eq!(
+            state.plan_transfers(&config, P, start + secs(1)),
+            vec![(Kind::Invalidate, P, vec![103, 102, 101, 100])]
+        );
+        let said = say(&mut state, &config, Booked::Prefill, ("s1", CONTINUES), prompt(1, 6), start + secs(2));
+        assert_eq!((said, state.heard.revived), (Said::default(), 1));
+        assert!(state.announced.is_empty());
+    }
+
+    #[test]
+    fn a_displaced_announced_block_is_still_in_the_decode_pool() {
+        let start = Instant::now();
+        // Session 1's four blocks are announced and copied into the prefill pool, where a
+        // running request takes the other six slots. Then session 2's request starts
+        // waiting with three blocks in the decode pool, and three announced blocks give
+        // way. With `evicted` the decode pool has dropped the last one by itself meanwhile.
+        let displaced = |evicted: bool| {
+            let config = harness(1, |config| config.prefetch_moves = true);
+            let mut state = known(&config, 3, 8);
+            state.store(D, &blocks(1, 0..4), POOL, start);
+            say(&mut state, &config, Booked::Handoff, ("s1", CONTINUES), prompt(1, 4), start);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.prefetches(&config, D, &mut budget, start, &mut actions);
+            assert_eq!(actions, vec![(Kind::Prefetch, P, blocks(1, 0..4))]);
+            state.store(P, &blocks(1, 0..4), POOL, start + secs(1));
+            if evicted {
+                state.remove(D, &[103], POOL);
+            }
+            state.store(P, &[901, 902, 903, 904, 905, 906], POOL, start + secs(1));
+            state.hop_started("running", &[901, 902, 903, 904, 905, 906]);
+            state.store(D, &blocks(2, 0..3), POOL, start + secs(2));
+            let waiting = prompt(2, 8);
+            state.credit(&config, &query("c", 5, &waiting, 0), start + secs(2));
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.make_room(&config, P, &mut budget, start + secs(2), &mut actions);
+            assert_eq!(actions, vec![(Kind::Invalidate, P, vec![103, 102, 101])]);
+            state.remove(P, &[103, 102, 101], POOL);
+            let in_decode_pool = [101, 102, 103].iter().filter(|hash| state.in_pool(D, hash)).count();
+            let line = state.sessions(&config, start + secs(3)).unwrap();
+            let in_no_pool = line.split(" kept_in_no_pool ").nth(1).unwrap();
+            let in_no_pool: usize = in_no_pool.split(' ').next().unwrap().parse().unwrap();
+            (
+                (state.heard.displaced_blocks, state.heard.displaced_last_copies),
+                in_decode_pool,
+                in_no_pool,
+            )
+        };
+        // The decode pool still has them: a turn prefilled there reads them, and they
+        // can be sent again when the prefill pool has room.
+        assert_eq!(displaced(false), ((3, 0), 3, 0));
+        // What the decode pool has evicted meanwhile is counted as a last copy, and as a
+        // kept block in no pool.
+        assert_eq!(displaced(true), ((3, 1), 2, 1));
+    }
+
+    #[test]
+    fn a_turn_that_rewrites_its_history_takes_the_place_of_its_announcement() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        let mut state = known(&config, 1, 8);
+        let first = prompt(1, 4);
+        // The second turn keeps the first two blocks of the first and goes on differently,
+        // the third keeps only the first block.
+        let second = forked(&mut state, 2, 5);
+        let mut third = prompt(1, 1);
+        let mut parent = Some(100);
+        for i in 1..4 {
+            state.children.insert((parent, 7000 + i), 700 + i);
+            parent = Some(700 + i);
+            third.push(7000 + i);
+        }
+        let words = ("s1", CONTINUES);
+        say(&mut state, &config, Booked::Handoff, words, first, start);
+        // A request of another session with the same first blocks, a common system
+        // prompt, is a conversation of its own.
+        say(&mut state, &config, Booked::Handoff, ("s2", CONTINUES), second.clone(), start);
+        assert_eq!((state.announced.len(), state.heard.rewritten), (2, 0));
+        // One of the session that says nothing is a one-off call and leaves it alone.
+        say(&mut state, &config, Booked::Handoff, ("s1", None), second.clone(), start);
+        assert_eq!((state.announced.len(), state.heard.rewritten), (2, 0));
+        // One that says the session continues is the session's history from now on: its
+        // prompt is announced in the place of the older one, whose first blocks it has.
+        say(&mut state, &config, Booked::Handoff, words, second, start + secs(1));
+        assert_eq!(
+            (state.announced.len(), state.heard.rewritten, state.heard.replaced),
+            (2, 1, 0)
+        );
+        say(&mut state, &config, Booked::Handoff, words, third, start + secs(2));
+        assert_eq!(
+            (state.announced.len(), state.heard.rewritten, state.heard.replaced),
+            (2, 2, 0)
+        );
+        let mine: Vec<&Announced> = state.announced.iter().filter(|e| e.session == "s1").collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].chain, vec![100, 701, 702, 703]);
+        assert_eq!(
+            kept(&state, start + secs(2)),
+            vec![100, 101, 502, 503, 504, 701, 702, 703]
+        );
+        // Nothing of session 1 is left to run out later.
+        state.expire(&config, start + secs(301));
+        assert_eq!((state.announced.len(), state.heard.expired), (1, 1));
+        assert_eq!(state.announced[0].session, "s1");
+    }
+
+    #[test]
+    fn harness_drops_take_at_most_half_of_the_actions_of_a_round() {
+        let start = Instant::now();
+        // A round may name two actions of two blocks. The decode pool holds four blocks
+        // of session 1, which has ended, and four of session 2, whose request is waiting
+        // for its prefill hop.
+        let plan = |session_end: bool| {
+            let config = harness(1, |config| {
+                config.session_end = session_end;
+                config.max_actions_per_booking = 2;
+                config.max_blocks_per_action = 2;
+            });
+            let mut state = known(&config, 2, 6);
+            state.store(D, &blocks(1, 0..4), POOL, start);
+            state.store(D, &blocks(2, 0..4), POOL, start);
+            say(&mut state, &config, Booked::Handoff, ("s1", FINAL), prompt(1, 4), start);
+            let waiting = prompt(2, 6);
+            state.credit(&config, &query("w", 5, &waiting, 0), start + secs(1));
+            assert_eq!(state.waiting.len(), 1);
+            state.plan_transfers(&config, D, start + secs(1))
+        };
+        // One action drops ended blocks, and the other sends for the waiting prefix.
+        assert_eq!(
+            plan(true),
+            vec![
+                (Kind::Invalidate, D, vec![103, 102]),
+                (Kind::Prefetch, P, vec![200, 201]),
+            ]
+        );
+        assert_eq!(
+            plan(false),
+            vec![
+                (Kind::Prefetch, P, vec![200, 201]),
+                (Kind::Prefetch, P, vec![202, 203]),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_announced_prompt_whose_request_is_in_its_hop_gives_way_first() {
+        // The prefill pool of ten is full: four blocks of session 1, four of session 2
+        // and two of a request that runs. Session 1's turn is announced, then its next
+        // request is booked on the prefill worker and its engine takes the prefix up.
+        // Session 2's turn is announced after that. Then a request of session 3 starts
+        // waiting for three blocks.
+        let run = |announce_ttl_ms: u64| {
+            let config = harness(1, |config| {
+                config.direct = true;
+                config.release_promoted = true;
+                config.announce_ttl_ms = announce_ttl_ms;
+            });
+            let start = Instant::now();
+            let mut state = known(&config, 3, 8);
+            state.store(P, &blocks(1, 0..4), POOL, start);
+            state.store(P, &blocks(2, 0..4), POOL, start);
+            state.store(P, &[901, 902], POOL, start);
+            state.hop_started("running", &[901, 902]);
+            state.store(D, &blocks(3, 0..3), POOL, start);
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            shared.booked(Some("tcp://d0:1"), 2, "a1", prompt(1, 4), Some(("s1", CONTINUES)));
+            shared.booked(Some("tcp://p:1"), 1, "a2", prompt(1, 6), Some(("s1", CONTINUES)));
+            shared.state.lock().hops.get_mut("a2").unwrap().taken = true;
+            shared.booked(Some("tcp://d0:1"), 2, "b1", prompt(2, 4), Some(("s2", CONTINUES)));
+            let mut state = shared.state.lock();
+            let waiting = prompt(3, 8);
+            let now = Instant::now();
+            state.credit(&shared.config, &query("c", 5, &waiting, 0), now);
+            assert_eq!(state.waiting.len(), 1);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.make_room(&shared.config, P, &mut budget, now, &mut actions);
+            actions
+        };
+        // With the parameter off: the prefix the engine has taken up goes.
+        assert_eq!(run(0), vec![(Kind::Invalidate, P, vec![100, 101, 102])]);
+        // With the parameter it is still session 1's prompt that goes, the tail first, and
+        // not the prompt of session 2, whose next request has yet to come. Session 2's
+        // announcement is the newer one, but session 1's next turn is further away.
+        assert_eq!(run(300_000), vec![(Kind::Invalidate, P, vec![103, 102, 101])]);
+    }
+
+    #[test]
+    fn the_grace_before_a_drop_is_a_parameter() {
+        let start = Instant::now();
+        // A final request booked on its decode worker with no prefill hop, whose prompt
+        // the decode pool holds: whether the pool is told to drop it `after` the booking.
+        let dropped = |grace: u64, after: Duration| {
+            let config = harness(1, |config| config.drop_grace_ms = grace);
+            let mut state = known(&config, 1, 6);
+            state.store(D, &blocks(1, 0..4), POOL, start);
+            let chain = state.chain(&config, prompt(1, 4));
+            state.touch_for(&chain, owner(Some("s1")), start);
+            say(&mut state, &config, Booked::Decode, ("s1", FINAL), prompt(1, 4), start);
+            !state.plan_transfers(&config, D, start + after).is_empty()
+        };
+        assert!(!dropped(5_000, secs(4)) && dropped(5_000, secs(5)));
+        assert!(!dropped(30_000, secs(29)) && dropped(30_000, secs(30)));
+        assert!(dropped(0, secs(0)));
+    }
+
+    #[test]
+    fn a_session_ends_at_the_decode_booking_of_its_final_request() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        let mut state = known(&config, 1, 8);
+        state.store(P, &blocks(1, 0..4), POOL, start);
+        say(&mut state, &config, Booked::Handoff, ("s1", CONTINUES), prompt(1, 4), start);
+        // The final request is booked on the prefill worker. Nothing has ended: what was
+        // announced stays kept, its time starts anew, and no pool drops anything.
+        let last = ("s1", FINAL);
+        let said = say(&mut state, &config, Booked::Prefill, last, prompt(1, 6), start + secs(100));
+        assert_eq!(said, Said::default());
+        assert_eq!(state.heard.ended_sessions, 0);
+        assert_eq!(kept(&state, start + secs(100)), blocks(1, 0..4));
+        assert_eq!(state.announced[0].at, start + secs(100));
+        assert!(state.announced[0].hopping);
+        assert!(state.plan_transfers(&config, P, start + secs(101)).is_empty());
+        // The request fails in its hop and is sent again 250 s later. The prefix is
+        // still kept for it.
+        state.expire(&config, start + secs(350));
+        assert_eq!(kept(&state, start + secs(350)), blocks(1, 0..4));
+        say(&mut state, &config, Booked::Prefill, last, prompt(1, 6), start + secs(350));
+        // Its decode booking ends the session.
+        let said = say(&mut state, &config, Booked::Handoff, last, prompt(1, 6), start + secs(351));
+        assert_eq!(said.ended, Some((1, 6)));
+        assert_eq!((state.heard.replaced, state.heard.ended_sessions), (1, 1));
+        assert_eq!(
+            state.plan_transfers(&config, P, start + secs(351)),
+            vec![(Kind::Invalidate, P, vec![103, 102, 101, 100])]
+        );
+
+        // A prefill booking restarts the time of what it continues once. If no decode
+        // booking follows, the announcement runs out `announce_ttl_ms` after it.
+        let mut state = known(&config, 1, 8);
+        say(&mut state, &config, Booked::Handoff, ("s1", CONTINUES), prompt(1, 4), start);
+        say(&mut state, &config, Booked::Prefill, last, prompt(1, 6), start + secs(100));
+        state.expire(&config, start + secs(399));
+        assert_eq!(state.announced.len(), 1);
+        state.expire(&config, start + secs(400));
+        assert!(state.announced.is_empty());
+        assert_eq!(state.heard.expired, 1);
+    }
+
+    #[test]
+    fn the_block_sets_are_built_once_for_each_worker_that_is_planned_for() {
+        let config = harness(1, |config| config.pool_headroom_blocks = 2);
+        let start = Instant::now();
+        let mut state = known(&config, 2, 6);
+        // The prefill pool of ten is full and is to keep two slots free. It holds an
+        // ended prompt, an announced one and two blocks nobody needs, so both the drops
+        // for the ended session and the room for the headroom read the sets.
+        state.store(P, &blocks(1, 0..4), POOL, start);
+        state.store(P, &blocks(2, 0..4), POOL, start);
+        state.store(P, &[901, 902], POOL, start);
+        say(&mut state, &config, Booked::Handoff, ("s1", FINAL), prompt(1, 4), start);
+        say(&mut state, &config, Booked::Handoff, ("s2", CONTINUES), prompt(2, 4), start);
+        assert_eq!(
+            state.plan_transfers(&config, P, start + secs(1)),
+            vec![
+                (Kind::Invalidate, P, vec![103, 102, 101, 100]),
+                (Kind::Invalidate, P, vec![901, 902]),
+            ]
+        );
+        assert_eq!(state.built, 1);
+        // For a worker without a pool nothing reads them, and they are not built.
+        let mut value = parameters(1, 10);
+        value["workers"][1]["pool_blocks"] = 0.into();
+        value["session_end"] = true.into();
+        let lone: Config = serde_json::from_value(value).unwrap();
+        lone.validate().unwrap();
+        let mut state = known(&lone, 1, 4);
+        say(&mut state, &lone, Booked::Handoff, ("s1", FINAL), prompt(1, 4), start);
+        assert!(state.plan_transfers(&lone, D, start + secs(1)).is_empty());
+        assert_eq!(state.built, 0);
+    }
+
+    /// This is a limit: the plugin hears of a turn at its bookings only.
+    #[test]
+    fn what_is_announced_is_the_prompt_in_full_blocks_and_not_what_the_turn_adds() {
+        let config = harness(1, |_| {});
+        let start = Instant::now();
+        let (tokens, spoken) = spoken();
+        // A turn whose prompt is three full blocks. What it adds fills a fourth, which
+        // the decode worker stores in its pool with the rest after the turn.
+        let turn = |words: Option<bool>| {
+            let mut state = State::new(2);
+            state.apply(&config, D, on_gpu(&[11, 12, 13], None, &tokens[..12]), start);
+            let said = say(&mut state, &config, Booked::Handoff, ("s1", words), spoken[..3].to_vec(), start);
+            let pool = stored_event(&[11, 12, 13, 14], None, tokens.clone(), Some("CPU"), Some("kvcr"));
+            state.apply(&config, D, pool, start + secs(1));
+            state.expire(&config, start + secs(1));
+            (state, said)
+        };
+        // Announced: the three blocks of the prompt. The fourth, which the next prompt
+        // starts with too, is not kept.
+        let (state, said) = turn(CONTINUES);
+        assert_eq!(said.announced, Some((3, 3)));
+        assert_eq!(kept(&state, start + secs(1)), vec![11, 12, 13]);
+        // Ended: the three blocks are dropped. The fourth is in no ended prompt and stays
+        // until KVCR evicts it.
+        let (mut state, said) = turn(FINAL);
+        assert_eq!(said.ended, Some((1, 3)));
+        assert_eq!(
+            state.plan_transfers(&config, D, start + secs(1)),
+            vec![(Kind::Invalidate, D, vec![13, 12, 11])]
+        );
+        assert!(state.in_pool(D, &14));
+    }
+
+    #[test]
+    fn spill_leaves_alone_what_a_harness_spoke_of() {
+        let start = Instant::now();
+        // The decode pool of ten holds nine blocks, three of each of three sessions, and
+        // is tight: it is to give up two. Session 1's are the coldest, session 3's the
+        // warmest. With `spoken`, session 1 has ended and session 2 continues.
+        let tight = |config: &Config, spoken: bool| {
+            let mut state = known(config, 3, 6);
+            for session in 1..=3 {
+                let at = start + secs(session);
+                state.store(D, &blocks(session, 0..3), POOL, at);
+                let chain = state.chain(config, prompt(session, 3));
+                state.touch(&chain, at);
+            }
+            if spoken {
+                let at = start + secs(4);
+                say(&mut state, config, Booked::Handoff, ("s1", FINAL), prompt(1, 3), at);
+                say(&mut state, config, Booked::Handoff, ("s2", CONTINUES), prompt(2, 3), at);
+            }
+            state
+        };
+        let spilled = |config: &Config, spoken: bool| {
+            let mut state = tight(config, spoken);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.spill(config, D, &mut budget, start + secs(10), &mut actions);
+            actions
+        };
+        let mut config = pooled(1);
+        config.session_end = true;
+        config.announce_ttl_ms = 300_000;
+        config.validate().unwrap();
+        // Nothing said, or no harness parameter: the coldest blocks go, which are session 1's.
+        assert_eq!(spilled(&pooled(1), false), vec![(Kind::Move, P, vec![102, 101])]);
+        assert_eq!(spilled(&config, false), vec![(Kind::Move, P, vec![102, 101])]);
+        // An ended block is not moved to another pool to be dropped there, and an
+        // announced one is left to `prefetch`: session 3's go.
+        assert_eq!(spilled(&config, true), vec![(Kind::Move, P, vec![302, 301])]);
+        // In a round the ended blocks are dropped where they are and the announced prompt
+        // is copied. The blocks that are being dropped count as leaving the pool, so it
+        // is not tight any more and nothing is moved.
+        let mut state = tight(&config, true);
+        assert_eq!(
+            state.plan_transfers(&config, D, start + secs(10)),
+            vec![
+                (Kind::Invalidate, D, vec![102, 101, 100]),
+                (Kind::Prefetch, P, blocks(2, 0..3)),
+            ]
+        );
+        // With whole prompts: a prompt with a block a harness spoke of stays.
+        let mut whole = pooled(1);
+        whole.spill_whole_prompts = true;
+        whole.validate().unwrap();
+        assert_eq!(spilled(&whole, false), vec![(Kind::Move, P, blocks(1, 0..3))]);
+        whole.session_end = true;
+        whole.announce_ttl_ms = 300_000;
+        whole.validate().unwrap();
+        assert_eq!(spilled(&whole, true), vec![(Kind::Move, P, blocks(3, 0..3))]);
+    }
+
+    // `next_turn_header`, `announce_moves` and `no_retain`.
+
+    /// The header these tests name: the new input tokens of the session's next request.
+    const NEXT: &str = "x-claude-code-next-input-tokens";
+
+    /// `harness` with the next turn's size listened to. The router's threshold is two blocks,
+    /// eight tokens (`pooled`).
+    fn aimed(decodes: usize, switch: impl Fn(&mut Config)) -> Config {
+        harness(decodes, |config| {
+            config.next_turn_header = NEXT.to_string();
+            switch(config);
+        })
+    }
+
+    /// `aimed` with marks, and with `direct`, which they need.
+    fn marking(decodes: usize, switch: impl Fn(&mut Config)) -> Config {
+        aimed(decodes, |config| {
+            config.direct = true;
+            config.no_retain = true;
+            switch(config);
+        })
+    }
+
+    /// What a request's harness says: its session, `x-dynamo-session-final`, and the new input
+    /// tokens of the session's next request.
+    fn words(session: &str, last: Option<bool>, next_tokens: Option<u64>) -> Option<Words<'_>> {
+        Some(Words {
+            session,
+            last,
+            next_tokens,
+        })
+    }
+
+    /// What the plugin hears at a booking of `prompt` on `worker`, as `Shared::book` passes
+    /// it on.
+    fn tell(
+        state: &mut State,
+        config: &Config,
+        (booked, worker): (Booked, usize),
+        said: Option<Words<'_>>,
+        prompt: Vec<u64>,
+        now: Instant,
+    ) -> Said {
+        let chain = state.chain(config, prompt.iter().copied());
+        state.listen(config, (booked, Some(worker)), said.unwrap(), &prompt, &chain, now)
+    }
+
+    /// The `kv.no_retain` actions of a booking: the boolean and the blocks of each, and
+    /// nothing else in the payload.
+    fn marks_of(actions: &[KvHintAction]) -> Vec<(bool, Vec<u64>)> {
+        let marks = actions.iter().filter(|action| action.action_type == "kv.no_retain");
+        marks
+            .map(|action| {
+                assert_eq!(action.action_version, "1.0");
+                let payload = serde_json::to_value(&action.payload).unwrap();
+                assert_eq!(payload.as_object().unwrap().len(), 2);
+                let hashes = serde_json::from_value(payload["block_hashes"].clone()).unwrap();
+                (payload["no_retain"].as_bool().unwrap(), hashes)
+            })
+            .collect()
+    }
+
+    /// The blocks `worker` has been told not to store, in order.
+    fn marked(state: &State, worker: usize) -> Vec<u64> {
+        let mut marked: Vec<u64> = state.workers[worker].marked.iter().copied().collect();
+        marked.sort_unstable();
+        marked
+    }
+
+    /// One round in which every socket takes its envelope: the envelopes, and what `round`
+    /// returns.
+    fn rounded(shared: &Shared) -> (Vec<(usize, Vec<u8>)>, Vec<(usize, Transfers)>) {
+        let mut envelopes = Vec::new();
+        let sent = shared.round(7, &mut |worker, envelope| {
+            envelopes.push((worker, envelope.to_vec()));
+            true
+        });
+        (envelopes, sent)
+    }
+
+    /// Let `by` pass for the marks that rode on bookings and for the clearings that wait to
+    /// be said again (`age` is for the bookings and the announcements).
+    fn settle(state: &mut State, by: Duration) {
+        for worker in &mut state.workers {
+            for at in worker.rode.values_mut().chain(worker.said_again.values_mut()) {
+                *at -= by;
+            }
+        }
+    }
+
+    #[test]
+    fn the_next_turn_parameters_are_off_unless_asked_for_and_are_checked() {
+        let config: Config = serde_json::from_value(parameters(1, 10)).unwrap();
+        assert!(config.next_turn_header.is_empty());
+        assert!(!config.announce_moves && !config.no_retain);
+        let announce = |v: &mut serde_json::Value| {
+            v["prefetch"] = true.into();
+            v["local_prefill_tokens"] = 2048.into();
+            v["announce_ttl_ms"] = 300_000.into();
+        };
+        // The header is named, and the name is one the frontend captures.
+        for name in [NEXT, "x-codex-next-turn", "x-claude-code-next2", ""] {
+            assert!(
+                check(|v| {
+                    announce(v);
+                    v["next_turn_header"] = name.into();
+                })
+                .is_ok(),
+                "{name}"
+            );
+        }
+        for name in [
+            "x-dynamo-kv-next-tokens",
+            "X-Claude-Code-Next",
+            "x-claude-code-",
+            "x-codex-",
+            "next",
+            "x-claude-code-next tokens",
+            "x-claude-code-next_tokens",
+        ] {
+            assert_eq!(
+                check(|v| {
+                    announce(v);
+                    v["next_turn_header"] = name.into();
+                }),
+                Err("next_turn_header must be a header the frontend captures: lower case, \
+                     x-claude-code-... or x-codex-..."
+                    .to_string()),
+                "{name}"
+            );
+        }
+        assert!(
+            check(|v| {
+                announce(v);
+                v["next_turn_header"] = true.into();
+            })
+            .is_err()
+        );
+        // Not a header of those families that the frontend reads the session from.
+        for name in SESSION_HEADERS {
+            assert_eq!(
+                check(|v| {
+                    announce(v);
+                    v["next_turn_header"] = name.into();
+                }),
+                Err("next_turn_header must not be a header the frontend reads the session from"
+                    .to_string()),
+                "{name}"
+            );
+        }
+        // The size of the next turn says something of an announced prompt only, and only
+        // beside the router's threshold.
+        assert_eq!(
+            check(|v| v["next_turn_header"] = NEXT.into()),
+            Err("next_turn_header needs announce_ttl_ms".to_string())
+        );
+        let headroom = |v: &mut serde_json::Value| {
+            v["announce_ttl_ms"] = 300_000.into();
+            v["pool_headroom_blocks"] = 4.into();
+            v["next_turn_header"] = NEXT.into();
+        };
+        assert_eq!(
+            check(&headroom),
+            Err("next_turn_header needs local_prefill_tokens".to_string())
+        );
+        assert!(
+            check(|v| {
+                headroom(v);
+                v["local_prefill_tokens"] = 2048.into();
+            })
+            .is_ok()
+        );
+        // A move is for a prompt the harness said takes the prefill hop, and `prefetch`
+        // sends it.
+        assert_eq!(
+            check(|v| {
+                announce(v);
+                v["announce_moves"] = true.into();
+            }),
+            Err("announce_moves needs next_turn_header".to_string())
+        );
+        assert_eq!(
+            check(|v| {
+                headroom(v);
+                v["local_prefill_tokens"] = 2048.into();
+                v["announce_moves"] = true.into();
+            }),
+            Err("announce_moves needs prefetch".to_string())
+        );
+        assert!(
+            check(|v| {
+                announce(v);
+                v["next_turn_header"] = NEXT.into();
+                v["announce_moves"] = true.into();
+            })
+            .is_ok()
+        );
+        assert!(check(|v| v["announce_moves"] = 1.into()).is_err());
+        // A mark names the prompt of a session that has ended, goes to a decode worker's
+        // pool, and is cleared with no request to carry it.
+        assert_eq!(
+            check(|v| {
+                v["direct"] = true.into();
+                v["no_retain"] = true.into();
+            }),
+            Err("no_retain needs session_end".to_string())
+        );
+        // The next turn's size alone names no such prompt.
+        assert_eq!(
+            check(|v| {
+                announce(v);
+                v["next_turn_header"] = NEXT.into();
+                v["direct"] = true.into();
+                v["no_retain"] = true.into();
+            }),
+            Err("no_retain needs session_end".to_string())
+        );
+        assert_eq!(
+            check(|v| {
+                v["session_end"] = true.into();
+                v["no_retain"] = true.into();
+            }),
+            Err("no_retain needs direct".to_string())
+        );
+        assert_eq!(
+            check(|v| {
+                v["session_end"] = true.into();
+                v["direct"] = true.into();
+                v["no_retain"] = true.into();
+                v["workers"][1]["pool_blocks"] = 0.into();
+            }),
+            Err("no_retain needs a pool (pool_blocks) on a decode worker".to_string())
+        );
+        assert!(
+            check(|v| {
+                v["session_end"] = true.into();
+                v["direct"] = true.into();
+                v["no_retain"] = true.into();
+            })
+            .is_ok()
+        );
+        assert!(
+            check(|v| {
+                announce(v);
+                v["next_turn_header"] = NEXT.into();
+                v["session_end"] = true.into();
+                v["direct"] = true.into();
+                v["no_retain"] = true.into();
+            })
+            .is_ok()
+        );
+        assert!(check(|v| v["no_retain"] = 1.into()).is_err());
+        assert!(check(|v| v["end_no_retain"] = true.into()).is_err());
+        // Parameter strings as a launcher passes them, on top of its own: the move layout
+        // with the aim; with the aim and moves; with those and marks; with marks for ended
+        // sessions alone; with the aim and one copy; and the reserve layout with marks, with
+        // announcements alone, and with announcements, the aim and marks.
+        let land = concat!(
+            r#"{"insure":true,"prefetch":true,"prefetch_moves":true,"pool_headroom_blocks":128,"#,
+            r#""waiting_ttl_ms":600000,"max_actions_per_booking":8,"max_inflight_blocks":1024,"#,
+            r#""direct":true,"prefetch_over_gpu":true,"prefetch_booked":true,"#,
+            r#""prefetch_queue_order":true,"release_promoted":true,"#,
+            r#""announce_ttl_ms":300000,"session_end":true"#,
+        );
+        let reserve = concat!(
+            r#"{"insure":true,"spill":true,"spill_whole_prompts":true,"high_watermark":0.9,"#,
+            r#""low_watermark":0.8,"min_idle_ms":2000,"max_actions_per_booking":8,"#,
+            r#""max_inflight_blocks":1024,"direct":true,"session_end":true"#,
+        );
+        let next = r#""next_turn_header":"x-claude-code-next-input-tokens""#;
+        let arms = [
+            (format!("{land},{next}}}"), (true, false, false)),
+            (format!(r#"{land},{next},"announce_moves":true}}"#), (true, true, false)),
+            (
+                format!(r#"{land},{next},"announce_moves":true,"no_retain":true}}"#),
+                (true, true, true),
+            ),
+            (format!(r#"{land},"no_retain":true}}"#), (false, false, true)),
+            (format!(r#"{land},"announce_one_copy":true,{next}}}"#), (true, false, false)),
+            (
+                format!(r#"{land},"announce_one_copy":true,{next},"no_retain":true}}"#),
+                (true, false, true),
+            ),
+            (format!(r#"{reserve},"no_retain":true}}"#), (false, false, true)),
+            // The reserve layout with a headroom and announcements, without the next turn's
+            // size (the twin of the string below).
+            (
+                format!(r#"{reserve},"pool_headroom_blocks":128,"announce_ttl_ms":300000}}"#),
+                (false, false, false),
+            ),
+            (
+                format!(r#"{reserve},"pool_headroom_blocks":128,"announce_ttl_ms":300000,{next}}}"#),
+                (true, false, false),
+            ),
+            (
+                format!(
+                    r#"{reserve},"pool_headroom_blocks":128,"announce_ttl_ms":300000,{next},"no_retain":true}}"#
+                ),
+                (true, false, true),
+            ),
+        ];
+        for (arm, expected) in arms {
+            let mut value = parameters(1, 2831);
+            value["workers"][0]["pool_blocks"] = 2696.into();
+            value["local_prefill_tokens"] = 4332.into();
+            value["hop_carriers"] = true.into();
+            let arm: serde_json::Value = serde_json::from_str(&arm).unwrap();
+            for (key, setting) in arm.as_object().unwrap() {
+                value[key.as_str()] = setting.clone();
+            }
+            let config: Config = serde_json::from_value(value).unwrap();
+            config.validate().unwrap();
+            assert_eq!(
+                (
+                    config.next_turn_header == NEXT,
+                    config.announce_moves,
+                    config.no_retain
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn with_the_next_turn_parameters_off_the_next_turns_size_changes_nothing() {
+        let start = Instant::now();
+        // The same bookings and rounds with and without a number for the next turn, in a
+        // plugin that listens to `x-dynamo-session-final` and not to the number.
+        let run = |next: [Option<u64>; 3]| {
+            let config = harness(1, |config| {
+                config.direct = true;
+                config.announce_one_copy = true;
+                config.drop_grace_ms = 0;
+            });
+            let mut state = known(&config, 3, 6);
+            for session in 1..=3 {
+                state.store(D, &blocks(session, 0..4), POOL, start);
+            }
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            let mut out = Vec::new();
+            let say = [
+                ("tcp://d0:1", "a", 1, words("s1", CONTINUES, next[0])),
+                ("tcp://d0:1", "b", 2, words("s2", CONTINUES, next[1])),
+                ("tcp://p:1", "c", 3, words("s3", FINAL, next[2])),
+                ("tcp://d0:1", "c", 3, words("s3", FINAL, next[2])),
+            ];
+            for (control, id, session, said) in say {
+                let router_id = if control == "tcp://p:1" { 1 } else { 2 };
+                out.push(format!(
+                    "{:?}",
+                    shared.book(Some(control), router_id, id, prompt(session, 4), said)
+                ));
+                let (envelopes, sent) = rounded(&shared);
+                out.push(format!("{envelopes:?} {sent:?}"));
+            }
+            let state = shared.state.lock();
+            let entries: Vec<(String, Aim, Option<usize>)> = state
+                .announced
+                .iter()
+                .map(|entry| (entry.session.clone(), entry.aim, entry.heard_on))
+                .collect();
+            assert!(entries.iter().all(|(_, aim, on)| *aim == Aim::Unknown && *on == Some(D)));
+            assert!(state.workers.iter().all(|worker| worker.marked.is_empty()));
+            out.push(state.sessions(&shared.config, start).unwrap());
+            out.push(format!("{entries:?}"));
+            out
+        };
+        let plain = run([None; 3]);
+        assert_eq!(run([Some(0), Some(100), Some(3)]), plain);
+        assert_eq!(run([Some(8), None, Some(u64::MAX)]), plain);
+        // The line as it is without the parameters, to its last field, and no action that
+        // is not sent without them.
+        assert!(plain.iter().any(|line| line.contains("kv.invalidate") || line.contains("Invalidate")));
+        assert!(!plain.iter().any(|line| line.contains("kv.no_retain")));
+        let line = &plain[plain.len() - 2];
+        assert_eq!(line.rsplit(' ').nth(1), Some("copy_blocks"), "{line}");
+        assert!(!line.contains("aimed_") && !line.contains("marks"), "{line}");
+    }
+
+    #[test]
+    fn with_next_turn_header_an_announced_prompt_gets_its_aim_from_the_next_turns_size() {
+        let start = Instant::now();
+        let config = aimed(1, |_| {});
+        assert_eq!(config.local_prefill_tokens, Some(8));
+        let mut state = known(&config, 5, 6);
+        let at = (Booked::Handoff, D);
+        // At the router's threshold and above it the next turn takes the prefill hop.
+        let said = tell(&mut state, &config, at, words("s1", CONTINUES, Some(8)), prompt(1, 4), start);
+        assert_eq!((said.announced, said.aim), (Some((4, 4)), Aim::Hop));
+        let said = tell(&mut state, &config, at, words("s2", CONTINUES, Some(7)), prompt(2, 4), start);
+        assert_eq!((said.announced, said.aim), (Some((4, 4)), Aim::Local));
+        // No number: as without the header.
+        let said = tell(&mut state, &config, at, words("s3", CONTINUES, None), prompt(3, 4), start);
+        assert_eq!((said.announced, said.aim), (Some((4, 4)), Aim::Unknown));
+        let said = tell(&mut state, &config, at, words("s4", CONTINUES, Some(0)), prompt(4, 4), start);
+        assert_eq!(said.aim, Aim::Local);
+        // A request that says nothing of its session, or that it is over, announces
+        // nothing, whatever the number.
+        let said = tell(&mut state, &config, at, words("s5", None, Some(100)), prompt(5, 4), start);
+        assert_eq!(said, Said::default());
+        let aims: Vec<(Aim, Option<usize>)> =
+            state.announced.iter().map(|entry| (entry.aim, entry.heard_on)).collect();
+        assert_eq!(
+            aims,
+            vec![
+                (Aim::Hop, Some(D)),
+                (Aim::Local, Some(D)),
+                (Aim::Unknown, Some(D)),
+                (Aim::Local, Some(D)),
+            ]
+        );
+        let heard = &state.heard;
+        assert_eq!((heard.aimed_hop, heard.aimed_local, heard.unaimed), (1, 2, 1));
+        // Kept are the two that a prefill pool may be asked for.
+        assert_eq!(kept(&state, start), [blocks(1, 0..4), blocks(3, 0..4)].concat());
+        // Without the parameter the number is not listened to.
+        let off = harness(1, |_| {});
+        let mut state = known(&off, 1, 6);
+        let said = tell(&mut state, &off, at, words("s1", CONTINUES, Some(0)), prompt(1, 4), start);
+        assert_eq!((said.announced, said.aim), (Some((4, 4)), Aim::Unknown));
+        assert_eq!(kept(&state, start), blocks(1, 0..4));
+        let heard = &state.heard;
+        assert_eq!(heard.aimed_hop + heard.aimed_local + heard.unaimed, 0);
+    }
+
+    #[test]
+    fn the_next_turns_size_is_one_whole_number_or_nothing() {
+        let values = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| value.to_string()).collect()
+        };
+        let one = |value: &str| values(&[value]);
+        assert_eq!(next_turn_tokens(Some(&one("4332"))), Some(4332));
+        assert_eq!(next_turn_tokens(Some(&one(" 12 "))), Some(12));
+        assert_eq!(next_turn_tokens(Some(&one("0"))), Some(0));
+        for value in ["", "many", "-1", "+4332", "+0", "1.5", "1e3", "0x10", "18446744073709551616"] {
+            assert_eq!(next_turn_tokens(Some(&one(value))), None, "{value}");
+        }
+        // Said twice, it is not known which one holds.
+        assert_eq!(next_turn_tokens(Some(&values(&["1", "1"]))), None);
+        assert_eq!(next_turn_tokens(Some(&values(&[]))), None);
+        assert_eq!(next_turn_tokens(None), None);
+    }
+
+    #[test]
+    fn a_prompt_whose_next_turn_stays_on_the_decode_worker_is_not_sent_for() {
+        let start = Instant::now();
+        // The decode pool holds four blocks of each of two sessions and the prefill pool is
+        // empty. Session 1's next turn is large, session 2's is small.
+        let sent = |config: &Config| {
+            let mut state = known(config, 2, 6);
+            for session in 1..=2 {
+                state.store(D, &blocks(session, 0..4), POOL, start);
+            }
+            let at = (Booked::Handoff, D);
+            tell(&mut state, config, at, words("s1", CONTINUES, Some(100)), prompt(1, 4), start);
+            tell(&mut state, config, at, words("s2", CONTINUES, Some(4)), prompt(2, 4), start);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.prefetches(config, D, &mut budget, start, &mut actions);
+            // No room is made for it in the prefill pool either.
+            state.make_room(config, P, &mut budget, start, &mut actions);
+            (state, actions)
+        };
+        let config = aimed(1, |_| {});
+        let (state, actions) = sent(&config);
+        assert_eq!(actions, vec![(Kind::Prefetch, P, blocks(1, 0..4))]);
+        assert_eq!(state.heard.sent_blocks, 4);
+        assert_eq!(kept(&state, start), blocks(1, 0..4));
+        // It is remembered, and counted apart from the kept ones.
+        let line = state.sessions(&config, start).unwrap();
+        assert!(line.starts_with("live 2 kept_blocks 4 "), "{line}");
+        assert!(
+            line.ends_with(
+                " | aimed_hop 1 aimed_local 1 unaimed 0 local 1 local_blocks 4 \
+                 local_in_prefill_pools 0 local_in_decode_pools 4 moved_blocks 0 marks 0 \
+                 marked_blocks 0 cleared_blocks 0 marked_on_bookings 0 repeated_clears 0 \
+                 mark_frames 0 refused_mark_frames 0"
+            ),
+            "{line}"
+        );
+        // Without `next_turn_header` the next turn's size is not known: both are sent for.
+        let (state, actions) = sent(&harness(1, |_| {}));
+        assert_eq!(
+            actions,
+            vec![(Kind::Prefetch, P, [blocks(1, 0..4), blocks(2, 0..4)].concat())]
+        );
+        assert_eq!(state.heard.sent_blocks, 8);
+    }
+
+    #[test]
+    fn the_prefill_pool_gives_up_a_local_prompt_before_any_kept_one() {
+        let start = Instant::now();
+        // The prefill pool of ten holds four blocks of each of two announced sessions, the
+        // decode pool four blocks of a third whose request starts waiting: two slots are
+        // short. Session 1 was announced first; session 2's next turn is small.
+        let dropped = |config: &Config| {
+            let mut state = known(config, 3, 6);
+            state.store(P, &blocks(1, 0..4), POOL, start);
+            state.store(P, &blocks(2, 0..4), POOL, start);
+            state.store(D, &blocks(3, 0..4), POOL, start);
+            let at = (Booked::Handoff, D);
+            tell(&mut state, config, at, words("s1", CONTINUES, Some(100)), prompt(1, 4), start);
+            tell(&mut state, config, at, words("s2", CONTINUES, Some(4)), prompt(2, 4), start);
+            let chain = state.chain(config, prompt(3, 4));
+            state.wait("c", chain, start);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.make_room(config, P, &mut budget, start, &mut actions);
+            (actions, state.heard.displaced_blocks)
+        };
+        // With the aim, session 2's blocks are blocks nobody asked the pool to keep: they
+        // go first, oldest first, and no announced block is displaced.
+        assert_eq!(
+            dropped(&aimed(1, |_| {})),
+            (vec![(Kind::Invalidate, P, vec![200, 201])], 0)
+        );
+        // Without the header both are kept and the newer announcement gives way, the tail first.
+        assert_eq!(
+            dropped(&harness(1, |_| {})),
+            (vec![(Kind::Invalidate, P, vec![203, 202])], 2)
+        );
+    }
+
+    #[test]
+    fn announce_one_copy_leaves_the_decode_copy_of_a_local_prompt() {
+        let start = Instant::now();
+        // Two announced sessions, each with two blocks in the prefill pool and four in the
+        // decode pool. Session 2 was announced last and is the one the prefill pool would
+        // give up first, so its second copies stay in any case. Session 1's next turn is
+        // `next` tokens long.
+        let dropped = |next: Option<u64>| {
+            let config = aimed(1, |config| config.announce_one_copy = true);
+            let mut state = known(&config, 2, 6);
+            for session in 1..=2 {
+                state.store(P, &blocks(session, 0..2), POOL, start);
+                state.store(D, &blocks(session, 0..4), POOL, start);
+            }
+            let at = (Booked::Handoff, D);
+            tell(&mut state, &config, at, words("s1", CONTINUES, next), prompt(1, 4), start);
+            tell(&mut state, &config, at, words("s2", CONTINUES, Some(100)), prompt(2, 4), start);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.drops(&config, D, &mut budget, start, &mut actions);
+            (actions, state.heard.copy_blocks)
+        };
+        // A prefill hop ahead, or nothing known: the second copies go, as without the header.
+        let copies: Transfers = vec![(Kind::Invalidate, D, vec![100, 101])];
+        assert_eq!(dropped(Some(100)), (copies.clone(), 2));
+        assert_eq!(dropped(None), (copies, 2));
+        // The next turn stays on the decode worker: its copy there is left alone.
+        assert_eq!(dropped(Some(4)), (Transfers::new(), 0));
+    }
+
+    #[test]
+    fn a_local_prompt_is_released_by_the_turn_that_continues_it_or_expires() {
+        let start = Instant::now();
+        let config = aimed(1, |_| {});
+        let mut state = known(&config, 2, 8);
+        let at = (Booked::Decode, D);
+        tell(&mut state, &config, at, words("s1", CONTINUES, Some(0)), prompt(1, 4), start);
+        tell(&mut state, &config, at, words("s2", CONTINUES, Some(0)), prompt(2, 4), start);
+        assert!(state.announced.iter().all(|entry| entry.local() && entry.live()));
+        // Session 1's next turn comes, on its decode worker as its harness said, and this
+        // time a large turn is ahead: the longer prompt takes the place of the local one.
+        let later = start + secs(40);
+        let said = tell(&mut state, &config, at, words("s1", CONTINUES, Some(100)), prompt(1, 5), later);
+        assert_eq!((said.announced, said.aim), (Some((5, 5)), Aim::Hop));
+        assert_eq!(state.heard.replaced, 1);
+        assert_eq!(kept(&state, later), blocks(1, 0..5));
+        // The hint that never comes true: session 2's next turn does not come, and its
+        // prompt is forgotten after `announce_ttl_ms` like any announcement.
+        state.expire(&config, start + secs(299));
+        assert_eq!(state.announced.len(), 2);
+        state.expire(&config, start + secs(300));
+        let sessions: Vec<&str> = state.announced.iter().map(|e| e.session.as_str()).collect();
+        assert_eq!(sessions, vec!["s1"]);
+        assert_eq!(state.heard.expired, 1);
+    }
+
+    #[test]
+    fn with_announce_moves_a_prompt_with_a_prefill_hop_ahead_is_moved_after_the_grace() {
+        let start = Instant::now();
+        // The decode pool holds three blocks of each of three sessions, which bookings
+        // have just covered. Session 1's next turn is large, of session 2's nothing is
+        // known, session 3's is small.
+        let told = |config: &Config| {
+            let mut state = known(config, 3, 6);
+            for (session, next) in [(1, Some(100)), (2, None), (3, Some(0))] {
+                state.store(D, &blocks(session, 0..3), POOL, start);
+                let name = format!("s{session}");
+                let chain = state.chain(config, prompt(session, 3));
+                state.touch_for(&chain, owner(Some(name.as_str())), start);
+                let said = words(&name, CONTINUES, next);
+                tell(&mut state, config, (Booked::Decode, D), said, prompt(session, 3), start);
+            }
+            state
+        };
+        let sent = |state: &mut State, config: &Config, now: Instant| {
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.prefetches(config, D, &mut budget, now, &mut actions);
+            actions
+        };
+        let config = aimed(1, |config| config.announce_moves = true);
+        let mut state = told(&config);
+        // Within the grace the turn that announced session 1's prompt may still be reading
+        // it from the decode pool: it is not moved. A copy takes nothing away, so session
+        // 2's prompt is copied at once, as without `announce_moves`. Session 3's is not sent for.
+        assert_eq!(
+            sent(&mut state, &config, start + secs(1)),
+            vec![(Kind::Prefetch, P, blocks(2, 0..3))]
+        );
+        assert!(state.harness_moved.is_empty());
+        // After it, session 1's prompt is moved.
+        let moved: Transfers = vec![(Kind::Move, P, blocks(1, 0..3))];
+        assert_eq!(sent(&mut state, &config, start + secs(5)), moved);
+        assert_eq!(state.harness_moved, blocks(1, 0..3));
+        assert_eq!((state.heard.sent_blocks, state.heard.moved_blocks), (6, 3));
+        assert!(sent(&mut state, &config, start + secs(6)).is_empty());
+        // A worker that does not confirm: the move expires after `transfer_timeout_ms` and
+        // is planned again.
+        state.expire(&config, start + secs(36));
+        assert_eq!(state.counters.expired_blocks, 6);
+        assert_eq!(
+            sent(&mut state, &config, start + secs(36)),
+            vec![
+                (Kind::Move, P, blocks(1, 0..3)),
+                (Kind::Prefetch, P, blocks(2, 0..3)),
+            ]
+        );
+        // A worker that does: the decode pool drops the blocks, the prefill pool reports
+        // them, and the prompt is kept there, in one copy.
+        let now = start + secs(37);
+        state.removed(D, &blocks(1, 0..3), POOL, now);
+        state.store(P, &blocks(1, 0..3), POOL, now);
+        assert_eq!(state.pooled(&config, &blocks(1, 0..3)), (3, 0, 0));
+        let line = state.sessions(&config, now).unwrap();
+        assert!(line.contains(" moved_blocks 6 "), "{line}");
+        // Without the parameter both are copied, in one action, with no wait.
+        let config = aimed(1, |_| {});
+        let mut state = told(&config);
+        assert_eq!(
+            sent(&mut state, &config, start + secs(1)),
+            vec![(Kind::Prefetch, P, [blocks(1, 0..3), blocks(2, 0..3)].concat())]
+        );
+        assert_eq!(state.heard.moved_blocks, 0);
+        // With no grace the move goes in the first round.
+        let config = aimed(1, |config| {
+            config.announce_moves = true;
+            config.drop_grace_ms = 0;
+        });
+        let mut state = told(&config);
+        assert_eq!(
+            sent(&mut state, &config, start),
+            vec![
+                (Kind::Move, P, blocks(1, 0..3)),
+                (Kind::Prefetch, P, blocks(2, 0..3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_moved_announced_block_that_gives_way_to_a_request_is_a_last_copy() {
+        let start = Instant::now();
+        // The pool is full: session 1's announced prompt was moved into the prefill pool of
+        // ten, which holds nothing else, and a request with an eight-block prefix in the
+        // decode pool starts waiting. Two announced blocks give way, the tail first, and
+        // no decode pool holds them: the price of one copy, which the counters show.
+        let config = aimed(1, |config| config.announce_moves = true);
+        let mut state = known(&config, 3, 8);
+        state.store(P, &blocks(1, 0..4), POOL, start);
+        state.store(D, &blocks(3, 0..8), POOL, start);
+        let said = words("s1", CONTINUES, Some(100));
+        tell(&mut state, &config, (Booked::Handoff, D), said, prompt(1, 4), start);
+        let chain = state.chain(&config, prompt(3, 8));
+        state.wait("c", chain, start);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.make_room(&config, P, &mut budget, start, &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, P, vec![103, 102])]);
+        assert_eq!((state.heard.displaced_blocks, state.heard.displaced_last_copies), (2, 2));
+        // The request's own prefix is still served: it is sent into the six free slots.
+        state.prefetches(&config, D, &mut budget, start, &mut actions);
+        assert_eq!(actions[1], (Kind::Prefetch, P, blocks(3, 0..6)));
+    }
+
+    /// The envelope of `the_envelope_of_marks_is_the_one_kvcr_parses`, in hex. KVCR's own
+    /// decoder, parser and dispatcher at the head of its pull request 196 (3aefcfc) take
+    /// these bytes as two `kv.no_retain` actions, and its MessagePack encoder gives the same
+    /// bytes for the same envelope. The check is a script kept outside this repository: it
+    /// reads this constant.
+    const GOLDEN_MARKS: &str = "\
+        83b070726f746f636f6c5f76657273696f6ea3302e31aa6d6573736167655f6964bf6b7663722d706565722d\
+        66657463682d313736353332343830303030302d37a7616374696f6e739284a9616374696f6e5f6964a26131\
+        ab616374696f6e5f74797065ac6b762e6e6f5f72657461696eae616374696f6e5f76657273696f6ea3312e30\
+        a77061796c6f616482ac626c6f636b5f6861736865739307ccc8cd1234a96e6f5f72657461696ec284a96163\
+        74696f6e5f6964a26132ab616374696f6e5f74797065ac6b762e6e6f5f72657461696eae616374696f6e5f76\
+        657273696f6ea3312e30a77061796c6f616482ac626c6f636b5f686173686573dc0012010203040506070809\
+        0a0b0c0d0e0f10ce12345678cffffffffffffffffba96e6f5f72657461696ec3";
+
+    #[test]
+    fn the_envelope_of_marks_is_the_one_kvcr_parses() {
+        // Marks to clear and marks to set, hashes of every width and a list too long for
+        // the short form of an array.
+        let mut set: Vec<u64> = (1..=16).collect();
+        set.extend([0x1234_5678, u64::MAX - 4]);
+        let marks = Marks {
+            clear: vec![7, 200, 0x1234],
+            set,
+        };
+        let envelope = mark_envelope("kvcr-peer-fetch-1765324800000-7", &marks);
+        let hex: String = envelope.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, GOLDEN_MARKS.replace(char::is_whitespace, ""));
+        // Only marks to set: one action, numbered a1, and the boolean is `true`.
+        let only = Marks {
+            clear: Vec::new(),
+            set: vec![9],
+        };
+        let envelope = mark_envelope("m", &only);
+        let text = String::from_utf8_lossy(&envelope);
+        assert_eq!(text.matches("kv.no_retain").count(), 1);
+        assert!(text.contains("a1") && !text.contains("a2"));
+        assert_eq!(envelope.last(), Some(&0xc3));
+        assert!(!text.contains("control_endpoint"));
+    }
+
+    #[test]
+    fn with_no_retain_a_final_requests_decode_booking_carries_the_mark() {
+        // Session 1's first four blocks are in the decode pool. Its last turn, six blocks,
+        // is prefilled on its decode worker with no prefill hop.
+        let config = marking(1, |_| {});
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..4), POOL, Instant::now());
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let last = words("s1", FINAL, None);
+        let actions = shared.book(Some("tcp://d0:1"), 2, "last", prompt(1, 6), last);
+        // The booking itself tells the worker not to store the prompt, also with `direct`:
+        // the worker stores the turn less than a second later, before a round would come.
+        // The whole known prompt is named, the blocks the pool holds included: a mark
+        // removes nothing.
+        assert_eq!(marks_of(&actions), vec![(true, blocks(1, 0..6))]);
+        assert_eq!(actions.len(), 1);
+        {
+            let state = shared.state.lock();
+            assert_eq!(marked(&state, D), blocks(1, 0..6));
+            assert!(state.workers[P].marked.is_empty());
+            let heard = &state.heard;
+            assert_eq!((heard.marked_blocks, heard.marked_on_bookings), (6, 6));
+            // A mark is no transfer: nothing is in flight for it.
+            assert!(state.transfers.is_empty());
+        }
+        // The round that follows has nothing to add: the mark is set, and the blocks are
+        // not dropped while the request may still be reading them.
+        let (envelopes, sent) = rounded(&shared);
+        assert!(envelopes.is_empty() && sent.is_empty());
+        // After the grace `session_end` drops what the pool holds, marked or not.
+        age(&mut shared.state.lock(), secs(5));
+        let (envelopes, sent) = rounded(&shared);
+        assert_eq!(sent, vec![(D, vec![(Kind::Invalidate, D, vec![103, 102, 101, 100])])]);
+        assert_eq!(envelopes.len(), 1);
+        let state = shared.state.lock();
+        assert_eq!(marked(&state, D), blocks(1, 0..6));
+        let line = state.sessions(&shared.config, Instant::now()).unwrap();
+        assert!(
+            line.contains(
+                " marks 6 marked_blocks 6 cleared_blocks 0 marked_on_bookings 6 repeated_clears 0 \
+                 mark_frames 0 "
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn after_a_prefill_hop_the_mark_rides_on_the_handoff_or_in_the_next_round() {
+        // Session 1's last turn takes the prefill hop. `carriers` says whether the decode
+        // workers act on a hint that a handed-off request carries.
+        let ended = |carriers: bool| {
+            let config = marking(1, |config| config.hop_carriers = carriers);
+            let state = known(&config, 1, 6);
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            let last = words("s1", FINAL, None);
+            // Nothing is marked at the prefill booking: the session has not ended.
+            let actions = shared.book(Some("tcp://p:1"), 1, "last", prompt(1, 6), last);
+            assert!(marks_of(&actions).is_empty());
+            assert!(shared.state.lock().workers.iter().all(|worker| worker.marked.is_empty()));
+            let actions = shared.book(Some("tcp://d0:1"), 2, "last", prompt(1, 6), last);
+            (shared, actions)
+        };
+        // The handoff carries it: at this booking the whole prompt is known.
+        let (shared, actions) = ended(true);
+        assert_eq!(marks_of(&actions), vec![(true, blocks(1, 0..6))]);
+        let (envelopes, _) = rounded(&shared);
+        assert!(envelopes.is_empty());
+        assert_eq!(shared.state.lock().heard.marked_on_bookings, 6);
+        // A handoff that carries nothing: the next round sends the mark to the decode
+        // worker, in an envelope of its own.
+        let (shared, actions) = ended(false);
+        assert!(actions.is_empty());
+        assert!(shared.state.lock().workers[D].marked.is_empty());
+        let (envelopes, sent) = rounded(&shared);
+        let expected = Marks {
+            clear: Vec::new(),
+            set: blocks(1, 0..6),
+        };
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-1", &expected))]);
+        assert!(sent.is_empty());
+        let state = shared.state.lock();
+        assert_eq!(marked(&state, D), blocks(1, 0..6));
+        let heard = &state.heard;
+        assert_eq!((heard.marked_blocks, heard.marked_on_bookings, heard.mark_frames), (6, 0, 1));
+        // The envelope of marks is not counted as one of transfers.
+        assert_eq!(state.counters.direct_frames, 0);
+    }
+
+    #[test]
+    fn a_mark_is_cleared_when_its_session_sends_again_and_after_the_linger() {
+        let config = marking(1, |_| {});
+        let ended = || {
+            let state = known(&config, 1, 8);
+            let shared = Shared {
+                config: config.clone(),
+                state: Mutex::new(state),
+            };
+            let last = words("s1", FINAL, None);
+            shared.book(Some("tcp://d0:1"), 2, "last", prompt(1, 6), last);
+            assert_eq!(marked(&shared.state.lock(), D), blocks(1, 0..6));
+            shared
+        };
+        // A stream that continues after it said it was over: its next booking on the
+        // worker carries the clearing, before the worker stores that turn.
+        let shared = ended();
+        let again = words("s1", None, None);
+        let actions = shared.book(Some("tcp://d0:1"), 2, "again", prompt(1, 8), again);
+        assert_eq!(marks_of(&actions), vec![(false, blocks(1, 0..6))]);
+        {
+            let state = shared.state.lock();
+            assert!(state.workers[D].marked.is_empty());
+            assert_eq!((state.heard.revived, state.heard.cleared_blocks), (1, 6));
+        }
+        // Nothing confirms a mark, and one that stays keeps its block out of the pool for
+        // good. So what a booking cleared is said once more by direct frame, in case the
+        // request never reached the worker. Not while the mark itself, which left on a
+        // request a moment ago, may still be on its way: the frame could overtake it. Once
+        // it has had `MARK_SETTLE`, in the next round whose envelope the socket takes, and
+        // then no more.
+        let expected = Marks {
+            clear: blocks(1, 0..6),
+            set: Vec::new(),
+        };
+        assert!(rounded(&shared).0.is_empty());
+        settle(&mut shared.state.lock(), MARK_SETTLE);
+        assert!(shared.round(7, &mut |_, _| false).is_empty());
+        assert_eq!(shared.state.lock().heard.repeated_clears, 0);
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-2", &expected))]);
+        assert!(rounded(&shared).0.is_empty());
+        {
+            let state = shared.state.lock();
+            let heard = &state.heard;
+            assert_eq!((heard.repeated_clears, heard.cleared_blocks, heard.mark_frames), (6, 6, 1));
+            assert!(state.workers[D].said_again.is_empty());
+        }
+        // If it comes back through the prefill worker, the next round clears the mark on
+        // the decode worker, long before the handoff.
+        let shared = ended();
+        let actions = shared.book(Some("tcp://p:1"), 1, "again", prompt(1, 8), again);
+        assert!(marks_of(&actions).is_empty());
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-1", &expected))]);
+        assert!(shared.state.lock().workers[D].marked.is_empty());
+        // That clearing went by frame a moment after the mark had left on a request, and
+        // may have overtaken it: it is said once more when the mark has had its time.
+        assert!(rounded(&shared).0.is_empty());
+        settle(&mut shared.state.lock(), MARK_SETTLE);
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-2", &expected))]);
+        assert!(rounded(&shared).0.is_empty());
+        assert_eq!(shared.state.lock().heard.repeated_clears, 6);
+        // A session that stays over: the ended prompt is forgotten after the linger, and
+        // with it the worker's marks, which KVCR would otherwise keep for good.
+        let shared = ended();
+        age(&mut shared.state.lock(), ENDED_LINGER - secs(1));
+        settle(&mut shared.state.lock(), ENDED_LINGER - secs(1));
+        assert!(rounded(&shared).0.is_empty());
+        age(&mut shared.state.lock(), secs(1));
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-1", &expected))]);
+        let state = shared.state.lock();
+        assert!(state.workers[D].marked.is_empty() && state.announced.is_empty());
+        // That mark had long arrived: its clearing is said once.
+        assert!(state.workers[D].said_again.is_empty() && state.workers[D].rode.is_empty());
+    }
+
+    #[test]
+    fn a_block_two_sessions_have_booked_is_not_marked_and_a_mark_on_it_is_cleared() {
+        // Sessions 1 and 2 start with the same two blocks, a system prompt, and then go
+        // their own ways (`forked`).
+        let config = marking(1, |_| {});
+        let mut state = known(&config, 1, 6);
+        let other = forked(&mut state, 2, 6);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        // Session 2 has been booked before session 1 ends: the two blocks are shared and
+        // session 1's end marks only its own four.
+        let at = Some("tcp://d0:1");
+        shared.book(at, 2, "b", other.clone(), words("s2", None, None));
+        let actions = shared.book(at, 2, "a", prompt(1, 6), words("s1", FINAL, None));
+        assert_eq!(marks_of(&actions), vec![(true, blocks(1, 2..6))]);
+        assert_eq!(marked(&shared.state.lock(), D), blocks(1, 2..6));
+
+        // The other order: session 1 ends before the plugin has seen a booking of session
+        // 2, so all six blocks are marked. Session 2's first booking makes two of them
+        // shared, and the same booking tells the worker that it may store them again.
+        let mut state = known(&shared.config, 1, 6);
+        let other = forked(&mut state, 2, 6);
+        let shared = Shared {
+            config: shared.config.clone(),
+            state: Mutex::new(state),
+        };
+        let actions = shared.book(at, 2, "a", prompt(1, 6), words("s1", FINAL, None));
+        assert_eq!(marks_of(&actions), vec![(true, blocks(1, 0..6))]);
+        let actions = shared.book(at, 2, "b", other, words("s2", None, None));
+        assert_eq!(marks_of(&actions), vec![(false, blocks(1, 0..2))]);
+        assert_eq!(marked(&shared.state.lock(), D), blocks(1, 2..6));
+        // A request without a session that covers a marked block does the same.
+        let actions = shared.book(at, 2, "c", prompt(1, 3), None);
+        assert_eq!(marks_of(&actions), vec![(false, vec![102])]);
+        assert_eq!(marked(&shared.state.lock(), D), blocks(1, 3..6));
+    }
+
+    #[test]
+    fn a_block_that_a_request_needs_or_an_announced_prompt_keeps_is_not_marked() {
+        let start = Instant::now();
+        let config = marking(1, |_| {});
+        // Session 1 has ended on the decode worker; all eight blocks of its prompt are
+        // known. What is marked, given who else asks for some of them.
+        let wanted = |asks: &dyn Fn(&mut State)| {
+            let mut state = known(&config, 1, 8);
+            tell(&mut state, &config, (Booked::Handoff, D), words("s1", FINAL, None), prompt(1, 8), start);
+            asks(&mut state);
+            let mut wanted: Vec<u64> = state.unwanted(&config, D).into_iter().collect();
+            wanted.sort_unstable();
+            wanted
+        };
+        assert_eq!(wanted(&|_| {}), blocks(1, 0..8));
+        // A request that waits for its prefill hop needs the first three.
+        assert_eq!(
+            wanted(&|state| state.wait("w", blocks(1, 0..3), start)),
+            blocks(1, 3..8)
+        );
+        // A request in its prefill hop needs the first five.
+        assert_eq!(
+            wanted(&|state| state.hop_started("h", &blocks(1, 0..5))),
+            blocks(1, 5..8)
+        );
+        // Another session's announced prompt names the first four, whatever is known of
+        // its next turn: also one that stays on the decode worker has a later turn that
+        // may ask a pool for it.
+        for next in [Some(100), None, Some(0)] {
+            let announce = |state: &mut State| {
+                let said = words("other", CONTINUES, next);
+                tell(state, &config, (Booked::Handoff, D), said, prompt(1, 4), start);
+            };
+            assert_eq!(wanted(&announce), blocks(1, 4..8));
+        }
+        // Nothing is marked on a worker the prompt was not heard at, or on one with no
+        // pool.
+        let state = {
+            let mut state = known(&config, 1, 8);
+            tell(&mut state, &config, (Booked::Handoff, D), words("s1", FINAL, None), prompt(1, 8), start);
+            state
+        };
+        assert!(state.unwanted(&config, P).is_empty());
+        let mut bare = config.clone();
+        bare.workers[D].pool_blocks = 0;
+        assert!(state.unwanted(&bare, D).is_empty());
+    }
+
+    #[test]
+    fn a_prompt_whose_next_turn_stays_on_the_decode_worker_is_not_marked() {
+        let config = marking(1, |_| {});
+        let state = known(&config, 1, 8);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let at = Some("tcp://d0:1");
+        // A turn whose harness says that the next turn is small. The next turn will read
+        // the decode worker's GPU and no pool, but the turn after it may be a large one,
+        // and vLLM offers a block to its KVCR tier only when it writes the block into its
+        // host tier: a deposit that was refused is not made again while the host tier
+        // still has the block. So the decode pool keeps taking the prompt, and only an
+        // ended session's prompt is marked.
+        let actions = shared.book(at, 2, "t1", prompt(1, 4), words("s1", CONTINUES, Some(0)));
+        assert!(marks_of(&actions).is_empty());
+        let actions = shared.book(at, 2, "t2", prompt(1, 6), words("s1", CONTINUES, Some(100)));
+        assert!(marks_of(&actions).is_empty());
+        assert!(rounded(&shared).0.is_empty());
+        {
+            let state = shared.state.lock();
+            assert!(state.workers[D].marked.is_empty());
+            assert_eq!((state.heard.aimed_local, state.heard.aimed_hop), (1, 1));
+        }
+        // The session's end is marked.
+        let actions = shared.book(at, 2, "t3", prompt(1, 8), words("s1", FINAL, None));
+        assert_eq!(marks_of(&actions), vec![(true, blocks(1, 0..8))]);
+    }
+
+    #[test]
+    fn a_turn_that_takes_the_hop_although_its_harness_said_it_would_not_is_served() {
+        // The harness was wrong, or the decode worker lost the prompt: session 1's next
+        // turn, said to be small, is expected to take the prefill hop. Its prefix is in
+        // the decode pool.
+        let config = aimed(1, |config| {
+            config.direct = true;
+            config.prefetch_moves = true;
+        });
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..4), POOL, Instant::now());
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let at = Some("tcp://d0:1");
+        shared.book(at, 2, "t1", prompt(1, 4), words("s1", CONTINUES, Some(0)));
+        // Nothing is sent for the prompt while it is only announced.
+        assert!(rounded(&shared).1.is_empty());
+        assert_eq!(shared.state.lock().heard.sent_blocks, 0);
+        // The request arrives and will take the hop: it is here like any other, and the
+        // round moves its prefix to the prefill pool. The turn costs what it costs
+        // without harness information, and no more.
+        let next = prompt(1, 6);
+        shared.state.lock().credit(&shared.config, &query("t2", 2, &next, 0), Instant::now());
+        assert_eq!(shared.state.lock().waiting.len(), 1);
+        let (_, sent) = rounded(&shared);
+        assert_eq!(sent, vec![(D, vec![(Kind::Move, P, blocks(1, 0..4))])]);
+        // Its prefill booking leaves the announcement in place, as for any prompt, and
+        // its decode booking releases it.
+        shared.book(Some("tcp://p:1"), 1, "t2", prompt(1, 6), words("s1", CONTINUES, Some(100)));
+        assert!(shared.state.lock().announced[0].hopping);
+        shared.book(at, 2, "t2", prompt(1, 6), words("s1", CONTINUES, Some(100)));
+        let state = shared.state.lock();
+        assert_eq!(state.heard.replaced, 1);
+        assert_eq!(state.announced[0].aim, Aim::Hop);
+    }
+
+    #[test]
+    fn marks_that_a_socket_refuses_are_planned_again_and_none_go_to_a_closed_one() {
+        let config = marking(1, |_| {});
+        let state = known(&config, 1, 6);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        // An ended prompt whose handoff carried nothing: the round has six marks to send.
+        shared.book(Some("tcp://p:1"), 1, "last", prompt(1, 6), words("s1", FINAL, None));
+        shared.book(Some("tcp://d0:1"), 2, "last", prompt(1, 6), words("s1", FINAL, None));
+        // The worker's socket refuses the envelope: nothing counts as told.
+        let mut tries = 0;
+        shared.round(7, &mut |_, _| {
+            tries += 1;
+            false
+        });
+        assert_eq!(tries, 1);
+        {
+            let state = shared.state.lock();
+            assert!(state.workers[D].marked.is_empty());
+            let heard = &state.heard;
+            assert_eq!((heard.marked_blocks, heard.mark_frames, heard.refused_mark_frames), (0, 0, 1));
+            // A refused envelope of marks is not a refused envelope of transfers.
+            assert_eq!(state.counters.refused_sends, 0);
+        }
+        // A worker whose socket is known to take no envelope is sent none.
+        shared.reach(&[true, false]);
+        assert!(rounded(&shared).0.is_empty());
+        // Once it takes envelopes again, the same marks go out.
+        shared.reach(&[true, true]);
+        let (envelopes, _) = rounded(&shared);
+        let expected = Marks {
+            clear: Vec::new(),
+            set: blocks(1, 0..6),
+        };
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-2", &expected))]);
+        let state = shared.state.lock();
+        assert_eq!(marked(&state, D), blocks(1, 0..6));
+        assert_eq!((state.heard.marked_blocks, state.heard.mark_frames), (6, 1));
+    }
+
+    #[test]
+    fn blocks_learned_after_the_booking_are_marked_in_the_next_round() {
+        // A final turn prefilled on its decode worker: at its only booking the plugin
+        // knows the first four blocks of its six. The worker's stores teach the other two.
+        let config = marking(1, |_| {});
+        let state = known(&config, 1, 4);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let last = words("s1", FINAL, None);
+        let actions = shared.book(Some("tcp://d0:1"), 2, "last", prompt(1, 6), last);
+        assert_eq!(marks_of(&actions), vec![(true, blocks(1, 0..4))]);
+        {
+            let mut state = shared.state.lock();
+            state.children.insert((Some(103), 1004), 104);
+            state.children.insert((Some(104), 1005), 105);
+        }
+        // The round marks them. Whether that is before the worker deposits them is a race
+        // the plugin cannot close: `session_end` drops what got through.
+        let (envelopes, _) = rounded(&shared);
+        let expected = Marks {
+            clear: Vec::new(),
+            set: vec![104, 105],
+        };
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-1", &expected))]);
+        assert_eq!(marked(&shared.state.lock(), D), blocks(1, 0..6));
+    }
+
+    #[test]
+    fn at_most_max_marked_blocks_are_marked_on_a_worker_and_an_envelope_is_bounded() {
+        let start = Instant::now();
+        let config = marking(1, |config| config.max_prefix_blocks = 1 << 17);
+        let mut state = State::new(config.workers.len());
+        // One ended prompt of more blocks than a worker may be told not to store.
+        let len = MAX_MARKED as u64 + 100;
+        let mut parent = None;
+        for i in 0..len {
+            state.children.insert((parent, 1_000_000 + i), 2_000_000 + i);
+            parent = Some(2_000_000 + i);
+        }
+        let prompt: Vec<u64> = (0..len).map(|i| 1_000_000 + i).collect();
+        tell(&mut state, &config, (Booked::Handoff, D), words("s1", FINAL, None), prompt, start);
+        // One call names what one envelope may hold, lowest hash first.
+        let marks = state.remark(&config, D);
+        assert_eq!(marks.set.len(), MAX_ENVELOPE_BLOCKS);
+        assert_eq!(marks.set[0], 2_000_000);
+        let mut rounds = 1;
+        while !state.remark(&config, D).is_empty() {
+            rounds += 1;
+        }
+        assert_eq!(rounds, MAX_MARKED / MAX_ENVELOPE_BLOCKS);
+        assert_eq!(state.workers[D].marked.len(), MAX_MARKED);
+        // When the prompt is forgotten everything is cleared again, an envelope at a time.
+        age(&mut state, ENDED_LINGER);
+        state.expire(&config, Instant::now());
+        let marks = state.remark(&config, D);
+        assert_eq!((marks.clear.len(), marks.set.len()), (MAX_ENVELOPE_BLOCKS, 0));
+        while !state.remark(&config, D).is_empty() {}
+        assert!(state.workers[D].marked.is_empty());
+        assert_eq!(state.heard.cleared_blocks, MAX_MARKED as u64);
+    }
+
+    #[test]
+    fn without_no_retain_nothing_is_marked() {
+        // The bookings of the tests above, in a plugin that listens to everything else.
+        let config = aimed(1, |config| {
+            config.direct = true;
+            config.announce_moves = true;
+            config.hop_carriers = true;
+        });
+        let state = known(&config, 2, 8);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let at = Some("tcp://d0:1");
+        let mut actions = shared.book(at, 2, "t1", prompt(1, 4), words("s1", CONTINUES, Some(0)));
+        actions.extend(shared.book(at, 2, "t2", prompt(1, 6), words("s1", FINAL, None)));
+        actions.extend(shared.book(Some("tcp://p:1"), 1, "u", prompt(2, 6), words("s2", FINAL, None)));
+        actions.extend(shared.book(at, 2, "u", prompt(2, 6), words("s2", FINAL, None)));
+        assert!(marks_of(&actions).is_empty());
+        let (envelopes, _) = rounded(&shared);
+        for (_, envelope) in &envelopes {
+            assert!(!String::from_utf8_lossy(envelope).contains("kv.no_retain"));
+        }
+        let mut state = shared.state.lock();
+        assert!(state.workers.iter().all(|worker| worker.marked.is_empty()));
+        assert_eq!(state.heard.marked_blocks + state.heard.mark_frames, 0);
+        assert_eq!(state.remark(&shared.config, D), Marks::default());
+    }
+
+    #[test]
+    fn with_several_decode_workers_a_mark_goes_to_the_one_the_prompt_was_heard_at() {
+        let config = marking(2, |_| {});
+        let state = known(&config, 2, 6);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        // Session 1 ends on the first decode worker, session 2 on the second.
+        let actions = shared.book(Some("tcp://d0:1"), 2, "a", prompt(1, 6), words("s1", FINAL, None));
+        assert_eq!(marks_of(&actions), vec![(true, blocks(1, 0..6))]);
+        let actions = shared.book(Some("tcp://d1:1"), 3, "b", prompt(2, 6), words("s2", FINAL, None));
+        assert_eq!(marks_of(&actions), vec![(true, blocks(2, 0..6))]);
+        let state = shared.state.lock();
+        assert_eq!(marked(&state, D), blocks(1, 0..6));
+        assert_eq!(marked(&state, D1), blocks(2, 0..6));
+        assert!(state.workers[P].marked.is_empty());
+    }
+
+    // Tests added after a code review of these three parameters: one per finding.
+
+    /// Sub-agent streams of one trace start with the same blocks, and each is a
+    /// session of its own. The harness spoke for one of them.
+    #[test]
+    fn with_announce_moves_a_block_two_sessions_have_booked_is_copied() {
+        let start = Instant::now();
+        let told = |config: &Config| {
+            let mut state = known(config, 1, 6);
+            // Session 2 starts with session 1's first two blocks and goes its own way.
+            let other = forked(&mut state, 2, 6);
+            state.store(D, &blocks(1, 0..6), POOL, start);
+            // Both have been booked on the decode worker: blocks 100 and 101 are shared.
+            let chain = state.chain(config, prompt(1, 6));
+            state.touch_for(&chain, owner(Some("s1")), start);
+            let chain = state.chain(config, other);
+            assert_eq!(chain[..2], [100, 101]);
+            state.touch_for(&chain, owner(Some("s2")), start);
+            assert!(state.meta[&100].shared && state.meta[&101].shared);
+            assert!(!state.meta[&102].shared);
+            // Session 1 says that a large turn follows.
+            let said = words("s1", CONTINUES, Some(100));
+            tell(&mut state, config, (Booked::Decode, D), said, prompt(1, 6), start);
+            state
+        };
+        let sent = |state: &mut State, config: &Config, now: Instant| {
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.prefetches(config, D, &mut budget, now, &mut actions);
+            actions
+        };
+        let config = aimed(1, |config| config.announce_moves = true);
+        let mut state = told(&config);
+        // The two shared blocks are copied, and at once: a copy takes nothing from a turn
+        // that may still be reading them. Session 1's own blocks wait for the grace.
+        assert_eq!(
+            sent(&mut state, &config, start + secs(1)),
+            vec![(Kind::Prefetch, P, vec![100, 101])]
+        );
+        assert!(state.harness_moved.is_empty());
+        // Then they are moved, and the decode pool keeps the two blocks that session 2's
+        // next request starts with.
+        assert_eq!(
+            sent(&mut state, &config, start + secs(5)),
+            vec![(Kind::Move, P, blocks(1, 2..6))]
+        );
+        assert_eq!(state.harness_moved, blocks(1, 2..6));
+        assert_eq!((state.heard.sent_blocks, state.heard.moved_blocks), (6, 4));
+        // With no grace: one round, the copy before the move.
+        let config = aimed(1, |config| {
+            config.announce_moves = true;
+            config.drop_grace_ms = 0;
+        });
+        let mut state = told(&config);
+        assert_eq!(
+            sent(&mut state, &config, start),
+            vec![
+                (Kind::Prefetch, P, vec![100, 101]),
+                (Kind::Move, P, blocks(1, 2..6)),
+            ]
+        );
+        // Without the parameter the whole prompt is copied.
+        let config = aimed(1, |_| {});
+        let mut state = told(&config);
+        assert_eq!(
+            sent(&mut state, &config, start + secs(1)),
+            vec![(Kind::Prefetch, P, blocks(1, 0..6))]
+        );
+    }
+
+    /// A block that arrives in a pool before any booking covered it has no
+    /// booking's time, so the grace alone would let the blocks a turn computed itself go
+    /// ahead of the head of their prompt.
+    #[test]
+    fn with_announce_moves_a_prompt_is_moved_head_first_or_not_yet() {
+        let start = Instant::now();
+        let config = aimed(1, |config| config.announce_moves = true);
+        // The plugin knows the first four blocks of a six-block prompt, and the decode
+        // pool holds them.
+        let mut state = known(&config, 1, 4);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        let chain = state.chain(&config, prompt(1, 6));
+        assert_eq!(chain, blocks(1, 0..4));
+        // The turn is prefilled on its decode worker, with no hop, and says that a large
+        // turn follows.
+        state.touch_for(&chain, owner(Some("s1")), start);
+        let said = words("s1", CONTINUES, Some(100));
+        let said = tell(&mut state, &config, (Booked::Decode, D), said, prompt(1, 6), start);
+        assert_eq!(said.aim, Aim::Hop);
+        // The worker computes the last two blocks and deposits them a second later.
+        state.children.insert((Some(103), 1004), 104);
+        state.children.insert((Some(104), 1005), 105);
+        let now = start + secs(1);
+        state.store(D, &[104, 105], POOL, now);
+        state.expire(&config, now);
+        assert_eq!(state.announced[0].chain, blocks(1, 0..6));
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.prefetches(&config, D, &mut budget, now, &mut actions);
+        // Within the grace nothing is moved, also not the two blocks that no booking has
+        // covered: without the four before them they are of no use in the prefill pool.
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(state.harness_moved.is_empty());
+        // After the grace the prompt goes in one piece, head first.
+        state.prefetches(&config, D, &mut budget, start + secs(5), &mut actions);
+        assert_eq!(actions, vec![(Kind::Move, P, blocks(1, 0..6))]);
+        assert_eq!(state.heard.moved_blocks, 6);
+    }
+
+    /// A request's hint and a frame on the control socket reach a worker's KVCR
+    /// by two ways that are not ordered.
+    #[test]
+    fn a_clearing_that_may_overtake_a_mark_on_a_request_is_said_again() {
+        let config = marking(1, |_| {});
+        let ended = || {
+            let state = known(&config, 1, 6);
+            let shared = Shared {
+                config: config.clone(),
+                state: Mutex::new(state),
+            };
+            // Session 1's final request, with no prefill hop: the marks ride on the request.
+            let last = words("s1", FINAL, None);
+            let actions = shared.book(Some("tcp://d0:1"), 2, "last", prompt(1, 6), last);
+            assert_eq!(marks_of(&actions), vec![(true, blocks(1, 0..6))]);
+            shared
+        };
+        let cleared = Marks {
+            clear: blocks(1, 0..3),
+            set: Vec::new(),
+        };
+        // While that request is on its way to the worker, a request that starts with the
+        // first three blocks begins to wait for its prefill hop, and the next round clears
+        // the three by direct frame.
+        let shared = ended();
+        shared.state.lock().wait("w", blocks(1, 0..3), Instant::now());
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-1", &cleared))]);
+        assert_eq!(marked(&shared.state.lock(), D), blocks(1, 3..6));
+        // If the frame reaches the worker's KVCR before the request does, the mark is set
+        // after it was cleared, and stays. Nothing more is said while the request may be on
+        // its way.
+        assert!(rounded(&shared).0.is_empty());
+        assert_eq!(shared.state.lock().heard.repeated_clears, 0);
+        // When it has had `MARK_SETTLE`, the clearing is said once more, and then no more.
+        settle(&mut shared.state.lock(), MARK_SETTLE);
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-2", &cleared))]);
+        assert!(rounded(&shared).0.is_empty());
+        {
+            let state = shared.state.lock();
+            assert_eq!(state.heard.repeated_clears, 3);
+            assert!(state.workers[D].said_again.is_empty() && state.workers[D].rode.is_empty());
+            assert_eq!(marked(&state, D), blocks(1, 3..6));
+        }
+        // A mark that had that time before it was cleared has arrived: one clearing.
+        let shared = ended();
+        settle(&mut shared.state.lock(), MARK_SETTLE);
+        shared.state.lock().wait("w", blocks(1, 0..3), Instant::now());
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-1", &cleared))]);
+        settle(&mut shared.state.lock(), MARK_SETTLE);
+        assert!(rounded(&shared).0.is_empty());
+        assert_eq!(shared.state.lock().heard.repeated_clears, 0);
+        // A frame that the socket refuses is planned again, and its clearing is still
+        // said again afterwards.
+        let shared = ended();
+        shared.state.lock().wait("w", blocks(1, 0..3), Instant::now());
+        assert!(shared.round(7, &mut |_, _| false).is_empty());
+        assert_eq!(marked(&shared.state.lock(), D), blocks(1, 0..6));
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-2", &cleared))]);
+        settle(&mut shared.state.lock(), MARK_SETTLE);
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-3", &cleared))]);
+    }
+
+    /// A clearing that waits to be said again is dropped when
+    /// its block is marked again. Said after the new mark, it would take that away.
+    #[test]
+    fn a_clearing_is_not_said_again_for_a_block_that_was_marked_again() {
+        let config = marking(1, |_| {});
+        let state = known(&config, 1, 8);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let at = Some("tcp://d0:1");
+        // The stream ends, sends again, which clears its marks on that booking, and ends
+        // again before the next round: its blocks are marked once more.
+        shared.book(at, 2, "last", prompt(1, 6), words("s1", FINAL, None));
+        let actions = shared.book(at, 2, "again", prompt(1, 8), words("s1", None, None));
+        assert_eq!(marks_of(&actions), vec![(false, blocks(1, 0..6))]);
+        assert_eq!(shared.state.lock().workers[D].said_again.len(), 6);
+        let actions = shared.book(at, 2, "over", prompt(1, 8), words("s1", FINAL, None));
+        assert_eq!(marks_of(&actions), vec![(true, blocks(1, 0..8))]);
+        settle(&mut shared.state.lock(), MARK_SETTLE);
+        assert!(rounded(&shared).0.is_empty());
+        let state = shared.state.lock();
+        assert_eq!(marked(&state, D), blocks(1, 0..8));
+        assert_eq!(state.heard.repeated_clears, 0);
+        assert!(state.workers[D].said_again.is_empty());
+    }
+
+    /// A worker that restarts has no marks, and the plugin learns of a restart
+    /// only from its event stream, which skips.
+    #[test]
+    fn after_a_workers_inventory_is_reset_its_marks_are_sent_again() {
+        let config = marking(1, |_| {});
+        let state = known(&config, 1, 6);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let last = words("s1", FINAL, None);
+        // After a hop whose handoff carries nothing: the round sends the marks.
+        shared.book(Some("tcp://p:1"), 1, "last", prompt(1, 6), last);
+        shared.book(Some("tcp://d0:1"), 2, "last", prompt(1, 6), last);
+        let set = Marks {
+            clear: Vec::new(),
+            set: blocks(1, 0..6),
+        };
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-1", &set))]);
+        assert!(rounded(&shared).0.is_empty());
+        // The decode worker's event stream skips (what `observe` does then): none of its
+        // marks counts as told any more, and the next round marks again what is still not
+        // to be stored.
+        shared.state.lock().clear(D, GPU | HOST | POOL);
+        assert!(marked(&shared.state.lock(), D).is_empty());
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-2", &set))]);
+        assert_eq!(marked(&shared.state.lock(), D), blocks(1, 0..6));
+        assert!(rounded(&shared).0.is_empty());
+        // If the worker did not restart, its KVCR still has every mark. One that was due
+        // to be cleared when the stream skipped is cleared in the same envelope: here the
+        // three blocks that a request has begun to wait for.
+        shared.state.lock().wait("w", blocks(1, 0..3), Instant::now());
+        shared.state.lock().clear(D, GPU | HOST | POOL);
+        let both = Marks {
+            clear: blocks(1, 0..3),
+            set: blocks(1, 3..6),
+        };
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-3", &both))]);
+        assert_eq!(marked(&shared.state.lock(), D), blocks(1, 3..6));
+        // A reset of the engine's own tiers alone leaves the marks: they are KVCR's.
+        shared.state.lock().clear(D, GPU | HOST);
+        assert_eq!(marked(&shared.state.lock(), D), blocks(1, 3..6));
+        assert!(rounded(&shared).0.is_empty());
+    }
+
+    /// `a_prompt_whose_next_turn_stays_on_the_decode_worker_is_not_sent_for`
+    /// asks an empty prefill pool, where no room has to be made for anything.
+    #[test]
+    fn no_room_is_made_in_a_full_prefill_pool_for_a_local_prompt() {
+        let start = Instant::now();
+        // The prefill pool of ten is full of blocks nobody asks for, and the decode pool
+        // holds the four blocks of session 2's announced prompt.
+        let dropped = |next: Option<u64>| {
+            let config = aimed(1, |_| {});
+            let mut state = known(&config, 3, 10);
+            state.store(P, &blocks(3, 0..10), POOL, start);
+            state.store(D, &blocks(2, 0..4), POOL, start);
+            let said = words("s2", CONTINUES, next);
+            tell(&mut state, &config, (Booked::Handoff, D), said, prompt(2, 4), start);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.make_room(&config, P, &mut budget, start, &mut actions);
+            actions
+        };
+        // A prefill hop ahead, or nothing known: room is made for the four blocks, as without
+        // the header.
+        let room: Transfers = vec![(Kind::Invalidate, P, blocks(3, 0..4))];
+        assert_eq!(dropped(Some(100)), room);
+        assert_eq!(dropped(None), room);
+        // The next turn stays on the decode worker: the prompt is not sent here, and
+        // nothing is dropped for it.
+        assert!(dropped(Some(4)).is_empty());
+    }
+
+    /// With `announce_one_copy`, the announcement that the
+    /// prefill pool would give up first keeps its second copy in the decode pool.
+    #[test]
+    fn a_local_prompt_is_not_the_announcement_that_keeps_its_second_copy() {
+        let start = Instant::now();
+        // Three announced sessions, each with two blocks in the prefill pool and four in
+        // the decode pool. Sessions 1 and 2 have a prefill hop ahead; session 3, announced
+        // last, stays on the decode worker.
+        let config = aimed(1, |config| config.announce_one_copy = true);
+        let mut state = known(&config, 3, 6);
+        for session in 1..=3 {
+            state.store(P, &blocks(session, 0..2), POOL, start);
+            state.store(D, &blocks(session, 0..4), POOL, start);
+        }
+        let at = (Booked::Handoff, D);
+        tell(&mut state, &config, at, words("s1", CONTINUES, Some(100)), prompt(1, 4), start);
+        tell(&mut state, &config, at, words("s2", CONTINUES, Some(100)), prompt(2, 4), start);
+        tell(&mut state, &config, at, words("s3", CONTINUES, Some(4)), prompt(3, 4), start);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(&config, D, &mut budget, start, &mut actions);
+        // Session 3's prompt is not kept in the prefill pool, so it is not the one that
+        // gives way there first: that is session 2's, the newest that is kept, and session
+        // 2 keeps its second copies. Session 1's go. Session 3's copy on the decode worker
+        // is left alone.
+        assert_eq!(actions, vec![(Kind::Invalidate, D, vec![100, 101])]);
+        assert_eq!(state.heard.copy_blocks, 2);
+    }
+
+    /// A prompt whose next turn stays on the decode worker
+    /// is an ordinary prompt for every pool, the decode pool included: `spill` moves it out
+    /// of a tight decode pool like a prompt nobody announced. Without the aim every announced
+    /// prompt is left in place.
+    #[test]
+    fn spill_treats_a_local_prompt_as_one_nobody_announced() {
+        let start = Instant::now();
+        let spilled = |next: Option<u64>| {
+            let config = aimed(1, |config| config.spill = true);
+            let mut state = known(&config, 1, 9);
+            // Nine of the decode pool's ten slots: at the high watermark.
+            state.store(D, &blocks(1, 0..9), POOL, start);
+            let chain = state.chain(&config, prompt(1, 9));
+            state.touch_for(&chain, owner(Some("s1")), start);
+            let said = words("s1", CONTINUES, next);
+            tell(&mut state, &config, (Booked::Decode, D), said, prompt(1, 9), start);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            state.spill(&config, D, &mut budget, start + secs(1), &mut actions);
+            actions
+        };
+        // Nothing known of the next turn, or a prefill hop ahead: the announced prompt
+        // stays where it is.
+        assert!(spilled(None).is_empty());
+        assert!(spilled(Some(100)).is_empty());
+        // The next turn stays on the decode worker: the prompt's tail is moved to the
+        // prefill pool, as that of a prompt nobody announced would be.
+        let actions = spilled(Some(0));
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        let (kind, target, hashes) = &actions[0];
+        assert_eq!((*kind, *target), (Kind::Move, P));
+        assert!(!hashes.is_empty() && hashes.iter().all(|hash| blocks(1, 0..9).contains(hash)));
+    }
+
+    /// `build_hints` reads a request's words with `harness_words` from the
+    /// session the router hands it, and no test can build that booking's context outside
+    /// the router. This is the path from the headers the frontend captured to `Words`.
+    #[test]
+    fn the_next_turns_size_is_read_from_the_headers_the_frontend_captured() {
+        let session = |id: &str, last: Option<bool>, headers: Vec<(&str, Vec<&str>)>| {
+            let headers: BTreeMap<String, Vec<String>> = headers
+                .into_iter()
+                .map(|(name, values)| {
+                    (name.to_string(), values.into_iter().map(str::to_string).collect())
+                })
+                .collect();
+            SessionContext::new(id.to_string(), None, last, None).with_agent_headers(Arc::new(headers))
+        };
+        let read = |header: &str, session: &SessionContext| {
+            harness_words(header, Some(session))
+                .map(|words| (words.session.to_string(), words.last, words.next_tokens))
+        };
+        let name = "s1".to_string();
+        // The frontend hands over every header of the two families, lower case.
+        let said = session(
+            "s1",
+            CONTINUES,
+            vec![(NEXT, vec!["30016"]), ("x-claude-code-session-id", vec!["abc"])],
+        );
+        assert_eq!(read(NEXT, &said), Some((name.clone(), CONTINUES, Some(30016))));
+        // Without the parameter the header is not read.
+        assert_eq!(read("", &said), Some((name.clone(), CONTINUES, None)));
+        // A header that did not come, one said twice, a value that is no number, and a
+        // session with no captured headers: the session and its word, and no size.
+        assert_eq!(read("x-claude-code-next", &said), Some((name.clone(), CONTINUES, None)));
+        let twice = session("s1", FINAL, vec![(NEXT, vec!["1", "2"])]);
+        assert_eq!(read(NEXT, &twice), Some((name.clone(), FINAL, None)));
+        let word = session("s1", None, vec![(NEXT, vec!["many"])]);
+        assert_eq!(read(NEXT, &word), Some((name.clone(), None, None)));
+        let bare = SessionContext::new("s1".to_string(), None, CONTINUES, None);
+        assert_eq!(read(NEXT, &bare), Some((name, CONTINUES, None)));
+        // A request without an agent session says nothing.
+        assert!(harness_words(NEXT, None).is_none());
+        let nameless = session("", CONTINUES, vec![(NEXT, vec!["5"])]);
+        assert!(harness_words(NEXT, Some(&nameless)).is_none());
+    }
+
+    // `reuse_limit_header`.
+
+    /// The header these tests name: the leading tokens of a prompt that a later request
+    /// will start with.
+    const LIMIT: &str = "x-claude-code-reuse-prefix-tokens";
+
+    /// `harness` with the reuse limit listened to. A block is four tokens (`parameters`).
+    fn limited(decodes: usize, switch: impl Fn(&mut Config)) -> Config {
+        harness(decodes, |config| {
+            config.reuse_limit_header = LIMIT.to_string();
+            switch(config);
+        })
+    }
+
+    /// What the plugin hears at a booking of the request `id` with `prompt` on `worker`,
+    /// whose harness said `said` and gave the reuse limit `limit` in tokens, as
+    /// `Shared::book_with` passes it on: first the tails the prompt runs past are taken
+    /// back, then the harness is listened to.
+    fn hear(
+        state: &mut State,
+        config: &Config,
+        (booked, worker): (Booked, usize),
+        said: Option<Words<'_>>,
+        (id, limit): (&str, Option<u64>),
+        prompt: Vec<u64>,
+        now: Instant,
+    ) -> Said {
+        let chain = state.chain(config, prompt.iter().copied());
+        state.overrun(config, id, &prompt);
+        state.listen_to(config, (booked, Some(worker)), said.unwrap(), (id, limit), &prompt, &chain, now)
+    }
+
+    /// The tails that are remembered: the request each is of, its limit in blocks, and the
+    /// blocks it speaks of.
+    fn tails(state: &State) -> Vec<(String, usize, Vec<u64>)> {
+        let tails = state.announced.iter().filter(|entry| entry.tail());
+        tails
+            .map(|entry| {
+                (entry.tail_of.clone().unwrap(), entry.dead_from, entry.spoken().to_vec())
+            })
+            .collect()
+    }
+
+    /// What `worker`'s pool is told to drop at `now` because of what a harness said.
+    fn dropped(state: &mut State, config: &Config, worker: usize, now: Instant) -> Vec<u64> {
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.drops(config, worker, &mut budget, now, &mut actions);
+        actions.into_iter().flat_map(|(_, _, hashes)| hashes).collect()
+    }
+
+    #[test]
+    fn the_reuse_limit_parameter_is_off_unless_asked_for_and_is_checked() {
+        let config: Config = serde_json::from_value(parameters(1, 10)).unwrap();
+        assert!(config.reuse_limit_header.is_empty());
+        let end = |v: &mut serde_json::Value| v["session_end"] = true.into();
+        // The header is named, and the name is one the frontend captures.
+        for name in [LIMIT, "x-codex-reuse-prefix", "x-claude-code-keep2", ""] {
+            assert!(
+                check(|v| {
+                    end(v);
+                    v["reuse_limit_header"] = name.into();
+                })
+                .is_ok(),
+                "{name}"
+            );
+        }
+        for name in [
+            "x-dynamo-kv-reuse-tokens",
+            "X-Claude-Code-Reuse",
+            "x-claude-code-",
+            "x-codex-",
+            "reuse",
+            "x-claude-code-reuse tokens",
+            "x-claude-code-reuse_tokens",
+        ] {
+            assert_eq!(
+                check(|v| {
+                    end(v);
+                    v["reuse_limit_header"] = name.into();
+                }),
+                Err("reuse_limit_header must be a header the frontend captures: lower case, \
+                     x-claude-code-... or x-codex-..."
+                    .to_string()),
+                "{name}"
+            );
+        }
+        assert!(
+            check(|v| {
+                end(v);
+                v["reuse_limit_header"] = 1.into();
+            })
+            .is_err()
+        );
+        // Not a header of those families that the frontend reads the session from.
+        for name in SESSION_HEADERS {
+            assert_eq!(
+                check(|v| {
+                    end(v);
+                    v["reuse_limit_header"] = name.into();
+                }),
+                Err("reuse_limit_header must not be a header the frontend reads the session from"
+                    .to_string()),
+                "{name}"
+            );
+        }
+        // The tail is dropped by the code that drops an ended prompt: without `session_end`
+        // the header would be read and nothing dropped. Announcements alone are not enough.
+        assert_eq!(
+            check(|v| v["reuse_limit_header"] = LIMIT.into()),
+            Err("reuse_limit_header needs session_end".to_string())
+        );
+        let announce = |v: &mut serde_json::Value| {
+            v["prefetch"] = true.into();
+            v["local_prefill_tokens"] = 2048.into();
+            v["announce_ttl_ms"] = 300_000.into();
+        };
+        assert_eq!(
+            check(|v| {
+                announce(v);
+                v["reuse_limit_header"] = LIMIT.into();
+            }),
+            Err("reuse_limit_header needs session_end".to_string())
+        );
+        // One header cannot say two things.
+        assert_eq!(
+            check(|v| {
+                announce(v);
+                end(v);
+                v["next_turn_header"] = NEXT.into();
+                v["reuse_limit_header"] = NEXT.into();
+            }),
+            Err("reuse_limit_header must not be next_turn_header's name".to_string())
+        );
+        // It needs none of the other harness parameters and refuses none of them.
+        assert!(
+            check(|v| {
+                announce(v);
+                end(v);
+                v["next_turn_header"] = NEXT.into();
+                v["announce_moves"] = true.into();
+                v["announce_one_copy"] = true.into();
+                v["direct"] = true.into();
+                v["no_retain"] = true.into();
+                v["reuse_limit_header"] = LIMIT.into();
+            })
+            .is_ok()
+        );
+        assert!(check(|v| v["reuse_limit_headers"] = LIMIT.into()).is_err());
+        // Parameter strings as a launcher passes them, each with the parameter added. The
+        // move layout with stream over alone, with the aimed copy, the aimed move and marks;
+        // and the reserve layout with stream over, and with announcements, the aim and marks.
+        let land = concat!(
+            r#"{"insure":true,"prefetch":true,"prefetch_moves":true,"pool_headroom_blocks":128,"#,
+            r#""waiting_ttl_ms":600000,"max_actions_per_booking":8,"max_inflight_blocks":1024,"#,
+            r#""direct":true,"prefetch_over_gpu":true,"prefetch_booked":true,"#,
+            r#""prefetch_queue_order":true,"release_promoted":true"#,
+        );
+        let reserve = concat!(
+            r#"{"insure":true,"spill":true,"spill_whole_prompts":true,"high_watermark":0.9,"#,
+            r#""low_watermark":0.8,"min_idle_ms":2000,"max_actions_per_booking":8,"#,
+            r#""max_inflight_blocks":1024,"direct":true,"session_end":true"#,
+        );
+        let both = r#""announce_ttl_ms":300000,"session_end":true"#;
+        let next = r#""next_turn_header":"x-claude-code-next-input-tokens""#;
+        let limit = r#""reuse_limit_header":"x-claude-code-reuse-prefix-tokens""#;
+        let arms = [
+            format!(r#"{land},"session_end":true,{limit}}}"#),
+            format!(r#"{land},{both},{limit}}}"#),
+            format!(r#"{land},{both},{next},{limit}}}"#),
+            format!(r#"{land},{both},{next},"announce_moves":true,{limit}}}"#),
+            format!(r#"{land},{both},{next},"announce_moves":true,"no_retain":true,{limit}}}"#),
+            format!(r#"{reserve},{limit}}}"#),
+            format!(
+                r#"{reserve},"pool_headroom_blocks":128,"announce_ttl_ms":300000,{next},"no_retain":true,{limit}}}"#
+            ),
+        ];
+        for arm in arms {
+            let mut value = parameters(1, 2831);
+            value["workers"][0]["pool_blocks"] = 2696.into();
+            value["local_prefill_tokens"] = 4332.into();
+            value["hop_carriers"] = true.into();
+            let arm: serde_json::Value = serde_json::from_str(&arm).unwrap();
+            for (key, setting) in arm.as_object().unwrap() {
+                value[key.as_str()] = setting.clone();
+            }
+            let config: Config = serde_json::from_value(value).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.reuse_limit_header, LIMIT);
+        }
+    }
+
+    #[test]
+    fn with_the_reuse_limit_parameter_off_the_reuse_limit_changes_nothing() {
+        let start = Instant::now();
+        // The same bookings and rounds with and without a limit, in a plugin that has every
+        // other harness parameter on and does not listen to the limit.
+        let run = |limit: [Option<u64>; 4]| {
+            let config = marking(1, |config| {
+                config.announce_moves = true;
+                config.drop_grace_ms = 0;
+            });
+            assert!(config.reuse_limit_header.is_empty());
+            let mut state = known(&config, 3, 6);
+            for session in 1..=3 {
+                state.store(D, &blocks(session, 0..4), POOL, start);
+            }
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            let mut out = Vec::new();
+            let say = [
+                ("tcp://d0:1", "a", 1, words("s1", CONTINUES, Some(8)), limit[0]),
+                ("tcp://p:1", "b", 2, words("s2", None, None), limit[1]),
+                ("tcp://d0:1", "b", 2, words("s2", None, None), limit[1]),
+                ("tcp://d0:1", "c", 3, words("s3", FINAL, None), limit[2]),
+                ("tcp://d0:1", "d", 1, words("s1", CONTINUES, Some(0)), limit[3]),
+            ];
+            for (control, id, session, said, limit) in say {
+                let router_id = if control == "tcp://p:1" { 1 } else { 2 };
+                let prompt = prompt(session, if id == "d" { 6 } else { 4 });
+                out.push(format!(
+                    "{:?}",
+                    shared.book_with(Some(control), router_id, id, prompt, said, limit)
+                ));
+                let (envelopes, sent) = rounded(&shared);
+                out.push(format!("{envelopes:?} {sent:?}"));
+            }
+            let state = shared.state.lock();
+            let entries: Vec<(String, Vec<u64>, Vec<u64>, bool, usize, bool)> = state
+                .announced
+                .iter()
+                .map(|entry| {
+                    let (prompt, chain) = (entry.prompt.clone(), entry.chain.clone());
+                    (entry.session.clone(), prompt, chain, entry.live(), entry.dead_from, entry.tail())
+                })
+                .collect();
+            assert!(entries.iter().all(|entry| entry.4 == 0 && !entry.5));
+            assert!(state.distrusted.is_empty() && state.distrust_order.is_empty());
+            let heard = &state.heard;
+            assert_eq!((heard.limited, heard.limits_unread, heard.limit_overruns), (0, 0, 0));
+            out.push(state.sessions(&shared.config, start).unwrap());
+            out.push(format!("{entries:?}"));
+            out
+        };
+        let plain = run([None; 4]);
+        assert_eq!(run([Some(0), Some(4), Some(8), Some(0)]), plain);
+        assert_eq!(run([Some(8), None, Some(u64::MAX), Some(100)]), plain);
+        // The line as it is without the parameter, to its last field, with something in it.
+        assert!(plain.iter().any(|line| line.contains("kv.no_retain")));
+        let line = &plain[plain.len() - 2];
+        assert_eq!(line.rsplit(' ').nth(1), Some("refused_mark_frames"), "{line}");
+        assert!(!line.contains("limit") && !line.contains("tail"), "{line}");
+    }
+
+    #[test]
+    fn with_reuse_limit_header_a_request_that_continues_announces_its_prompt_as_far_as_the_limit() {
+        let start = Instant::now();
+        let config = limited(1, |_| {});
+        let mut state = known(&config, 6, 6);
+        let at = (Booked::Handoff, D);
+        // A later request starts with the first three blocks, twelve tokens, of this prompt
+        // of six: those are announced and kept, and no more.
+        let said = hear(&mut state, &config, at, words("s1", CONTINUES, None), ("a", Some(12)), prompt(1, 6), start);
+        assert_eq!((said.announced, said.limited), (Some((3, 3)), Some((3, 3, 3))));
+        assert_eq!(kept(&state, start), blocks(1, 0..3));
+        let live: Vec<&Announced> = state.announced.iter().filter(|entry| entry.live()).collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!((&live[0].prompt, &live[0].chain), (&prompt(1, 3), &blocks(1, 0..3)));
+        assert_eq!((live[0].dead_from, live[0].tail()), (0, false));
+        // A limit that cuts a block keeps the block: thirteen tokens are four blocks.
+        let said = hear(&mut state, &config, at, words("s2", CONTINUES, None), ("b", Some(13)), prompt(2, 6), start);
+        assert_eq!((said.announced, said.limited), (Some((4, 4)), Some((4, 2, 2))));
+        // The whole prompt, or more than it: as without a limit, and nothing is a tail.
+        for (session, id, tokens) in [("s3", "c", 24), ("s4", "d", 1000)] {
+            let number = session[1..].parse().unwrap();
+            let said = hear(&mut state, &config, at, words(session, CONTINUES, None), (id, Some(tokens)), prompt(number, 6), start);
+            assert_eq!((said.announced, said.limited), (Some((6, 6)), None));
+        }
+        // "Next turn coming" with a limit of 0: the number says which blocks, and it says
+        // none. Nothing is announced and the whole prompt is a tail.
+        let said = hear(&mut state, &config, at, words("s5", CONTINUES, None), ("e", Some(0)), prompt(5, 6), start);
+        assert_eq!((said.announced, said.limited), (None, Some((0, 6, 6))));
+        // No number: as without the parameter, and counted.
+        let said = hear(&mut state, &config, at, words("s6", CONTINUES, None), ("f", None), prompt(6, 6), start);
+        assert_eq!((said.announced, said.limited), (Some((6, 6)), None));
+        let heard = &state.heard;
+        assert_eq!((heard.announced, heard.limited, heard.tail_blocks), (5, 3, 11));
+        assert_eq!((heard.limits_unread, heard.limits_distrusted), (1, 0));
+        assert_eq!(
+            tails(&state),
+            vec![
+                ("a".to_string(), 3, blocks(1, 3..6)),
+                ("b".to_string(), 4, blocks(2, 4..6)),
+                ("e".to_string(), 0, blocks(5, 0..6)),
+            ]
+        );
+        // Only the announced blocks are sent to the prefill pool: the decode pool holds all
+        // six of session 1's, and three are copied.
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.prefetches(&config, D, &mut budget, start, &mut actions);
+        assert_eq!(actions, vec![(Kind::Prefetch, P, blocks(1, 0..3))]);
+        // The announcement is released by the session's next decode booking whose prompt
+        // starts with what was announced, which is now the three blocks: a turn that goes
+        // its own way after them continues it, and runs past no limit.
+        let next = forked(&mut state, 3, 5);
+        let said = hear(&mut state, &config, at, words("s1", None, None), ("g", Some(0)), next, start + secs(1));
+        assert_eq!(said.announced, None);
+        assert_eq!((state.heard.replaced, state.heard.limit_overruns), (1, 0));
+        assert!(!state.announced.iter().any(|entry| entry.live() && entry.session == "s1"));
+        // Without the parameter the same words announce the whole prompt.
+        let plain = harness(1, |_| {});
+        let mut state = known(&plain, 1, 6);
+        let said = hear(&mut state, &plain, at, words("s1", CONTINUES, None), ("a", Some(12)), prompt(1, 6), start);
+        assert_eq!((said.announced, said.limited), (Some((6, 6)), None));
+        assert!(tails(&state).is_empty());
+    }
+
+    #[test]
+    fn the_blocks_beyond_the_limit_are_dropped_from_every_pool_after_the_grace() {
+        let config = limited(1, |config| config.direct = true);
+        let start = Instant::now();
+        let mut state = known(&config, 1, 6);
+        // Session 1 has announced a prompt of four blocks: two that its other requests
+        // share and two of its own (`forked`). Both pools hold it, and six blocks of
+        // another request of the session that starts with the same two.
+        let turn = forked(&mut state, 2, 4);
+        for worker in [P, D] {
+            state.store(worker, &blocks(1, 0..6), POOL, start);
+            state.store(worker, &[502, 503], POOL, start);
+        }
+        let at = (Booked::Handoff, D);
+        let said = hear(&mut state, &config, at, words("s1", CONTINUES, None), ("t", Some(16)), turn, start);
+        assert_eq!((said.announced, said.limited), (Some((4, 4)), None));
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let config = &shared.config;
+        // A one-off call of the session, six blocks, booked on its decode worker with no
+        // prefill hop. Its harness says nothing of the session and that a later request
+        // starts with its first two blocks.
+        let call = words("s1", None, None);
+        let actions = shared.book_with(Some("tcp://d0:1"), 2, "a", prompt(1, 6), call, Some(8));
+        assert!(actions.is_empty());
+        {
+            let state = shared.state.lock();
+            assert_eq!(tails(&state), vec![("a".to_string(), 2, blocks(1, 2..6))]);
+            let heard = &state.heard;
+            assert_eq!((heard.limited, heard.tail_blocks, heard.ended_sessions), (1, 4, 0));
+            // The session's announcement is left alone, which `true` would have ended.
+            assert_eq!(state.announced.iter().filter(|entry| entry.live()).count(), 1);
+            // With no hop the request still reads its prefix from the pools: the tail is
+            // kept for the grace like the prompt of a final request.
+            assert_eq!(kept(&state, Instant::now()), vec![100, 101, 102, 103, 104, 105, 502, 503]);
+        }
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        // When the grace is over the prefill pool is told to drop the tail, the last block
+        // first, and not the two blocks below the limit. The decode pool's copies wait for
+        // that to be confirmed: a block is named in one action at a time.
+        age(&mut shared.state.lock(), secs(5));
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(sent, vec![(P, vec![(Kind::Invalidate, P, vec![105, 104, 103, 102])])]);
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        {
+            let mut state = shared.state.lock();
+            let gone = removed_event(&[105, 104, 103, 102], Some("CPU"), Some("kvcr"));
+            state.apply(config, P, gone, Instant::now());
+        }
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(sent, vec![(D, vec![(Kind::Invalidate, D, vec![105, 104, 103, 102])])]);
+        {
+            let mut state = shared.state.lock();
+            let gone = removed_event(&[105, 104, 103, 102], Some("CPU"), Some("kvcr"));
+            state.apply(config, D, gone, Instant::now());
+            assert_eq!((state.workers[P].pool, state.workers[D].pool), (4, 4));
+            let heard = &state.heard;
+            assert_eq!((heard.tail_dropped_blocks, heard.ended_blocks), (8, 8));
+            // A block of the tail that reaches a pool later is dropped as well, while the
+            // tail is remembered.
+            state.store(D, &[104, 105], POOL, Instant::now());
+        }
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(sent, vec![(D, vec![(Kind::Invalidate, D, vec![105, 104])])]);
+        let state = shared.state.lock();
+        assert_eq!(kept(&state, Instant::now()), vec![100, 101, 502, 503]);
+        let line = state.sessions(config, Instant::now()).unwrap();
+        assert!(
+            line.ends_with(
+                " | limited 1 tail_blocks 4 tail_dropped_blocks 10 limit_overruns 0 \
+                 limits_unread 0 limits_distrusted 0 tails 1 distrusted 0"
+            ),
+            "{line}"
+        );
+        drop(state);
+
+        // After a prefill hop the request has read its prompt when it is booked on its
+        // decode worker: the tail is not kept from that booking on.
+        let config = limited(1, |_| {});
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        hear(&mut state, &config, at, words("s1", None, None), ("b", Some(8)), prompt(1, 6), start);
+        assert!(kept(&state, start).is_empty());
+        assert_eq!(dropped(&mut state, &config, D, start), vec![105, 104, 103, 102]);
+        // With no hop it is kept for `drop_grace_ms` and dropped then.
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        let at = (Booked::Decode, D);
+        hear(&mut state, &config, at, words("s1", None, None), ("c", Some(8)), prompt(1, 6), start);
+        assert_eq!(kept(&state, start + secs(4)), blocks(1, 2..6));
+        assert!(dropped(&mut state, &config, D, start + secs(4)).is_empty());
+        assert_eq!(dropped(&mut state, &config, D, start + secs(5)), vec![105, 104, 103, 102]);
+    }
+
+    #[test]
+    fn a_tail_block_that_is_needed_announced_or_shared_is_not_dropped() {
+        let start = Instant::now();
+        let at = (Booked::Handoff, D);
+        let call = |state: &mut State, config: &Config| {
+            let said = words("s1", None, None);
+            hear(state, config, at, said, ("a", Some(8)), prompt(1, 6), start)
+        };
+        // A request that waits for its prefill hop needs two blocks of the tail.
+        let config = limited(1, |_| {});
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        call(&mut state, &config);
+        state.wait("w", vec![100, 101, 102, 103], start);
+        assert_eq!(dropped(&mut state, &config, D, start), vec![105, 104]);
+
+        // A live announcement names two blocks of the tail, and it is one whose next turn
+        // stays on the decode worker: such a prompt is not among the kept blocks, which is
+        // right for an ended session and would not be for a session that goes on.
+        let config = limited(1, |config| config.next_turn_header = NEXT.to_string());
+        let mut state = known(&config, 1, 6);
+        let other = forked(&mut state, 4, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        let said = hear(&mut state, &config, at, words("s2", CONTINUES, Some(0)), ("o", Some(24)), other, start);
+        assert_eq!(said.aim, Aim::Local);
+        assert!(kept(&state, start).is_empty());
+        call(&mut state, &config);
+        assert_eq!(dropped(&mut state, &config, D, start), vec![105, 104]);
+        // Nor is such a block marked.
+        let unwanted = state.unwanted(&config, D);
+        assert!(!unwanted.contains(&102) && !unwanted.contains(&103) && unwanted.contains(&105));
+        // When that prompt is released they go too. Here session 2 rewrites its history
+        // after its first block: its new prompt takes the place of the announcement, and
+        // runs past no limit.
+        for hash in [105, 104] {
+            state.transfers.remove(&hash);
+        }
+        let rewritten = forked(&mut state, 1, 3);
+        hear(&mut state, &config, at, words("s2", CONTINUES, Some(0)), ("p", Some(12)), rewritten, start + secs(1));
+        assert_eq!((state.heard.rewritten, state.heard.limit_overruns), (1, 0));
+        assert_eq!(dropped(&mut state, &config, D, start + secs(1)), vec![105, 104, 103, 102]);
+
+        // Bookings of two sessions have covered the first block of the tail.
+        let config = limited(1, |_| {});
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        state.touch_for(&blocks(1, 0..6), owner(Some("s1")), start);
+        state.touch_for(&blocks(1, 0..3), owner(Some("s2")), start);
+        call(&mut state, &config);
+        assert_eq!(dropped(&mut state, &config, D, start + secs(5)), vec![105, 104, 103]);
+        assert!(!state.unwanted(&config, D).contains(&102));
+    }
+
+    #[test]
+    fn no_tail_is_made_at_a_prefill_booking_and_the_limit_of_a_final_request_is_not_read() {
+        let start = Instant::now();
+        let config = limited(1, |_| {});
+        let mut state = known(&config, 2, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        state.store(D, &blocks(2, 0..6), POOL, start);
+        // A request that fails in its hop is sent again and must find its prefix: nothing
+        // is read at the prefill booking.
+        let said = words("s1", None, None);
+        let heard = hear(&mut state, &config, (Booked::Prefill, P), said, ("a", Some(8)), prompt(1, 6), start);
+        assert_eq!(heard, Said::default());
+        assert!(state.announced.is_empty());
+        assert_eq!((state.heard.limited, state.heard.limits_unread), (0, 0));
+        assert!(dropped(&mut state, &config, D, start + secs(60)).is_empty());
+        // Its decode booking makes the tail.
+        let heard = hear(&mut state, &config, (Booked::Handoff, D), said, ("a", Some(8)), prompt(1, 6), start);
+        assert_eq!(heard.limited, Some((2, 4, 4)));
+        // A request that says its session is over is handled by `session_end`, whatever
+        // limit it gives: the whole prompt ends with the session, and the entry is no tail.
+        let last = words("s2", FINAL, None);
+        let heard = hear(&mut state, &config, (Booked::Handoff, D), last, ("z", Some(8)), prompt(2, 6), start);
+        assert_eq!((heard.ended, heard.limited), (Some((1, 6)), None));
+        assert_eq!(tails(&state).len(), 1);
+        assert_eq!((state.heard.limited, state.heard.limits_unread), (1, 0));
+        let gone = dropped(&mut state, &config, D, start);
+        assert_eq!(gone, vec![105, 104, 103, 102, 205, 204, 203, 202, 201, 200]);
+    }
+
+    #[test]
+    fn a_request_that_runs_past_an_earlier_limit_takes_the_tail_back_and_its_session_is_not_believed_again() {
+        let start = Instant::now();
+        let config = limited(1, |_| {});
+        let at = (Booked::Handoff, D);
+        let mut state = known(&config, 3, 8);
+        state.store(D, &blocks(1, 0..8), POOL, start);
+        // Two requests of session 1 leave a tail: "a" beyond its first two blocks, and "b",
+        // a prompt of its own, in full. Session 3 leaves one too.
+        hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start);
+        hear(&mut state, &config, at, words("s1", None, None), ("b", Some(0)), prompt(2, 4), start);
+        hear(&mut state, &config, at, words("s3", None, None), ("c", Some(4)), prompt(3, 4), start);
+        assert_eq!(tails(&state).len(), 3);
+        // A handoff of "a" that is booked again is no later request.
+        assert!(state.overrun(&config, "a", &prompt(1, 6)).is_empty());
+        // Nor is a prompt that shares the blocks below the limit and then goes its own
+        // way, or one that ends at the limit.
+        let other = forked(&mut state, 2, 5);
+        assert!(state.overrun(&config, "d", &other).is_empty());
+        assert!(state.overrun(&config, "d", &prompt(1, 2)).is_empty());
+        assert_eq!((tails(&state).len(), state.heard.limit_overruns), (3, 0));
+        // A request that starts with three blocks of "a"'s prompt runs past its limit: the
+        // harness of session 1 said too little. The tail is taken back at that booking,
+        // which may be on a prefill worker and of any session, and with it the session's
+        // other tail. Session 3's stays.
+        let taken = state.overrun(&config, "e", &prompt(1, 3));
+        assert_eq!(
+            taken,
+            vec![
+                Overrun {
+                    session: "s1".to_string(),
+                    request_id: "a".to_string(),
+                    limit_blocks: 2,
+                    tail_blocks: 4,
+                    proven: true,
+                },
+                Overrun {
+                    session: "s1".to_string(),
+                    request_id: "b".to_string(),
+                    limit_blocks: 0,
+                    tail_blocks: 4,
+                    proven: false,
+                },
+            ]
+        );
+        assert_eq!(tails(&state), vec![("c".to_string(), 1, blocks(3, 1..4))]);
+        assert_eq!(state.heard.limit_overruns, 1);
+        // Nothing more of it is dropped.
+        assert!(dropped(&mut state, &config, D, start + secs(6)).is_empty());
+        // One strike: the limit of that session is not read again, and its requests are
+        // handled as without the parameter.
+        let said = hear(&mut state, &config, at, words("s1", CONTINUES, None), ("f", Some(4)), prompt(1, 8), start + secs(7));
+        assert_eq!((said.announced, said.limited), (Some((8, 8)), None));
+        assert_eq!((state.heard.limits_distrusted, state.heard.limited), (1, 3));
+        // Another session is still believed.
+        let said = hear(&mut state, &config, at, words("s2", None, None), ("g", Some(4)), prompt(2, 4), start + secs(7));
+        assert_eq!(said.limited, Some((1, 3, 3)));
+        let line = state.sessions(&config, start + secs(7)).unwrap();
+        assert!(
+            line.ends_with(
+                " | limited 4 tail_blocks 14 tail_dropped_blocks 0 limit_overruns 1 \
+                 limits_unread 0 limits_distrusted 1 tails 2 distrusted 1"
+            ),
+            "{line}"
+        );
+
+        // Through a booking: a request without an agent session, on the prefill worker.
+        let mut state = known(&config, 1, 8);
+        state.store(D, &blocks(1, 0..8), POOL, start);
+        hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start);
+        let shared = Shared {
+            config: config.clone(),
+            state: Mutex::new(state),
+        };
+        shared.book_with(Some("tcp://p:1"), 1, "x", prompt(1, 4), None, None);
+        let state = shared.state.lock();
+        assert!(tails(&state).is_empty());
+        assert_eq!(state.heard.limit_overruns, 1);
+        assert!(state.distrusted.contains("s1"));
+    }
+
+    #[test]
+    fn a_session_that_sends_again_keeps_its_tails_and_an_earlier_turn_is_not_measured_against_them() {
+        let start = Instant::now();
+        let config = limited(1, |_| {});
+        let at = (Booked::Handoff, D);
+        let mut state = known(&config, 1, 8);
+        state.store(D, &blocks(1, 0..8), POOL, start);
+        hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start);
+        // The session's next turn has the two blocks below the limit and says that it
+        // continues. A remembered prompt of the session starts with it and goes on, but
+        // that one is a tail, not a later turn of the session booked early: the turn is
+        // announced like any other.
+        let said = hear(&mut state, &config, at, words("s1", CONTINUES, None), ("b", Some(8)), prompt(1, 2), start + secs(1));
+        assert_eq!((said.announced, said.covered), (Some((2, 2)), None));
+        // A session that sends again after a tail has not come back from its end: the
+        // tail stays, and so does what it drops.
+        let other = forked(&mut state, 2, 4);
+        hear(&mut state, &config, at, words("s1", None, None), ("c", None), other, start + secs(2));
+        assert_eq!(state.heard.revived, 0);
+        assert_eq!(tails(&state), vec![("a".to_string(), 2, blocks(1, 2..6))]);
+        assert_eq!(dropped(&mut state, &config, D, start + secs(2)), vec![105, 104, 103, 102]);
+        // A session that did end and sends again is alive again as before, and keeps its
+        // tails then too.
+        let mut state = known(&config, 2, 8);
+        hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start);
+        hear(&mut state, &config, at, words("s1", FINAL, None), ("z", None), prompt(2, 4), start);
+        assert_eq!(state.announced.len(), 2);
+        let other = forked(&mut state, 1, 3);
+        hear(&mut state, &config, at, words("s1", None, None), ("c", Some(12)), other, start + secs(1));
+        assert_eq!(state.heard.revived, 1);
+        assert_eq!(tails(&state), vec![("a".to_string(), 2, blocks(1, 2..6))]);
+        assert_eq!(state.announced.len(), 1);
+    }
+
+    #[test]
+    fn with_no_retain_the_known_tail_is_marked_on_the_decode_booking_and_cleared_when_it_is_taken_back() {
+        let config = limited(1, |config| {
+            config.direct = true;
+            config.no_retain = true;
+        });
+        let booked = || {
+            let mut state = known(&config, 1, 8);
+            state.store(D, &blocks(1, 0..4), POOL, Instant::now());
+            let shared = Shared {
+                config: config.clone(),
+                state: Mutex::new(state),
+            };
+            // A one-off call with no prefill hop: the booking itself tells the decode
+            // worker not to store the tail, before the turn is stored. Not the blocks
+            // below the limit.
+            let call = words("s1", None, None);
+            let actions = shared.book_with(Some("tcp://d0:1"), 2, "a", prompt(1, 6), call, Some(8));
+            assert_eq!(marks_of(&actions), vec![(true, blocks(1, 2..6))]);
+            assert_eq!(marked(&shared.state.lock(), D), blocks(1, 2..6));
+            shared
+        };
+        // The invalidation is still sent when the grace is over, for what the pool holds:
+        // nothing confirms a mark.
+        let shared = booked();
+        assert!(rounded(&shared).1.is_empty());
+        age(&mut shared.state.lock(), secs(5));
+        let (_, sent) = rounded(&shared);
+        assert_eq!(sent, vec![(D, vec![(Kind::Invalidate, D, vec![103, 102])])]);
+        // A later request of the session runs past the limit: its booking on the worker
+        // carries the clearing, before the worker stores that turn.
+        let shared = booked();
+        let more = words("s1", CONTINUES, None);
+        let actions = shared.book_with(Some("tcp://d0:1"), 2, "b", prompt(1, 8), more, Some(32));
+        assert_eq!(marks_of(&actions), vec![(false, blocks(1, 2..6))]);
+        {
+            let state = shared.state.lock();
+            assert!(state.workers[D].marked.is_empty() && tails(&state).is_empty());
+            assert_eq!((state.heard.limit_overruns, state.heard.cleared_blocks), (1, 4));
+        }
+        // If that request comes through the prefill worker, the next round clears the
+        // marks on the decode worker.
+        let shared = booked();
+        let actions = shared.book_with(Some("tcp://p:1"), 1, "b", prompt(1, 8), more, Some(32));
+        assert!(marks_of(&actions).is_empty());
+        let expected = Marks {
+            clear: blocks(1, 2..6),
+            set: Vec::new(),
+        };
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-1", &expected))]);
+        // A limit that was right: the tail is forgotten after the linger, and the marks
+        // are cleared with it, which KVCR would otherwise keep for good.
+        let shared = booked();
+        age(&mut shared.state.lock(), ENDED_LINGER);
+        settle(&mut shared.state.lock(), ENDED_LINGER);
+        let (envelopes, _) = rounded(&shared);
+        assert_eq!(envelopes, vec![(D, mark_envelope("kvcr-peer-fetch-7-1", &expected))]);
+        let state = shared.state.lock();
+        assert!(state.workers[D].marked.is_empty() && state.announced.is_empty());
+        // Without `no_retain` the same booking marks nothing.
+        drop(state);
+        let plain = limited(1, |config| config.direct = true);
+        let shared = Shared {
+            state: Mutex::new(known(&plain, 1, 8)),
+            config: plain,
+        };
+        let call = words("s1", None, None);
+        let actions = shared.book_with(Some("tcp://d0:1"), 2, "a", prompt(1, 6), call, Some(8));
+        assert!(marks_of(&actions).is_empty());
+        assert!(rounded(&shared).0.is_empty());
+    }
+
+    #[test]
+    fn a_tail_grows_as_its_blocks_are_learned_and_is_forgotten_after_the_linger() {
+        let start = Instant::now();
+        let config = limited(1, |_| {});
+        let at = (Booked::Decode, D);
+        // The request is prefilled on its decode worker: its last two blocks have no hash
+        // at the booking.
+        let mut state = known(&config, 1, 4);
+        let said = hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start);
+        assert_eq!(said.limited, Some((2, 4, 2)));
+        // The worker stores them a moment later, and the pool has them.
+        state.children.insert((Some(103), 1004), 104);
+        state.children.insert((Some(104), 1005), 105);
+        state.store(D, &[104, 105], POOL, start + secs(10));
+        state.expire(&config, start + secs(10));
+        assert_eq!(tails(&state), vec![("a".to_string(), 2, blocks(1, 2..6))]);
+        assert_eq!(dropped(&mut state, &config, D, start + secs(10)), vec![105, 104]);
+        // The tail is remembered as long as an ended prompt and no longer, whatever
+        // `announce_ttl_ms` is. It is not counted as an announcement that expired.
+        state.expire(&config, start + ENDED_LINGER - secs(1));
+        assert_eq!(tails(&state).len(), 1);
+        state.expire(&config, start + ENDED_LINGER);
+        assert!(state.announced.is_empty());
+        assert_eq!(state.heard.expired, 0);
+        state.store(D, &[103], POOL, start + secs(130));
+        assert!(dropped(&mut state, &config, D, start + secs(130)).is_empty());
+
+        // Beyond the bound of remembered prompts a tail is forgotten before any
+        // announcement: its blocks are then left to KVCR's own eviction.
+        let mut state = known(&config, 1, 2);
+        hear(&mut state, &config, at, words("gone", None, None), ("a", Some(0)), vec![60_000], start);
+        for session in 0..MAX_ANNOUNCED {
+            let name = format!("s{session}");
+            let said = words(name.as_str(), CONTINUES, None);
+            let prompt = vec![70_000 + session as u64];
+            hear(&mut state, &config, at, said, ("r", Some(4)), prompt, start);
+        }
+        assert_eq!((state.announced.len(), state.heard.forgotten), (MAX_ANNOUNCED, 1));
+        assert!(tails(&state).is_empty());
+    }
+
+    #[test]
+    fn the_reuse_limit_is_read_from_the_headers_the_frontend_captured() {
+        let session = |id: &str, headers: Vec<(&str, Vec<&str>)>| {
+            let headers: BTreeMap<String, Vec<String>> = headers
+                .into_iter()
+                .map(|(name, values)| {
+                    (name.to_string(), values.into_iter().map(str::to_string).collect())
+                })
+                .collect();
+            SessionContext::new(id.to_string(), None, None, None).with_agent_headers(Arc::new(headers))
+        };
+        // The frontend hands over every header of the two families, lower case: the limit
+        // beside the next turn's size.
+        let said = session("s1", vec![(LIMIT, vec!["2048"]), (NEXT, vec!["30016"])]);
+        assert_eq!(reuse_limit(LIMIT, Some(&said)), Some(2048));
+        assert_eq!(harness_words(NEXT, Some(&said)).unwrap().next_tokens, Some(30016));
+        // Nothing later starts with this prompt.
+        assert_eq!(reuse_limit(LIMIT, Some(&session("s1", vec![(LIMIT, vec!["0"])]))), Some(0));
+        // Without the parameter the header is not read.
+        assert_eq!(reuse_limit("", Some(&said)), None);
+        // A header that did not come, one said twice, a value that is no whole number, a
+        // session with no captured headers, a request without an agent session.
+        assert_eq!(reuse_limit("x-claude-code-reuse", Some(&said)), None);
+        for values in [vec!["1", "2"], vec!["many"], vec!["+8"], vec!["-1"], vec!["1.5"], vec![""]] {
+            let wrong = session("s1", vec![(LIMIT, values.clone())]);
+            assert_eq!(reuse_limit(LIMIT, Some(&wrong)), None, "{values:?}");
+        }
+        let bare = SessionContext::new("s1".to_string(), None, None, None);
+        assert_eq!(reuse_limit(LIMIT, Some(&bare)), None);
+        assert_eq!(reuse_limit(LIMIT, None), None);
+        let nameless = session("", vec![(LIMIT, vec!["8"])]);
+        assert_eq!(reuse_limit(LIMIT, Some(&nameless)), None);
+        // A request whose limit is not read is handled as without the parameter, and counted: its
+        // prompt is announced whole, nothing of it is dropped.
+        let start = Instant::now();
+        let config = limited(1, |_| {});
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        let at = (Booked::Handoff, D);
+        let said = hear(&mut state, &config, at, words("s1", CONTINUES, None), ("a", None), prompt(1, 6), start);
+        assert_eq!((said.announced, said.limited), (Some((6, 6)), None));
+        hear(&mut state, &config, at, words("s2", None, None), ("b", None), prompt(1, 6), start);
+        assert_eq!((state.heard.limits_unread, state.heard.limited), (2, 0));
+        assert!(tails(&state).is_empty());
+        assert!(dropped(&mut state, &config, D, start + secs(60)).is_empty());
+    }
+
+    #[test]
+    fn at_most_max_distrusted_sessions_are_remembered() {
+        let config = limited(1, |_| {});
+        let mut state = known(&config, 1, 2);
+        for session in 0..MAX_DISTRUSTED + 3 {
+            state.distrust(&format!("s{session}"));
+            state.distrust(&format!("s{session}"));
+        }
+        assert_eq!((state.distrusted.len(), state.distrust_order.len()), (MAX_DISTRUSTED, MAX_DISTRUSTED));
+        // The ones found out first are believed again.
+        assert!(!state.distrusted.contains("s2") && state.distrusted.contains("s3"));
+        let said = words("s2", None, None);
+        let limit = state.limit(&config, Booked::Decode, said.unwrap(), Some(4), 6);
+        assert_eq!(limit, Some(1));
+        let said = words("s3", None, None);
+        assert_eq!(state.limit(&config, Booked::Decode, said.unwrap(), Some(4), 6), None);
+        assert_eq!(state.heard.limits_distrusted, 1);
+    }
+
+    #[test]
+    fn a_tail_drop_that_a_socket_refuses_or_no_event_confirms_is_planned_again() {
+        let config = limited(1, |config| {
+            config.direct = true;
+            config.drop_grace_ms = 0;
+        });
+        let start = Instant::now();
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        let at = (Booked::Handoff, D);
+        hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let tail = vec![(D, vec![(Kind::Invalidate, D, vec![105, 104, 103, 102])])];
+        // A worker that does not take the envelope: the drop is taken back, and the next
+        // round plans it again.
+        assert!(shared.round(5, &mut |_, _| false).is_empty());
+        assert!(shared.state.lock().transfers.is_empty());
+        assert_eq!(shared.round(5, &mut |_, _| true), tail);
+        // A worker that takes it and confirms nothing: the drop is in flight and is not
+        // named again, until it expires after `transfer_timeout_ms`. Then it is named
+        // again, for as long as the tail is remembered.
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        {
+            let mut state = shared.state.lock();
+            let timeout = Duration::from_millis(shared.config.transfer_timeout_ms);
+            for transfer in state.transfers.values_mut() {
+                transfer.at -= timeout;
+            }
+        }
+        assert_eq!(shared.round(5, &mut |_, _| true), tail);
+        assert_eq!(shared.state.lock().counters.expired_blocks, 4);
+        // When the tail is forgotten the blocks are left where they are, as today: to
+        // KVCR's own eviction.
+        {
+            let mut state = shared.state.lock();
+            state.transfers.clear();
+            age(&mut state, ENDED_LINGER);
+        }
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        assert!(shared.state.lock().in_pool(D, &105));
+    }
+
+    #[test]
+    fn tail_drops_take_at_most_half_of_a_round_and_leave_a_waiting_prefix_its_actions() {
+        // A round may name two actions of two blocks. The decode pool holds a tail of four
+        // blocks and the prefix of a request that waits for its prefill hop.
+        let config = limited(1, |config| {
+            config.direct = true;
+            config.drop_grace_ms = 0;
+            config.max_actions_per_booking = 2;
+            config.max_blocks_per_action = 2;
+        });
+        let start = Instant::now();
+        let mut state = known(&config, 2, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        state.store(D, &blocks(2, 0..4), POOL, start);
+        let at = (Booked::Handoff, D);
+        hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start);
+        state.wait("w", blocks(2, 0..4), start);
+        let transfers = state.plan_transfers(&config, D, start);
+        assert_eq!(
+            transfers,
+            vec![
+                (Kind::Invalidate, D, vec![105, 104]),
+                (Kind::Prefetch, P, vec![200, 201]),
+            ]
+        );
+        assert_eq!(state.heard.tail_dropped_blocks, 2);
+    }
+
+    #[test]
+    fn in_the_reserve_layout_the_tail_leaves_the_prefill_pool_and_is_not_spilled() {
+        // The reserve arms: the prefill worker keeps what it computes in its pool, the
+        // decode pool spills to it, and nothing is prefetched. A request that took the
+        // prefill hop leaves its whole prompt in the prefill pool, the tail included: no
+        // mark can keep it out, and the invalidation takes it out.
+        let mut value = parameters(1, 10);
+        value["spill"] = true.into();
+        value["spill_whole_prompts"] = true.into();
+        value["high_watermark"] = 0.9.into();
+        value["low_watermark"] = 0.7.into();
+        value["min_idle_ms"] = 0.into();
+        value["local_prefill_tokens"] = 8.into();
+        value["session_end"] = true.into();
+        value["drop_grace_ms"] = 0.into();
+        value["reuse_limit_header"] = LIMIT.into();
+        let config: Config = serde_json::from_value(value).unwrap();
+        config.validate().unwrap();
+        let start = Instant::now();
+        let mut state = known(&config, 2, 6);
+        state.store(P, &blocks(1, 0..6), POOL, start);
+        let at = (Booked::Handoff, D);
+        let said = hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start);
+        // Nothing is announced in this layout; the tail is made all the same.
+        assert_eq!((said.announced, said.limited), (None, Some((2, 4, 4))));
+        assert_eq!(
+            state.plan_transfers(&config, P, start),
+            vec![(Kind::Invalidate, P, vec![105, 104, 103, 102])]
+        );
+        state.remove(P, &blocks(1, 2..6), POOL);
+        assert_eq!(state.workers[P].pool, 2);
+        // A decode pool that is tight spills its coldest prompt and leaves the tail where
+        // it is: a block of it is dropped, not moved first.
+        let mut state = known(&config, 2, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        state.store(D, &blocks(2, 0..4), POOL, start + secs(1));
+        state.touch_for(&blocks(1, 0..6), owner(Some("s1")), start);
+        state.touch_for(&blocks(2, 0..4), owner(Some("s2")), start + secs(1));
+        let later = start + secs(2);
+        hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), later);
+        let transfers = state.plan_transfers(&config, D, later);
+        assert_eq!(transfers[0], (Kind::Invalidate, D, vec![105, 104, 103, 102]));
+        let moved: Vec<u64> = transfers[1..].iter().flat_map(|(_, _, hashes)| hashes.clone()).collect();
+        assert!(moved.iter().all(|hash| !blocks(1, 2..6).contains(hash)), "{transfers:?}");
+    }
+
+    // Tests added after a code review of `reuse_limit_header`: one per finding.
+
+    #[test]
+    fn a_request_that_says_nothing_leaves_alone_an_announcement_that_a_limit_cut_short() {
+        let start = Instant::now();
+        let at = (Booked::Handoff, D);
+        let config = limited(1, |_| {});
+        // The turn: six blocks, "next turn coming", and a later request starts with its
+        // first three. Those three are announced: the head of the prompt.
+        let turn = |state: &mut State| {
+            let said = words("s1", CONTINUES, None);
+            hear(state, &config, at, said, ("t1", Some(12)), prompt(1, 6), start);
+            assert_eq!(kept(state, start), blocks(1, 0..3));
+            assert!(state.announced.iter().any(|entry| entry.live() && entry.cut));
+        };
+        let live = |state: &State| state.announced.iter().filter(|entry| entry.live()).count();
+        // A one-off call of the session before the turn that was announced: the same three
+        // blocks and two of its own. It says nothing of the session, and its own limit
+        // says that a later request starts with those three. The head stays kept for the
+        // turn, as a whole prompt is left alone that such a call shares only its
+        // first blocks with.
+        let mut state = known(&config, 1, 6);
+        turn(&mut state);
+        let call = forked(&mut state, 3, 5);
+        let said = hear(&mut state, &config, at, words("s1", None, None), ("x", Some(12)), call.clone(), start + secs(1));
+        assert_eq!((said.announced, said.limited), (None, Some((3, 2, 2))));
+        assert_eq!(kept(&state, start + secs(1)), blocks(1, 0..3));
+        assert_eq!((live(&state), state.heard.replaced), (1, 0));
+        // The same for a request that is the head and no more, whose limit is the head,
+        // lies beyond it, or is no number: its harness does not say that the head is done
+        // with.
+        for limit in [Some(12), Some(16), Some(1000), None] {
+            hear(&mut state, &config, at, words("s1", None, None), ("y", limit), prompt(1, 3), start + secs(2));
+            assert_eq!((live(&state), state.heard.replaced), (1, 0), "{limit:?}");
+        }
+        // Such a request that takes the prefill hop puts the head last in line for its hop
+        // (`Announced::hopping`); its decode booking ends that.
+        hear(&mut state, &config, (Booked::Prefill, P), words("s1", None, None), ("z", Some(12)), prompt(1, 3), start + secs(3));
+        assert!(state.announced.iter().any(|entry| entry.live() && entry.hopping));
+        hear(&mut state, &config, at, words("s1", None, None), ("z", Some(12)), prompt(1, 3), start + secs(4));
+        assert!(state.announced.iter().any(|entry| entry.live() && !entry.hopping));
+        assert_eq!((live(&state), state.heard.replaced, state.heard.limit_overruns), (1, 0, 0));
+        // The turn that was announced: the head and three blocks of its own. It says that
+        // it continues, and its prompt takes the announcement's place.
+        let mut next = prompt(1, 3);
+        let mut parent = Some(102);
+        for i in 3..6u64 {
+            state.children.insert((parent, 7000 + i), 700 + i);
+            parent = Some(700 + i);
+            next.push(7000 + i);
+        }
+        let said = hear(&mut state, &config, at, words("s1", CONTINUES, None), ("t2", Some(24)), next, start + secs(5));
+        assert_eq!((said.announced, state.heard.replaced, live(&state)), (Some((6, 6)), 1, 1));
+        assert!(state.announced.iter().all(|entry| !entry.cut));
+
+        // A request that starts with the head and whose own limit is below it: by its
+        // harness nothing later starts with all of the head. The announcement is released.
+        let mut state = known(&config, 1, 6);
+        turn(&mut state);
+        let call = forked(&mut state, 3, 5);
+        hear(&mut state, &config, at, words("s1", None, None), ("x", Some(8)), call.clone(), start + secs(1));
+        assert_eq!((live(&state), state.heard.replaced), (0, 1));
+        assert!(kept(&state, start + secs(1)).is_empty());
+        // One that says its session is over ends the announcement with the session.
+        let mut state = known(&config, 1, 6);
+        turn(&mut state);
+        let call = forked(&mut state, 3, 5);
+        let said = hear(&mut state, &config, at, words("s1", FINAL, None), ("x", Some(12)), call.clone(), start + secs(1));
+        assert_eq!((live(&state), state.heard.replaced, said.ended), (0, 1, Some((1, 5))));
+        // A session whose limits are believed no more: the cut was made on its harness's
+        // word, and a request that starts with the head releases it, as before.
+        let mut state = known(&config, 1, 6);
+        turn(&mut state);
+        let call = forked(&mut state, 3, 5);
+        state.distrust("s1");
+        hear(&mut state, &config, at, words("s1", None, None), ("x", Some(12)), call.clone(), start + secs(1));
+        assert_eq!((live(&state), state.heard.replaced), (0, 1));
+        // Another session's request that starts with the head never releases it.
+        let mut state = known(&config, 1, 6);
+        turn(&mut state);
+        let call = forked(&mut state, 3, 5);
+        hear(&mut state, &config, at, words("s2", None, None), ("x", Some(0)), call.clone(), start + secs(1));
+        assert_eq!((live(&state), state.heard.replaced), (1, 0));
+
+        // An announcement that no limit cut is released by any request of its session
+        // that starts with it, as without a limit: here the whole prompt was announced.
+        let mut state = known(&config, 1, 6);
+        hear(&mut state, &config, at, words("s1", CONTINUES, None), ("t1", Some(24)), prompt(1, 3), start);
+        assert!(state.announced.iter().all(|entry| !entry.cut));
+        let call = forked(&mut state, 3, 5);
+        hear(&mut state, &config, at, words("s1", None, None), ("x", Some(12)), call.clone(), start + secs(1));
+        assert_eq!((live(&state), state.heard.replaced), (0, 1));
+        // And without the parameter the whole prompt is announced, and the call, which
+        // shares only its first three blocks, leaves it alone.
+        let plain = harness(1, |_| {});
+        let mut state = known(&plain, 1, 6);
+        hear(&mut state, &plain, at, words("s1", CONTINUES, None), ("t1", Some(12)), prompt(1, 6), start);
+        let call = forked(&mut state, 3, 5);
+        hear(&mut state, &plain, at, words("s1", None, None), ("x", Some(12)), call, start + secs(1));
+        assert_eq!(kept(&state, start + secs(1)), blocks(1, 0..6));
+        assert_eq!((live(&state), state.heard.replaced), (1, 0));
+        assert!(state.announced.iter().all(|entry| !entry.cut));
+    }
+
+    #[test]
+    fn a_request_that_is_booked_again_has_one_tail_and_is_counted_once() {
+        let start = Instant::now();
+        let config = limited(1, |_| {});
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        let at = (Booked::Handoff, D);
+        let said = hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start);
+        assert_eq!(said.limited, Some((2, 4, 4)));
+        // The same request is booked on its decode worker once more (a handoff that is sent
+        // again). Its tail is the one of the last booking, not a second one, and the
+        // request is counted once and gets no second `limited` line: a report lays these
+        // beside the client's ledger, which has requests.
+        let said = hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start + secs(1));
+        assert_eq!(said.limited, None);
+        assert_eq!(tails(&state), vec![("a".to_string(), 2, blocks(1, 2..6))]);
+        let of_a: Vec<&Announced> = state.announced.iter().filter(|entry| entry.tail()).collect();
+        assert_eq!((of_a.len(), of_a[0].at), (1, start + secs(1)));
+        assert_eq!((state.heard.limited, state.heard.tail_blocks), (1, 4));
+        assert_eq!(dropped(&mut state, &config, D, start + secs(1)), vec![105, 104, 103, 102]);
+        // Another request of the session, which shares the two blocks below that limit, is
+        // another tail, and is counted.
+        let other = forked(&mut state, 2, 5);
+        let said = hear(&mut state, &config, at, words("s1", None, None), ("b", Some(8)), other, start + secs(2));
+        assert_eq!(said.limited, Some((2, 3, 3)));
+        assert_eq!((tails(&state).len(), state.heard.limited, state.heard.tail_blocks), (2, 2, 7));
+        // Through bookings: the prefill booking, the handoff, and the handoff once more.
+        let mut state = known(&config, 1, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        let shared = Shared {
+            config: config.clone(),
+            state: Mutex::new(state),
+        };
+        let call = words("s1", None, None);
+        shared.book_with(Some("tcp://p:1"), 1, "a", prompt(1, 6), call, Some(8));
+        shared.book_with(Some("tcp://d0:1"), 2, "a", prompt(1, 6), call, Some(8));
+        shared.book_with(Some("tcp://d0:1"), 2, "a", prompt(1, 6), call, Some(8));
+        let state = shared.state.lock();
+        assert_eq!(tails(&state), vec![("a".to_string(), 2, blocks(1, 2..6))]);
+        let line = state.sessions(&shared.config, Instant::now()).unwrap();
+        assert!(line.contains(" | limited 1 tail_blocks 4 ") && line.ends_with(" tails 1 distrusted 0"), "{line}");
+    }
+
+    #[test]
+    fn a_tail_in_its_grace_gives_way_with_the_blocks_beyond_its_limit_only() {
+        let start = Instant::now();
+        let config = limited(1, |_| {});
+        let mut state = known(&config, 3, 8);
+        // The prefill pool of ten is full: six blocks of a prompt of session 1 and four of
+        // session 2's. Another session announced the first two blocks of the first prompt,
+        // and session 2 its own prompt.
+        state.store(P, &blocks(1, 0..6), POOL, start);
+        state.store(P, &blocks(2, 0..4), POOL, start);
+        state.store(D, &blocks(3, 0..5), POOL, start);
+        let at = (Booked::Handoff, D);
+        hear(&mut state, &config, at, words("s9", CONTINUES, None), ("t", Some(8)), prompt(1, 2), start);
+        hear(&mut state, &config, at, words("s2", CONTINUES, None), ("u", Some(16)), prompt(2, 4), start);
+        // A one-off call of session 1 with the six blocks, booked with no prefill hop: a
+        // later request starts with its first two. The four blocks beyond that limit are
+        // kept for the grace, since the call still reads them, and are the tail's to give.
+        let call = (Booked::Decode, D);
+        hear(&mut state, &config, call, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start + secs(1));
+        assert_eq!(kept(&state, start + secs(2)).len(), 10);
+        // A request of session 3 starts waiting for five blocks. Nothing in the pool is
+        // free to go, so what was kept last gives way first: the tail, with its four
+        // blocks and not the two below its limit, which are the announcement's; then the
+        // newest announcement, from its last block.
+        let third = prompt(3, 8);
+        state.credit(&config, &query("c", 5, &third, 0), start + secs(2));
+        assert_eq!(state.waiting.len(), 1);
+        let (mut budget, mut actions) = (4, Transfers::new());
+        state.make_room(&config, P, &mut budget, start + secs(2), &mut actions);
+        assert_eq!(actions, vec![(Kind::Invalidate, P, vec![105, 104, 103, 102, 203])]);
+    }
+
+    #[test]
+    fn a_tail_dooms_no_block_below_its_limit_and_the_head_can_still_be_spilled() {
+        // The reserve arms, as in the test above them: the decode pool spills whole
+        // prompts to the prefill pool.
+        let mut value = parameters(1, 10);
+        value["spill"] = true.into();
+        value["spill_whole_prompts"] = true.into();
+        value["high_watermark"] = 0.9.into();
+        value["low_watermark"] = 0.7.into();
+        value["min_idle_ms"] = 0.into();
+        value["local_prefill_tokens"] = 8.into();
+        value["session_end"] = true.into();
+        value["drop_grace_ms"] = 0.into();
+        value["reuse_limit_header"] = LIMIT.into();
+        let config: Config = serde_json::from_value(value).unwrap();
+        config.validate().unwrap();
+        let start = Instant::now();
+        let mut state = known(&config, 3, 6);
+        state.store(D, &blocks(1, 0..6), POOL, start);
+        state.touch_for(&blocks(1, 0..6), owner(Some("s1")), start);
+        let at = (Booked::Handoff, D);
+        hear(&mut state, &config, at, words("s1", None, None), ("a", Some(8)), prompt(1, 6), start);
+        // What the tail dooms is the blocks from its limit on. The two below it are no
+        // block a harness spoke of: they are not the tail's to drop, and `spill` and
+        // `spill_prompts` leave alone every block that is kept or doomed.
+        let mut doomed: Vec<u64> = state.sets(start).doomed.into_iter().collect();
+        doomed.sort_unstable();
+        assert_eq!(doomed, blocks(1, 2..6));
+        assert!(state.sets(start).kept.is_empty());
+        // The pool drops the tail. Two more prompts fill it, and it is tight: it spills
+        // its coldest prompt, which is what is left of the first one, its head.
+        let transfers = state.plan_transfers(&config, D, start);
+        assert_eq!(transfers, vec![(Kind::Invalidate, D, vec![105, 104, 103, 102])]);
+        let gone = removed_event(&[105, 104, 103, 102], Some("CPU"), Some("kvcr"));
+        state.apply(&config, D, gone, start);
+        for (session, at) in [(2, secs(1)), (3, secs(2))] {
+            let name = format!("s{session}");
+            state.store(D, &blocks(session, 0..4), POOL, start + at);
+            state.touch_for(&blocks(session, 0..4), owner(Some(name.as_str())), start + at);
+        }
+        assert_eq!(state.workers[D].pool, 10);
+        let transfers = state.plan_transfers(&config, D, start + secs(3));
+        assert_eq!(transfers.first(), Some(&(Kind::Move, P, blocks(1, 0..2))), "{transfers:?}");
+        assert_eq!(tails(&state).len(), 1);
+    }
+
+    #[test]
+    fn a_limit_beyond_the_blocks_that_are_known_drops_nothing_until_they_are() {
+        let start = Instant::now();
+        let config = limited(1, |_| {});
+        // The request is prefilled on its decode worker, and only the first four of its
+        // eight blocks have a hash at the booking. Its harness says that a later request
+        // starts with six of them: the limit lies beyond what is known.
+        let mut state = known(&config, 1, 4);
+        state.store(D, &blocks(1, 0..4), POOL, start);
+        let at = (Booked::Decode, D);
+        let said = hear(&mut state, &config, at, words("s1", None, None), ("a", Some(24)), prompt(1, 8), start);
+        assert_eq!(said.limited, Some((6, 2, 0)));
+        // The tail speaks of no block yet: nothing is kept, doomed, marked or dropped, in
+        // the grace and after it, and nothing below the limit ever is.
+        assert_eq!(tails(&state), vec![("a".to_string(), 6, Vec::new())]);
+        for later in [secs(0), secs(6)] {
+            let sets = state.sets(start + later);
+            assert!(sets.kept.is_empty() && sets.doomed.is_empty());
+            assert!(state.unwanted(&config, D).is_empty());
+            assert!(dropped(&mut state, &config, D, start + later).is_empty());
+        }
+        // The worker stores the turn: the blocks get their hashes, and the pool has them.
+        // A tail that has learned only blocks below its limit still speaks of none.
+        for i in 4..6u64 {
+            state.children.insert((Some(100 + i - 1), 1000 + i), 100 + i);
+        }
+        state.expire(&config, start + secs(7));
+        assert_eq!(tails(&state), vec![("a".to_string(), 6, Vec::new())]);
+        for i in 6..8u64 {
+            state.children.insert((Some(100 + i - 1), 1000 + i), 100 + i);
+        }
+        state.store(D, &blocks(1, 4..8), POOL, start + secs(7));
+        state.expire(&config, start + secs(7));
+        assert_eq!(tails(&state), vec![("a".to_string(), 6, blocks(1, 6..8))]);
+        assert_eq!(dropped(&mut state, &config, D, start + secs(20)), vec![107, 106]);
     }
 }
