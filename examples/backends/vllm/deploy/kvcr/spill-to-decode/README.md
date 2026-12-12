@@ -18,13 +18,11 @@ When prefill's KVCR pool is tight the router moves its coldest blocks to decode 
 and when a later request needs them it tells prefill to fetch them back with `kv.fetch`. Both
 actions ride on ordinary requests; nothing is sent out of band.
 
-Built and measured against Dynamo `679f73f`, KVCR `8839674` and vLLM 0.34.0 on one host with
-eight A100-80GB GPUs. Measurements on five models are in [RESULTS.md](RESULTS.md).
+Built against Dynamo `679f73f`, KVCR `8839674` and vLLM 0.34.0.
 
-Sections 1 to 5 describe that first policy. Measuring it showed that most of the KV it moves does
-not need to move at all: [section 6](#6-second-generation-prefill-where-the-kv-is) describes a
-second policy that prefills a turn on the decode worker when little of it is new, and
-[RESULTS-V2.md](RESULTS-V2.md) has its measurements.
+Sections 1 to 5 describe that first policy. Most of the KV it moves does not need to move at
+all: [section 6](#6-second-generation-prefill-where-the-kv-is) describes a second policy that
+prefills a turn on the decode worker when little of it is new.
 
 ## 1. Running KVCR on the decode worker
 
@@ -48,8 +46,9 @@ Decode writes every prompt it receives into its own host tiers, so its pool alre
 of most of what prefill computed. With that copy in place a move transfers nothing: KVCR only
 releases prefill's copy. `DECODE_SELF_OFFLOAD=0` turns decode's own writes off
 (`"max_offload_tokens": 0` on handoffs), which leaves its pool empty until prefill moves blocks
-into it. That is the configuration in which every move carries data. It measured worse: the
-prefill-to-decode move path runs at about 1 GB/s here, slower than a cold prefill produces KV.
+into it. That is the configuration in which every move carries data. It is not the default:
+a move that carries data costs a transfer, and a move of a block decode already holds costs
+none.
 
 ## 2. What changed in Dynamo
 
@@ -226,8 +225,9 @@ The larger cache only matters when all of these hold.
   tokens here), counted over the prompts in their prefill hop.
 - **The host tier fits the prefixes being staged at once** (see section 1). Promotion allocation
   failures in the prefill worker's metrics mean it does not.
-- **The model computes much per KV byte.** Read-back runs at a few GB/s on one path. It pays off
-  most on models whose KV is small for their size: few KV heads, or latent attention.
+- **The model computes much per KV byte.** Read-back copies bytes on one path, at a rate that
+  does not depend on the model. It pays off most on models whose KV is small for their size:
+  few KV heads, or latent attention.
 
 ## 6. Second generation: prefill where the KV is
 
@@ -246,7 +246,7 @@ T = R x S
 - `R` is the worker's prefill rate in tokens per second: prompt tokens computed over prefill
   time, from the vLLM metrics of any run.
 - `S` is the longest pause one such prefill may add to the streams already decoding on that
-  worker. The measurements use 0.5 s.
+  worker. The settings files use 0.5 s.
 
 Every other request takes the prefill hop as before. With `SPILL_POLICY=readback` it still reads
 back whatever prefix decode holds; with `off` it computes its whole prompt.
@@ -258,8 +258,10 @@ back whatever prefix decode holds; with `off` it computes its whole prompt.
 | `SPILL_POLICY` | `off` or `readback` | `readback` adds the plugin's `kv.fetch` for the requests that still take the hop. |
 | `PREFILL_SLOTS`, `DECODE_SLOTS` | 0 with `off`; as before with `readback` | Without the plugin neither pool is used. With it only decode's is read, but the plugin still needs both above 0. |
 
-`R x 0.5 s` for the models measured: 5,688 (Llama 3.1 8B), 4,332 (DeepSeek-V2-Lite), 2,052
-(GLM-4-32B), 2,167 (DeepSeek-R1-Distill-Qwen-32B), 1,819 (Kimi-Dev-72B).
+`R x 0.5 s` in the settings files of `bench/configs/`, for two GPUs per worker (four for
+Kimi-Dev-72B, one for DeepSeek-V2-Lite): 5,688 (Llama 3.1 8B), 4,332 (DeepSeek-V2-Lite), 2,052
+(GLM-4-32B), 2,167 (DeepSeek-R1-Distill-Qwen-32B), 1,819 (Kimi-Dev-72B). `R` depends on the
+GPUs: work it out again on other hardware.
 
 **What changed in Dynamo.** Three lines in `lib/router/worker-selection/src/conditional_disagg.rs`:
 a ratio threshold of 1.0 switches the ratio test off, so a small request with no cached prefix
@@ -267,9 +269,8 @@ qualifies too. Everything else is existing router behaviour, set by `serve.sh` t
 `DYN_ROUTER_CONDITIONAL_DISAGG`, `DYN_ROUTER_CONDITIONAL_DISAGG_CONFIG` and
 `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`.
 
-**What it no longer uses.** `kv.move`, the watermarks and the prefill KVCR pool: that pool
-served under 2% of blocks in 13 of the first policy's 15 runs. Read-back remains only as a fallback for
-the turns over the threshold.
+**What it no longer uses.** `kv.move`, the watermarks and the prefill KVCR pool. Read-back
+remains only as a fallback for the turns over the threshold.
 
 **Pool pre-fault.** The vLLM KVCR adapter maps a pool without touching it, so the first write to
 each page faults and zero-fills it and runs at about a quarter of the later rate. A decode worker
@@ -302,7 +303,7 @@ bash bench/compare.sh bench/configs/glm-4-32b.env /models/glm-4-32b-0414 results
 | `compare.sh` | The three arms for one settings file. |
 | `compare-policies.sh` | The four KV hint policies of [POLICIES.md](POLICIES.md) for one settings file. |
 | `run_arms.sh` | Any set of arms side by side; its header lists every variable. |
-| `configs/` | The settings each model was measured with, and `smoke.env` for a ten-minute check. |
+| `configs/` | The settings for each model, and `smoke.env` for a ten-minute check. |
 | `manifests/` | The AgentX requests: the full cohort, the cohort scaled to a third, and both with outputs capped at 16 tokens. |
 | `agentx/` | The replay client and collectors. |
 | `table.py`, `summarize_v2.py` | One row, or one block, per arm. |

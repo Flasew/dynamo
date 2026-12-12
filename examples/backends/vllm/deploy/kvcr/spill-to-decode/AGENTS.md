@@ -37,7 +37,7 @@ requests against each, and writes a results directory per arm.
 
 ## 2. What you need
 
-- Linux, docker with GPU support, NVIDIA GPUs. The numbers in section 7 are from eight A100-80GB.
+- Linux, docker with GPU support, NVIDIA GPUs.
 - GPUs per arm: 2 x `TP_SIZE` (prefill's GPUs, then decode's). With `TP_SIZE=2`, two arms use 8 GPUs.
 - Host memory. Each arm commits its host tiers and KVCR pools; section 6 gives GiB per arm.
   If the host has less, do not shrink the numbers ad hoc: see section 9.
@@ -119,14 +119,16 @@ arms), then policy 2, and prints a table:
 bash bench/compare.sh bench/configs/glm-4-32b.env /models/glm-4-32b-0414 results/glm
 ```
 
-| Settings file | Model | GPUs per arm | Host GiB per arm (policy 1 / policy 2) | Rough time on 8 x A100 |
-| --- | --- | ---: | --- | --- |
-| `glm-4-32b.env` | GLM-4-32B | 4 | 162 / 194 | 25 min |
-| `deepseek-r1-distill-qwen-32b.env` | DeepSeek-R1-Distill-Qwen-32B | 4 | 350 / 510 | 30 min |
-| `kimi-dev-72b.env` | Kimi-Dev-72B | 8 | 380 / 555 | 60 min |
-| `llama-3.1-8b.env` | Llama 3.1 8B, full outputs | 4 | 420 / 610 | 35 min |
-| `llama-3.1-8b-out16.env` | Llama 3.1 8B, outputs capped at 16 | 4 | 420 / 610 | 30 min |
-| `deepseek-v2-lite.env` | DeepSeek-V2-Lite, outputs capped at 16 | 2 | 81 / 137 | 30 min |
+| Settings file | Model | GPUs per arm | Host GiB per arm (policy 1 / policy 2) |
+| --- | --- | ---: | --- |
+| `glm-4-32b.env` | GLM-4-32B | 4 | 162 / 194 |
+| `deepseek-r1-distill-qwen-32b.env` | DeepSeek-R1-Distill-Qwen-32B | 4 | 350 / 510 |
+| `kimi-dev-72b.env` | Kimi-Dev-72B | 8 | 380 / 555 |
+| `llama-3.1-8b.env` | Llama 3.1 8B, full outputs | 4 | 420 / 610 |
+| `llama-3.1-8b-out16.env` | Llama 3.1 8B, outputs capped at 16 | 4 | 420 / 610 |
+| `deepseek-v2-lite.env` | DeepSeek-V2-Lite, outputs capped at 16 | 2 | 81 / 137 |
+
+Most of a run's time is model loading and the slowest arm's replay.
 
 What a settings file sets, for reference (values are in the files; each also reads
 `configs/common.env`, which turns pool pre-fault on and sets policy 1's plugin parameters):
@@ -184,22 +186,18 @@ docker run --rm -v $PWD/results/glm/policy2:/results:ro -v $PWD/bench:/bench:ro 
 `summarize_v2.py` also prints a `problems` line. `promotion_allocation_failures` means prefill's
 host tier is too small; `unserved...deadline` means read-backs timed out.
 
-What the development runs gave on eight A100-80GB (wall seconds, closed loop):
+What to expect, from how the policies work. This file gives no numbers: measure on your
+hardware.
 
-| Settings file | Baseline | Policy 1 | Policy 2 | How the development run differed from `compare.sh` |
-| --- | ---: | ---: | ---: | --- |
-| `glm-4-32b.env` | 568 | 197-200 | 157-158 | Same settings. |
-| `deepseek-r1-distill-qwen-32b.env` | 556 | 285 | 205 | Policy 2 used the router's default rule (2,048 tokens, ratio test on). |
-| `kimi-dev-72b.env` | 665 | 400 | 208 | Policy 1 without pool pre-fault; policy 2 without read-back. |
-| `llama-3.1-8b-out16.env` | 698 | 327 | 133 | Same settings. |
-| `llama-3.1-8b.env` | 729 | 553 | 412-426 | Baseline and policy 1 with smaller pools and host tiers and no pre-fault; policy 2 without read-back. |
-| `deepseek-v2-lite.env` | 909 | 317 | 182 | Same settings. |
-
-Where the last column names a difference, expect the same ordering but not the same number.
-Median time to first token for later turns falls from 70-130 s (baseline) to 3-40 s (policy 1)
-and to 0.2-0.5 s (policy 2), except Llama with full outputs (12 s), where the decode worker is
-the limit. Different GPUs will give different absolute numbers; the ordering and rough ratios
-are what to check. [RESULTS.md](RESULTS.md) and [RESULTS-V2.md](RESULTS-V2.md) have the full measurements.
+- The baseline is expected to be the slowest of the three wherever prefill's cache is smaller
+  than the sessions' KV: prefill computes again what it could not keep.
+- Policy 1 is expected to finish sooner than the baseline there, because prefill reads a
+  prefix back from the decode worker's pool and does not compute it.
+- Policy 2 is expected to finish sooner than policy 1 when most turns add little to a long
+  prefix: those turns skip the prefill hop, and their time to first token no longer includes
+  the wait for prefill.
+- With full outputs the decode worker is the limit once prefill is faster, so the three are
+  closer together than with outputs capped at 16 tokens.
 
 ## 8. Using your own scripts and settings
 
@@ -240,17 +238,16 @@ header if your client has sessions.
   171 GB (DeepSeek-R1-Distill), 213 GB (Kimi-Dev-72B), 258 GB (Llama, full prompts) and 61 GB
   (DeepSeek-V2-Lite). `DECODE_SLOTS` x block bytes (policy 1) and the policy 2 decode host tier
   must be at least that. If they cannot be, say so in the report: the policies then have less
-  to work with, and the result is not comparable to section 7.
+  to work with.
 - **Different GPUs.** `PREFILL_GPU_KV_BYTES` deliberately caps prefill's GPU cache below the
   working set, which is the situation the policies are for. Keep it as given.
 - **`POLICY2_LOCAL_PREFILL_TOKENS` for another model or GPU.** It is the prefill rate in
   tokens per second times 0.5 s. For the rate, take about 80% of the baseline arm's input
   tokens per second (prompt tokens over wall time; `summarize_v2.py` prints it as `in`). Up
-  to twice the value changes little. Much less than the value sends warm turns back through
-  prefill: on Llama, 2,048 instead of 5,688 took 199 s instead of 139 s.
-- **CPU pinning.** The numbers in section 7 pinned each arm's workers and its client to their
-  own cores (`ARM_CPUS`, `CLIENT_CPUS`, one cpuset per arm). Without pinning, expect a few
-  percent of noise.
+  to twice the value is expected to change little. Much less than the value sends warm turns
+  back through prefill.
+- **CPU pinning.** `ARM_CPUS` and `CLIENT_CPUS` pin each arm's workers and its client to
+  their own cores, one cpuset per arm. Without pinning the runs are noisier.
 
 ## 10. When something goes wrong
 
@@ -276,7 +273,6 @@ To stop a run, interrupt the script; it stops its containers. If it was killed, 
 | --- | --- |
 | `bench/` | `compare.sh`, `run_arms.sh`, `configs/`, `manifests/`, the replay harness in `agentx/`, `table.py` and `summarize_v2.py`. Not in the image. |
 | [README.md](README.md) | How the policies work: running KVCR on decode, what changed in Dynamo, how a hint is built and sent, both policies, every launcher variable. |
-| [RESULTS.md](RESULTS.md), [RESULTS-V2.md](RESULTS-V2.md) | The measurements for policy 1 and policy 2. |
 | `serve.sh`, `configure.py`, `stack_info.py` | The launcher the image runs, and the lines it prints at start about the KVCR, the vLLM and the KV transport it runs. |
 | `patches/` | Patches the images apply: to vLLM's KVCR adapter (pool pre-fault, inventory lock) and to KVCR (a copy thread switch). They are made for vLLM at pull request 66154, the stack of [POLICIES.md](POLICIES.md); the image of section 3 carries the pre-fault patch in its earlier form for vLLM 0.34.0. |
 
