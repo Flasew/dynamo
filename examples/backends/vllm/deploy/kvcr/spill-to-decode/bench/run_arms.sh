@@ -133,6 +133,7 @@ bench_host=${BENCH_DIR:-$here}
 [[ -z ${REUSE_LIMIT_HEADER:-} || ${HARNESS_HINTS:-0} == 1 ]] || { echo "REUSE_LIMIT_HEADER needs HARNESS_HINTS=1" >&2; exit 2; }
 [[ -z ${REUSE_LIMIT_HEADER:-} || ${REUSE_LIMIT_HEADER:-} != "${NEXT_TURN_HEADER:-}" ]] || { echo "REUSE_LIMIT_HEADER and NEXT_TURN_HEADER must differ" >&2; exit 2; }
 # What one arm's replay client may be given beyond the run's: an option and its number.
+# compare-policies.sh reads the next line for the same checks: keep it one line.
 client_options=" --hint-silent-sessions --hint-silent-requests --next-turn-class --next-turn-noise --hint-false-announce --hint-missing-end --hint-seed --reuse-limit-scale "
 for label in "${labels[@]}"; do
     var="ARM_CLIENT_${label//-/_}"

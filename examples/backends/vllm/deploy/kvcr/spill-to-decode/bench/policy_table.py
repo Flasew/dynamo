@@ -11,6 +11,7 @@ Output is GitHub-flavoured markdown on stdout. Reads only; standard library only
 
 What is read, per arm directory:
   requests.jsonl          one line per request, written by the replay client
+  requests.summary.json   what the replay client said as an agent harness, if it did
   telemetry.json          interval_counters.<worker>.*: each worker's counters over the run
                           (after.json minus before.json if telemetry.json is missing)
   ../<arm>-launch.json    the arm's settings: queue, host tiers and pool slots
@@ -19,6 +20,10 @@ What is read, per arm directory:
 Sent is what the router plugin logged. Served is what the workers' KVCR counted, which needs
 KVCR_TELEMETRY=1 (run_arms.sh sets it). The workers count no invalidations, so those are
 "confirmed" by the plugin, from the workers' KV events.
+
+The harness column is there when a client spoke as an agent harness: what it said in request
+headers, from its summary, and what the plugin did with it, from the plugin's last
+`sessions` line.
 """
 import argparse
 import json
@@ -35,6 +40,7 @@ TRANSFERS = re.compile(
     r"kvcr-peer-fetch transfers\b.*?\bbooked=(\S+) move_blocks=(\d+) prefetch_blocks=(\d+) invalidate_blocks=(\d+)"
 )
 SUMMARY = re.compile(r"\bsummary=(.*?)(?: method=|$)")
+SESSIONS = re.compile(r"kvcr-peer-fetch sessions\b.*?\bsessions=(.*?)(?: method=|$)")
 
 
 def load(path):
@@ -88,7 +94,9 @@ def interval_counters(arm, notes):
 
 
 def plugin_log(arm, notes):
-    """What the router plugin sent, from its log lines. None if the arm ran no plugin."""
+    """What the router plugin sent, from its log lines, and its counters of what a harness
+    said, which are there when its parameters listen to one. (None, None) if the arm ran no
+    plugin."""
     path = arm / "spill-hints.log"
     if path.exists():
         lines = path.read_text(errors="replace").splitlines()
@@ -99,13 +107,19 @@ def plugin_log(arm, notes):
         if lines:
             notes.append("spill-hints.log is missing; the plugin's lines were read from frontend.log")
     else:
-        return None
+        return None, None
     lines = [line for line in lines if "kvcr-peer-fetch" in line]
     if not lines:
-        return None
+        return None, None
     sent = Counter()
     last = {}
+    heard = None
     for line in lines:
+        match = SESSIONS.search(line)
+        if match:
+            # Running counters as well: the last line has the totals.
+            heard = {key: int(value) for key, value in re.findall(r"([a-z_]+) (\d+)", match[1])}
+            continue
         match = HINT.search(line)
         if match:
             sent["fetch_hints"] += 1
@@ -127,7 +141,50 @@ def plugin_log(arm, notes):
         if last and last.get(key, 0) != sent[f"{kind}_blocks"]:
             notes.append(f"{kind}: {sent[f'{kind}_blocks']} blocks in the plugin's log lines, "
                          f"{last.get(key, 0)} in its last counter line")
-    return sent
+    return sent, heard
+
+
+def harness_said(arm, notes):
+    """What the arm's replay client said as an agent harness, in words, or None if it said
+    nothing. From the client's summary."""
+    summary = load(arm / "requests.summary.json") or {}
+    exact = summary.get("harness_hints")
+    if not exact:
+        return None
+    # A client that was made silent, coarse or wrong has what it really sent beside it.
+    changed = summary.get("hint_imperfections")
+    said = changed or exact
+    text = f"{said['false']} false, {said['true']} true"
+    if "next_turn" in summary:
+        text += f", {changed['sizes_sent'] if changed else summary['next_turn']['requests']} sizes"
+    if "reuse_limit" in summary:
+        text += f", {changed['limits_sent'] if changed else summary['reuse_limit']['requests']} limits"
+    if changed:
+        options = ", ".join(f"{key} {value}" for key, value in changed["options"].items() if value not in (0, 0.0)
+                            and not (key == "limit_scale" and value == 1.0))
+        notes.append(f"the client's harness was made imperfect ({options}): {changed['changed_requests']} "
+                     f"requests did not say what an exact harness says ({exact['false']} false, {exact['true']} true)")
+    return text
+
+
+def harness_heard(heard):
+    """What the plugin did with what a harness said, in words, from its `sessions` counters."""
+    text = f"{heard.get('announced', 0)} prompts announced, {heard.get('ended_sessions', 0)} sessions ended"
+    if "aimed_hop" in heard:
+        text += (f"; next turn on prefill {heard['aimed_hop']}, on decode {heard['aimed_local']}, "
+                 f"not said {heard['unaimed']}")
+    text += f"; {heard.get('sent_blocks', 0)} blocks sent ahead for announced prompts"
+    if heard.get("moved_blocks"):
+        text += f" ({heard['moved_blocks']} as moves)"
+    text += f", {heard.get('ended_blocks', 0)} dropped for ended ones"
+    if heard.get("marked_blocks"):
+        text += f"; {heard['marked_blocks']} blocks marked not to be stored"
+    if "limited" in heard:
+        text += (f"; {heard['limited']} limits below their prompt, {heard['tail_dropped_blocks']} blocks "
+                 "beyond a limit dropped")
+        if heard.get("limit_overruns"):
+            text += f", {heard['limit_overruns']} limits run past"
+    return text
 
 
 def invalidations_confirmed(sent):
@@ -192,8 +249,11 @@ def read_arm(name, arm, block_bytes_per_token):
             row["computed"] = 100 * computed / prompt
 
     # Hints: sent by the router plugin, served by the workers' KVCR.
-    sent = plugin_log(arm, notes)
+    sent, heard = plugin_log(arm, notes)
     row["sent"] = sent
+    said = harness_said(arm, notes)
+    if said:
+        row["harness"] = f"{said}; " + (harness_heard(heard) if heard else "the policy does not listen")
     if counters:
         workers = [counters.get(worker) or {} for role in ("prefill", "decode")
                    for worker in role_workers(settings, counters, role)]
@@ -259,6 +319,10 @@ def main():
     header = ["Policy", "Run", "Queue", "Host memory per worker", "Output tok/s", "Wall s", "TTFT p50 s",
               "TTFT p99 s", "Prompt tokens computed on prefill", "Failed requests",
               "kv.fetch hints: sent; served", "kv.move actions: sent; served", "kv.invalidate actions: sent; served"]
+    # Only when a client spoke as an agent harness.
+    with_harness = any("harness" in row for row in rows)
+    if with_harness:
+        header.append("Harness hints: said; what the plugin did")
     print("| " + " | ".join(header) + " |")
     print("|" + "---|" * len(header))
     # Rows of one policy together, in the order the policies were first named.
@@ -272,6 +336,8 @@ def main():
             else:
                 cells += [NA] * 5 + [row.get("failed", "did not run")]
             cells += hint_cells(row)
+            if with_harness:
+                cells.append(row.get("harness", "-"))
             print("| " + " | ".join(str(cell).replace("|", "\\|") for cell in cells) + " |")
     print()
     print("Output tok/s is the output tokens of completed requests over the wall time, from the first request "
@@ -289,6 +355,14 @@ def main():
           "messages a worker publishes when it stores or drops a block. The plugin counts confirmed moves and "
           f"invalidations together, so \"{NA} blocks confirmed dropped\" appears whenever some block it sent was "
           "not confirmed: the invalidations' share is then not known. It is not a failure.")
+    if with_harness:
+        print("Harness hints: said is what the replay client sent in request headers, standing in for an agent "
+              "harness: x-dynamo-session-final false (a later request will start with this prompt) or true (this "
+              "stream is over), sizes of the next turn, and limits (how much of a prompt a later request starts "
+              "with). Every policy of a run is sent the same; \"the policy does not listen\" marks one whose plugin "
+              "has no parameter for them. What the plugin did is from its own counters: prompts it kept for a "
+              "next turn and sessions it ended, where the harness said the next turn would be prefilled, and the "
+              "blocks it sent ahead, dropped and marked because of what was said.")
     notes = [f"{row['name']}, run {row['run']} (`{row['arm']}`): {note}" for row in rows for note in row["notes"]]
     if notes:
         print()

@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The four KV hint policies for one model, on the same workload and with the same host memory
-# on every worker, then one table. ../POLICIES.md describes the policies and the table.
+# on every worker, then one table. ../POLICIES.md describes the policies and the table. With
+# POLICIES it runs any presets of ../policies/, the harness presets among them.
 #
-#   bash compare-policies.sh configs/policies-deepseek-v2-lite.env /models/deepseek-v2-lite-chat /data/results/dsv2
+#   bash compare-policies.sh configs/policies-deepseek-v2-lite.env /models/deepseek-v2-lite-chat results/dsv2
 #
 # MODEL_CONFIG is a settings file (configs/policies-*.env; copy one to change it), MODEL_DIR
 # the model as a directory of real files, OUT_DIR a results directory, which is created.
@@ -30,7 +31,20 @@
 # front of the command; this script names every variable to which that happens. A line written
 # as  : "${NAME:=value}"  gives way to the command line (configs/local.env.example).
 #   POLICIES         the presets to run (default: no-hints no-hints-shortest-first-held fetch
-#                    move-invalidate-early)
+#                    move-invalidate-early). The harness presets are harness-announce,
+#                    harness-announce-next-turn-copy and harness-announce-next-turn-move.
+#                    When one of them is named, the replay client of EVERY policy of the run
+#                    sends what an agent harness knows, in the headers that preset's plugin
+#                    listens to, so that all policies get the same requests; a policy whose
+#                    plugin does not listen ignores the headers.
+#   ANNOUNCE_TTL_MS, NEXT_TURN_HEADER, REUSE_LIMIT_HEADER
+#                    for the harness presets; see ../policies/harness.sh. REUSE_LIMIT_HEADER
+#                    turns the reuse limit on in every harness preset of the run.
+#   ARM_CLIENT_<preset>
+#                    as in run_arms.sh, with the preset's name written with _ for -: options
+#                    that make that policy's client a harness that is silent, coarse or wrong.
+#                    Export it. The options are checked here as run_arms.sh checks them, in
+#                    a dry run too.
 #   WORKLOAD         a manifest file, or the name of one in manifests/ (default
 #                    bigturn32-out16.json)
 #   QUEUE_ORDER, QUEUE_HOLD_FRAC
@@ -107,8 +121,9 @@ manifest=${WORKLOAD:-bigturn32-out16.json}
 [[ -f $model/config.json || $dry == 1 ]] || { echo "MODEL_DIR has no config.json: $model" >&2; exit 2; }
 
 # Each policy's launcher settings, from its preset. The preset sees only what is passed here,
-# not the settings file's own queue and memory. An arm's label is its preset's name.
-declare -A title mode arm_env
+# not the settings file's own queue and memory. An arm's label is its preset's name. A
+# harness preset also says which request headers its plugin listens to.
+declare -A title mode arm_env listens
 for policy in "${policies[@]}"; do
     resolved=$(env -i PATH="$PATH" POLICY="$policy" POLICY_RESOLVE_ONLY=1 \
         MEM_PER_WORKER_GIB="$MEM_PER_WORKER_GIB" LOCAL_PREFILL_TOKENS="$POLICY2_LOCAL_PREFILL_TOKENS" \
@@ -116,11 +131,16 @@ for policy in "${policies[@]}"; do
         PREFILL_HOST_TIER_GIB="${PREFILL_HOST_TIER_GIB:-}" DECODE_HOST_TIER_GIB="${DECODE_HOST_TIER_GIB:-}" \
         QUEUE_ORDER="${QUEUE_ORDER:-}" QUEUE_HOLD_FRAC="${QUEUE_HOLD_FRAC:-}" \
         FETCH_LAYOUT="${FETCH_LAYOUT:-}" WAITING_TTL_MS="${WAITING_TTL_MS:-}" \
-        bash -c 'set -eu; source "$0"; echo "$policy_title"; for name in "${policy_settings[@]}"; do echo "$name=${!name}"; done' \
+        ANNOUNCE_TTL_MS="${ANNOUNCE_TTL_MS:-}" NEXT_TURN_HEADER="${NEXT_TURN_HEADER:-}" \
+        REUSE_LIMIT_HEADER="${REUSE_LIMIT_HEADER:-}" \
+        bash -c 'set -eu; source "$0"; echo "$policy_title"
+            echo "$policy_harness ${policy_next_turn_header:--} ${policy_reuse_limit_header:--}"
+            for name in "${policy_settings[@]}"; do echo "$name=${!name}"; done' \
         "$policy_dir/load.sh" </dev/null) || exit 2
     words=()
     while IFS= read -r line; do
         if [[ -z ${title[$policy]:-} ]]; then title[$policy]=$line; continue; fi
+        if [[ -z ${listens[$policy]:-} ]]; then listens[$policy]=$line; continue; fi
         # run_arms.sh splits an arm's settings at spaces.
         [[ $line != *[[:space:]]* ]] || { echo "Policy $policy: a setting with a space in it cannot be passed on: $line" >&2; exit 2; }
         case $line in
@@ -131,6 +151,62 @@ for policy in "${policies[@]}"; do
     done <<<"$resolved"
     arm_env[$policy]=${words[*]}
     export "ARM_MODE_${policy//-/_}=${mode[$policy]}" "ARM_ENV_${policy//-/_}=${arm_env[$policy]}"
+done
+
+# What the replay clients send as an agent harness: a setting of the run, the same for every
+# arm (run_arms.sh). It is on when a preset listens, and the two optional headers are sent
+# under the names the presets read them by (every preset reads the same two settings, so
+# there is one name for each). Nothing a caller left in these variables reaches run_arms.sh
+# otherwise.
+harness=0 next_turn_header= reuse_limit_header=
+for policy in "${policies[@]}"; do
+    read -r on next limit <<<"${listens[$policy]}"
+    [[ $on != 1 ]] || harness=1
+    [[ $next == - ]] || next_turn_header=$next
+    [[ $limit == - ]] || reuse_limit_header=$limit
+done
+unset HARNESS_HINTS NEXT_TURN_HEADER REUSE_LIMIT_HEADER
+harness_words="off: no policy of this run listens to a harness"
+if [[ $harness == 1 ]]; then
+    export HARNESS_HINTS=1
+    harness_words="every policy's client sends x-dynamo-session-final"
+    if [[ -n $next_turn_header ]]; then
+        export NEXT_TURN_HEADER=$next_turn_header
+        harness_words+=", the next turn's size in $next_turn_header"
+    fi
+    if [[ -n $reuse_limit_header ]]; then
+        export REUSE_LIMIT_HEADER=$reuse_limit_header
+        harness_words+=", the reuse limit in $reuse_limit_header"
+    fi
+fi
+client_of() { # preset name: the options of that policy's own client, if any
+    local var="ARM_CLIENT_${1//-/_}"
+    echo "${!var:-}"
+}
+# The checks run_arms.sh makes of an arm's client options, made here first: a dry run then
+# shows a wrong option, and a real run stops before it creates the results directory.
+client_options=$(sed -n 's/^client_options="\(.*\)"$/\1/p' "$here/run_arms.sh")
+[[ -n $client_options ]] || { echo "run_arms.sh next to this script has no client_options line" >&2; exit 2; }
+for policy in "${policies[@]}"; do
+    var="ARM_CLIENT_${policy//-/_}"
+    read -ra words <<<"$(client_of "$policy")"
+    ((${#words[@]})) || continue
+    [[ $harness == 1 ]] || { echo "$var is set and no policy of this run listens to a harness" >&2; exit 2; }
+    ((${#words[@]} % 2 == 0)) || { echo "$var must be pairs of an option and a number: ${words[*]}" >&2; exit 2; }
+    for ((k = 0; k < ${#words[@]}; k += 2)); do
+        [[ $client_options == *" ${words[k]} "* ]] ||
+            { echo "$var: ${words[k]} is not an option a policy's client may have (${client_options# })" >&2; exit 2; }
+        [[ ${words[k+1]} =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+            { echo "$var: ${words[k]} needs a number, not ${words[k+1]}" >&2; exit 2; }
+        if [[ ${words[k]} == --next-turn-* && -z $next_turn_header ]]; then
+            echo "$var: ${words[k]} needs a policy of this run that reads the next turn's size (a next-turn preset)" >&2
+            exit 2
+        fi
+        if [[ ${words[k]} == --reuse-limit-* && -z $reuse_limit_header ]]; then
+            echo "$var: ${words[k]} needs REUSE_LIMIT_HEADER" >&2
+            exit 2
+        fi
+    done
 done
 
 # For every arm: the largest host tier of any policy, which is the whole memory per worker
@@ -207,6 +283,7 @@ echo "Host memory per worker: $MEM_PER_WORKER_GIB GiB | 1 prefill + 1 decode wor
 echo "GPUs $GPUS ($gpu_note): ${#groups[@]} group(s) of $per_arm, $side policy(ies) at a time | runs ${REPS:-1 2}"
 echo "Replay: ${CONCURRENCY:-32} client slots, time scale ${TIME_SCALE:-0}, client timeout ${CLIENT_TIMEOUT:-900} s, start-up timeout ${STARTUP_TIMEOUT:-1800} s"
 echo "KV transport: $transport"
+echo "Harness hints: $harness_words"
 [[ -z $transport_warning ]] || echo "$transport_warning" >&2
 
 # What run_arms.sh gives each arm's container, in its order: its fixed settings, the names of
@@ -222,6 +299,14 @@ print_arm() { # label, position in the run, results directory
     read -ra pin <<<"${CLIENT_CPUS:-}"
     echo "  arm $label: ${title[$label]}"
     echo "    GPUs ${run_groups[i]} | worker cores ${cpus[1]:-not pinned} | client cores ${pin[i]:-not pinned}"
+    local own client="replay.py --concurrency ${CONCURRENCY:-32} --time-scale ${TIME_SCALE:-0} --timeout ${CLIENT_TIMEOUT:-900}"
+    if [[ $harness == 1 ]]; then
+        own=$(client_of "$label")
+        client+=" --harness-hints --hint-block-tokens $BLOCK_SIZE"
+        client+="${next_turn_header:+ --next-turn-header $next_turn_header}${reuse_limit_header:+ --reuse-limit-header $reuse_limit_header}"
+        client+="${own:+ $own}"
+    fi
+    echo "    client: $client"
     echo "    ${docker_cli[*]} run --rm -d --network host ${gpu_args[*]} --shm-size=$((2 * MEM_PER_WORKER_GIB + 16))g" \
         "--ulimit memlock=-1 --ulimit stack=67108864 ${cpus[*]:+${cpus[*]} }-v $(realpath -m "${CACHE_DIR:-$out/cache}")/$i:/cache" \
         "-v $(realpath -m "$root"):/results -v $(realpath -m "$model"):/model:ro $IMAGE"
@@ -310,6 +395,7 @@ done
 heading="KV hint policies: settings $(basename "$config"), model $(basename "$model"), workload $(basename "$manifest"), "
 heading+="${CONCURRENCY:-32} client slots, $MEM_PER_WORKER_GIB GiB of host memory per worker, "
 heading+="1 prefill + 1 decode worker (TP_SIZE $TP_SIZE), image $IMAGE, KV transport $transport"
+[[ $harness != 1 ]] || heading+=", harness hints: $harness_words"
 "${docker_cli[@]}" run --rm -v "$out:/results:ro" -v "$here:/bench:ro" "$IMAGE" \
     python3 /bench/policy_table.py --title "$heading" --kv-bytes-per-token "$KV_BYTES_PER_TOKEN" "${sorted[@]}" |
     tee "$out/table.md"

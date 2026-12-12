@@ -28,8 +28,11 @@
 #                         engine's batched-token budget, and holds the others in its own
 #                         queue. The order applies to the held requests only, so a low value
 #                         (5) gives it more to act on.
+# The harness presets (harness-*.env) also read what policies/harness.sh describes:
+# ANNOUNCE_TTL_MS, NEXT_TURN_HEADER and REUSE_LIMIT_HEADER.
 #
-# What the preset resolves to is printed on stderr, one launcher setting per line.
+# What the preset resolves to is printed on stderr, one launcher setting per line, and for a
+# harness preset the request headers its plugin listens to.
 
 policy_dir=$(dirname "${BASH_SOURCE[0]}")
 GIB=$((1024 * 1024 * 1024))
@@ -86,6 +89,15 @@ preset BLOCK_SIZE 256
 
 policy_title=
 policy_needs_direct_kvcr=0
+# Plugin parameters a preset adds to those of move-invalidate-early.env, as JSON members with
+# a leading comma. Set here so that nothing of that name comes in from the environment.
+policy_extra_parameters=
+# What a harness preset's plugin listens to. A harness, or a benchmark client that stands in
+# for one, has to send these headers: 1 for x-dynamo-session-final, and the names of the
+# headers for the next turn's size and for the reuse limit, empty when the preset reads none.
+policy_harness=0
+policy_next_turn_header=
+policy_reuse_limit_header=
 # shellcheck disable=SC1090
 source "$policy_dir/$POLICY.env"
 
@@ -99,6 +111,14 @@ fi
     for policy_name in "${policy_settings[@]}"; do
         echo "  $policy_name=${!policy_name}"
     done
+    if [[ $policy_harness == 1 ]]; then
+        echo "  The plugin listens to these request headers, which the harness sends beside x-dynamo-session-id:"
+        echo "    x-dynamo-session-final: false (a later request will start with this prompt) or true (this stream is over)"
+        [[ -z $policy_next_turn_header ]] ||
+            echo "    $policy_next_turn_header: the new input tokens of the session's next request"
+        [[ -z $policy_reuse_limit_header ]] ||
+            echo "    $policy_reuse_limit_header: a later request will start with only the first N tokens of this prompt"
+    fi
 } >&2
 
 # A preset whose moves and invalidations go straight to KVCR needs a KVCR that takes them
