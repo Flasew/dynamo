@@ -10,9 +10,9 @@ the hardware in front of you and report the comparison. You were not part of the
 so this file gives you everything in order. Read it to the end before running anything.
 
 This file covers the baseline and policies 1 and 2 (`bench/compare.sh`). The four KV hint
-policies that came after them (no hints, shortest-first queue, fetch, move + invalidate) have
-their own guide, [POLICIES.md](POLICIES.md), and their own script; section 12 is the short
-version.
+policies that came after them (no hints, shortest-first queue, fetch, move + invalidate) and
+the three policies that use what an agent harness says have their own guide,
+[POLICIES.md](POLICIES.md), and their own script; sections 12 and 13 are the short version.
 
 ## 1. What this is
 
@@ -294,13 +294,13 @@ second. The script runs each policy as one arm of `run_arms.sh` (one prefill and
 worker), twice, with the policies on the GPU groups in reverse order the second time, and ends
 with one table (`results/dsv2/table.md`). Sections 2, 3, 5 and 10 above apply to it as they
 are, with one difference: its image is `dynamo-kvcr-hint-policies:v1`, which is not the image
-of section 3 and is not published in a registry (POLICIES.md, section 4, says what it is).
+of section 3 and is not published in a registry (POLICIES.md, section 5, says what it is).
 
 The launcher takes a policy by name, and the script uses the same presets:
 
 | Variable | Meaning |
 | --- | --- |
-| `POLICY` | `no-hints`, `no-hints-shortest-first-held`, `fetch` or `move-invalidate-early`: a preset in `policies/` that sets the launcher's variables. A variable given explicitly wins. |
+| `POLICY` | `no-hints`, `no-hints-shortest-first-held`, `fetch` or `move-invalidate-early`: a preset in `policies/` that sets the launcher's variables. A variable given explicitly wins. Section 13 has three more presets. |
 | `MEM_PER_WORKER_GIB` | Host memory each worker may use for KV outside its GPU. Every policy gets the same; each preset divides it into host tier and KVCR pool as it needs. |
 | `LOCAL_PREFILL_TOKENS` | As for policy 2; every preset needs it. The script takes it from `POLICY2_LOCAL_PREFILL_TOKENS`. |
 | `QUEUE_ORDER`, `QUEUE_HOLD_FRAC` | The router's prefill queue: `arrival` (default) or `shortest-first`, and how much the router lets into the prefill engine before it holds requests back (default 60). `no-hints-shortest-first-held` fixes both. |
@@ -310,6 +310,79 @@ The launcher takes a policy by name, and the script uses the same presets:
 Rules for a valid comparison, beyond section 5: all four policies run with the same
 `MEM_PER_WORKER_GIB`, workload and image; report the KV transport the script prints
 (`UCX_TLS`, `UCX_NET_DEVICES`) with the numbers; and check the table's hint columns, which
-show whether the router's hints were sent and served (POLICIES.md, section 6). Move +
-invalidate needs KVCR at pull request 196 in the workers: if its row shows moves sent and no
-blocks arrived, the workers ran another KVCR.
+show whether the router's hints were sent and served (POLICIES.md, section 7).
+
+What the move policies need in the workers, and nothing else:
+
+- KVCR at pull request 196 (`ai-dynamo/kvcr#196`). If the move + invalidate row shows moves
+  sent and no blocks arrived, the workers ran another KVCR.
+- For a framework whose inventory callback is not thread-safe, which vLLM's KVCR adapter is:
+  the KVCR-side change that delivers inventory events on the framework's thread. It is being
+  added to that pull request.
+- vLLM at pull request 66154 (`vllm-project/vllm#66154`, bounded store admission). Nothing
+  else on the vLLM side.
+
+The comparison, not a policy, has one more need. It reads KVCR's counters
+(`KVCR_TELEMETRY=1`), and with them on the workers' vLLM has to register the
+`kvcr_unserved_blocks` metric. vLLM 0.35.0 registers it; the tree of pull request 66154 does
+not (POLICIES.md, section 9).
+
+Two things to know before reading a comparison:
+
+- Without hints a decode worker's host memory is not read, as long as its GPU holds the
+  prompts it decodes from. Host memory therefore belongs on the prefill worker, and the fair
+  no-hint baseline at equal total memory has it there, which `compare-policies.sh` does not
+  do by itself.
+- Hints are not supported for a model with more than one KV cache group (sliding-window,
+  linear-attention or recurrent-state layers beside ordinary attention): KVCR refuses a
+  move, a copy or an invalidation for a block that is stored under two groups, and the
+  plugin follows one group only.
+
+## 13. The harness-hint policies
+
+Three more presets are move + invalidate with a plugin that listens to an agent harness
+(POLICIES.md, section 3, is the full text). The harness sends, next to `x-dynamo-session-id`:
+
+| Header | What it says |
+| --- | --- |
+| `x-dynamo-session-final: false` | A later request will start with this request's prompt. |
+| `x-dynamo-session-final: true` | This stream is over. |
+| `x-claude-code-next-input-tokens: N` | On a request that says `false`: the next request brings N new input tokens. |
+| `x-claude-code-reuse-prefix-tokens: N` | A later request will start with only the first N tokens of this prompt. |
+
+| Preset | What the router does with it |
+| --- | --- |
+| `harness-announce` | Copies the prompt of a request that said `false` into the prefill worker's pool and keeps it for the coming turn. Drops a session's KV from every pool when it says `true`. |
+| `harness-announce-next-turn-copy` | The same, but copies a prompt only when the next turn's size says that the turn will be prefilled on the prefill worker. |
+| `harness-announce-next-turn-move` | Moves such a prompt instead of copying it, and tells a decode worker not to store the prompts of a session that is over (`kv.no_retain`). |
+
+In the benchmark the replay client stands in for the harness. Name the presets in `POLICIES`,
+with the policies to read them against; the client of every policy of the run then sends the
+headers, and a policy that does not listen ignores them:
+
+```bash
+cd bench
+export POLICIES="no-hints move-invalidate-early harness-announce-next-turn-copy harness-announce-next-turn-move"
+DRY_RUN=1 bash compare-policies.sh configs/policies-deepseek-v2-lite.env /models/deepseek-v2-lite-chat results/dsv2-harness
+bash compare-policies.sh configs/policies-deepseek-v2-lite.env /models/deepseek-v2-lite-chat results/dsv2-harness
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `ANNOUNCE_TTL_MS` | How long an announced prompt is kept for the session's next turn (default 300000). It has to follow the real gap between a session's turns: shorter, and the announcement is gone when the turn comes; much longer, and a turn that never comes holds its room. |
+| `NEXT_TURN_HEADER` | The header with the next turn's size, if it is not `x-claude-code-next-input-tokens`. |
+| `REUSE_LIMIT_HEADER` | Set it to `x-claude-code-reuse-prefix-tokens` to have the harness presets read the reuse limit too: the blocks of a prompt beyond the limit are dropped once the request's own turn is over. |
+| `ARM_CLIENT_<preset>` | Exported, with `_` for `-` in the preset's name: options that make that policy's client a harness that is silent, coarse or wrong, such as `--hint-silent-sessions 0.5 --hint-seed 1` (POLICIES.md, section 3, lists them). |
+
+What to check, beyond section 12:
+
+- The image must be built from this branch. An older plugin refuses the presets' parameters
+  and the arm is never ready.
+- The table has a column `Harness hints: said; what the plugin did`. For a harness policy the
+  prompts announced and the sessions ended are close to the requests that said `false` and
+  `true`. Requests that said `false` and no prompt announced means the headers did not reach
+  the plugin.
+- Report what the clients sent (the script prints it), `ANNOUNCE_TTL_MS`, the client slots
+  and the queue order with the numbers: what an announcement is worth depends on how long a
+  session's next turn takes to arrive.
+- A harness policy needs what move + invalidate needs, listed in section 12.

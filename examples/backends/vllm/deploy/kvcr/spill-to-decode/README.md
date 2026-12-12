@@ -5,10 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Spill prefill KV into spare decode memory
 
-> **Newer work: four KV hint policies.** [POLICIES.md](POLICIES.md) is the guide to them: no
-> hints, no hints with a shortest-first router queue, fetch, and move + invalidate. Each is a
-> preset the launcher loads with `POLICY=<name>`, and `bench/compare-policies.sh` runs the
-> four side by side. This file describes the two earlier policies and the launcher's own
+> **Newer work: KV hint policies.** [POLICIES.md](POLICIES.md) is the guide to them: no
+> hints, no hints with a shortest-first router queue, fetch, move + invalidate, and three
+> policies in which an agent harness tells the router what it knows about a session. Each is a
+> preset the launcher loads with `POLICY=<name>`, and `bench/compare-policies.sh` runs them
+> side by side. This file describes the two earlier policies and the launcher's own
 > variables.
 
 A disaggregated deployment keeps a prefix in two places: the prefill worker retains it for the
@@ -186,6 +187,9 @@ RUN_DIR="$PWD/run-spill" SPILL_POLICY=spill bash "$example/serve.sh"    # or rea
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `POLICY` | unset | Loads a preset from `policies/`, which sets the variables below from a few plain settings (`MEM_PER_WORKER_GIB`, `QUEUE_ORDER`, ...). A variable given explicitly wins. See [POLICIES.md](POLICIES.md). |
+| `ANNOUNCE_TTL_MS` | 300000 | With a harness preset (`POLICY=harness-...`): how long the prompt of a request whose harness said that a later request will start with it is kept for that request, in milliseconds. It has to follow the real gap between a session's turns. |
+| `NEXT_TURN_HEADER` | `x-claude-code-next-input-tokens` | With the two next-turn harness presets: the request header in which the harness says how many new input tokens the session's next request will bring. |
+| `REUSE_LIMIT_HEADER` | unset | With a harness preset: the request header in which the harness says how many leading tokens of a prompt a later request will start with, such as `x-claude-code-reuse-prefix-tokens`. Unset: no limit is read. |
 | `SPILL_POLICY` | `spill` | `spill` moves and reads back; `readback` only reads back; `peer` installs the `kvcr-peer-fetch` plugin, with which a worker fetches the KV it lacks from another worker; `off` installs no plugin. |
 | `PREFILL_WORKERS`, `DECODE_WORKERS` | 1, 1 | Workers of each role, named `prefill`, `prefill1`, ... and `decode`, `decode1`, ... `GPU_IDS` lists each prefill worker's `TP_SIZE` GPUs, then each decode worker's. `spill` and `readback` run one of each. |
 | `PREFILL_SLOTS`, `DECODE_SLOTS` | 256, 2048 | KVCR pool slots. One slot is one block across all TP ranks. |
@@ -195,7 +199,7 @@ RUN_DIR="$PWD/run-spill" SPILL_POLICY=spill bash "$example/serve.sh"    # or rea
 | `PREFILL_SELF_OFFLOAD` | 1 | 0 stops the prefill worker writing what it computes into its own tiers. |
 | `PREFILL_QUEUE_FRAC` | unset | Sets `prefill_busy_threshold_frac`, so requests wait in the router instead of inside the prefill engine. Applied in every arm, `off` included. |
 | `QUEUE_POLICY` | `fcfs` | The order of the router's prefill queue when `PREFILL_QUEUE_FRAC` is set: `fcfs`, or `wspt` for fewest tokens to compute first. |
-| `PEER_PARAMETERS` | unset | With `peer`: JSON merged into the `kvcr-peer-fetch` plugin's parameters. |
+| `PEER_PARAMETERS` | unset | With `peer`: JSON merged into the `kvcr-peer-fetch` plugin's parameters. The parameters that listen to an agent harness (`announce_ttl_ms`, `session_end`, `next_turn_header`, `announce_moves`, `no_retain`, `reuse_limit_header`, `drop_grace_ms`, `announce_one_copy`) are described in [POLICIES.md](POLICIES.md), section 3. |
 | `DECODE_HOP_HINTS` | 0 | With `peer`: 1 lets a decode worker act on a hint carried by a request handed off to it. |
 | `PREFILL_TIERING_EXTRA`, `DECODE_TIERING_EXTRA` | unset | JSON merged into that role's `TieringOffloadingSpec` configuration, such as vLLM's bounded store admission. |
 | `KVCR_OPERATION_TIMEOUT_MS`, `KVCR_ABANDON_TIMEOUT_MS` | 30000, three times that | KVCR deadlines. |
@@ -294,11 +298,11 @@ bash bench/compare.sh bench/configs/glm-4-32b.env /models/glm-4-32b-0414 results
 | In `bench/` | What it is |
 | --- | --- |
 | `compare.sh` | The three arms for one settings file. |
-| `compare-policies.sh` | The four KV hint policies of [POLICIES.md](POLICIES.md) for one settings file. |
+| `compare-policies.sh` | The KV hint policies of [POLICIES.md](POLICIES.md) for one settings file: the four by default, the harness policies when `POLICIES` names them. |
 | `run_arms.sh` | Any set of arms side by side; its header lists every variable. |
 | `configs/` | The settings for each model, and `smoke.env` for a ten-minute check. |
 | `manifests/` | The AgentX requests: the full cohort, the cohort scaled to a third, and both with outputs capped at 16 tokens. |
-| `agentx/` | The replay client and collectors. |
+| `agentx/` | The replay client and collectors. With `--harness-hints` the client also sends what an agent harness knows about a session. |
 | `table.py`, `summarize_v2.py` | One row, or one block, per arm. |
 
 The host needs only bash, docker and GPUs. The image only serves: everything in `bench/` is

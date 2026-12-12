@@ -4,7 +4,7 @@
 #
 # Baseline, policy 1 and policy 2 for one model, then a table of the three.
 #
-#   bash compare.sh configs/glm-4-32b.env /models/glm-4-32b-0414 /data/results/glm
+#   bash compare.sh configs/glm-4-32b.env /models/glm-4-32b-0414 results/glm
 #
 # CONFIG is a settings file (see configs/; copy one to change it). RESULTS_DIR is created.
 # GPUS lists the GPUs to use (default 0,1,2,3,4,5,6,7). An arm needs 2 x TP_SIZE of them.

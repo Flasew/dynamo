@@ -15,7 +15,7 @@ Two files, kept in one directory: `rdma_probe.py` and `nixl_bench.py`.
 
 Run it where the workers run, that is inside the serving container, started the way the
 workers will be started. It needs the Python that has the `nixl` package, which the image has
-(`../../POLICIES.md`, section 4, says what the image named below is). It needs no GPU:
+(`../../POLICIES.md`, section 5, says what the image named below is). It needs no GPU:
 
 ```bash
 docker run --rm --network host --device /dev/infiniband --cap-add IPC_LOCK --ulimit memlock=-1 \

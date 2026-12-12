@@ -23,4 +23,4 @@ Two changes, both in `replay.py`:
 - With `--harness-hints` it also sends what an agent harness knows about a session, in
   request headers, and with the `--hint-...`, `--next-turn-...` and `--reuse-limit-...`
   options it does so as a harness that is silent, coarse or wrong
-  ([POLICIES.md](../../POLICIES.md), section 6). Without the flag its requests are unchanged.
+  ([POLICIES.md](../../POLICIES.md), section 3). Without the flag its requests are unchanged.

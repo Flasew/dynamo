@@ -3,11 +3,12 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Four KV hint policies for disaggregated serving
+# KV hint policies for disaggregated serving
 
-This guide is for someone who was not part of the work. It says what the four policies do,
-what each needs, how to run one, how to compare all four on your hardware, and how to read the
-result.
+This guide is for someone who was not part of the work. It says what four KV hint policies
+do, what each needs, how to run one, how to compare them on your hardware, and how to read
+the result. Section 3 adds three policies that build on the last of the four with what an
+agent harness says about a session.
 
 ## 1. The setting
 
@@ -29,7 +30,9 @@ worker's KVCR. Three kinds are used here:
 | `kv.move` | Copy these blocks from your pool into that other worker's pool, and drop your copy. |
 | `kv.invalidate` | Drop these blocks from your pool. |
 
-All four policies share one rule, which needs no hint: a turn that leaves its decode worker
+The harness policies of section 3 use two more, `kv.prefetch` and `kv.no_retain`.
+
+All policies share one rule, which needs no hint: a turn that leaves its decode worker
 fewer than `LOCAL_PREFILL_TOKENS` tokens to compute is prefilled on that decode worker, with
 no prefill hop. The router calls this conditional disaggregation. The earlier work on this
 example introduced it as its second policy ([README.md](README.md), section 6), which is why
@@ -46,7 +49,9 @@ turns, the ones that go to the prefill worker.
 | Move + invalidate, early | `move-invalidate-early` | `kv.move` and `kv.invalidate` straight to KVCR while a request waits; `kv.fetch` on each request | a small host tier and a KVCR pool on each worker | KVCR at pull request 196; vLLM with bounded store admission; the plugin |
 
 Each preset is a short file in [policies/](policies/) that starts with the same description
-and lists every launcher setting it stands for.
+and lists every launcher setting it stands for. Three more presets are move + invalidate
+with what an agent harness says about a session: `harness-announce`,
+`harness-announce-next-turn-copy` and `harness-announce-next-turn-move` (section 3).
 
 ### No hints (policy 2)
 
@@ -56,8 +61,12 @@ What a worker has dropped is computed again, even if the other worker still has 
 
 - Depends on: nothing beyond the launcher.
 - Expected to do well when each worker's memory holds what it will need again: a few
-  sessions, short gaps between a session's turns, or plenty of host memory. If you can choose
-  where the host memory goes, most of it on the prefill worker serves this policy best.
+  sessions, short gaps between a session's turns, or plenty of host memory.
+- Without hints a decode worker's host memory is not read, as long as its GPU holds the
+  prompts it decodes from: the worker reuses a session's prompt from its GPU, and no other
+  worker can ask for what its host tier holds. So host memory belongs on the prefill worker.
+  The preset gives both workers `MEM_PER_WORKER_GIB`; to place it, give `PREFILL_HOST_BYTES`
+  and `DECODE_HOST_BYTES` yourself, which win over the preset.
 - Expected to do badly when requests are served in arrival order and many other sessions
   pass through the prefill worker between two turns of one session. Their KV pushes the
   session's prefix out of the prefill worker's GPU and host tier, and the whole prompt is
@@ -152,18 +161,197 @@ memory.
   prefill worker's GPU, so the pool is filled and hardly read.
 
 These expectations follow from how each policy works. They were tried with one prefill and
-one decode worker only, on a workload chosen to stress the prefill hop (section 5). They say
-what to look for, not what you will measure; section 5 is how to measure it on your hardware.
+one decode worker only, on a workload chosen to stress the prefill hop (section 6). They say
+what to look for, not what you will measure; section 6 is how to measure it on your hardware.
 
-## 3. Settings
+## 3. Harness hints
+
+An agent harness is the program that runs an agent's loop and sends its requests. It knows
+things about a session that the router cannot see: whether another request will follow,
+whether the stream is over, how large the next turn will be, and how much of this prompt
+will be sent again. The router sees a request only when it arrives. With the three policies of
+this section the harness says what it knows, in request headers, and the router's plugin
+uses it to decide what the KVCR pools keep, copy, move and drop.
+
+All three are the move + invalidate policy with more plugin parameters. They need what it
+needs (section 2) and nothing more, every parameter is off unless a preset asks for it, and a
+request that carries no hint is treated as by move + invalidate.
+
+### What a harness sends
+
+On the requests of a session, next to `x-dynamo-session-id`:
+
+| Header | Value | What it says |
+| --- | --- | --- |
+| `x-dynamo-session-final` | `false` | A later request will start with this request's prompt. |
+| `x-dynamo-session-final` | `true` | This stream is over: nothing will reuse its KV. |
+| `x-dynamo-session-final` | not sent | Neither is known. |
+| `x-claude-code-next-input-tokens` | a whole number | On a request that says `false`: the session's next request will bring this many new input tokens. |
+| `x-claude-code-reuse-prefix-tokens` | a whole number N | A later request will start with only the first N tokens of this prompt. 0: with none of it. |
+
+The first header's name is fixed. The other two are named in plugin parameters
+(`next_turn_header`, `reuse_limit_header`); the names above are the ones the presets and the
+benchmark client use. Such a name must be lower case and start with `x-claude-code-` or
+`x-codex-`: the plugin takes a name of these two families only, which are among the headers
+the frontend hands to a hint policy. A value that is not one whole number in digits counts
+as not sent.
+
+The plugin hears a request's words when the router assigns the request to a worker. It acts
+on them at the request's **decode booking**: the moment the request is assigned to its decode
+worker, after its prefill hop or, for a turn the decode worker prefills itself, at once. That
+is the last the router hears of a turn, so it stands in for the turn's end.
+
+### The three presets
+
+| Preset (`POLICY=`) | The harness sends | What the router does beyond move + invalidate |
+| --- | --- | --- |
+| `harness-announce` | `x-dynamo-session-final` | Keeps the prompt of a request that said `false` for the coming turn and copies it into the prefill worker's pool (`kv.prefetch`). Drops the KV of a session that said `true` from every pool (`kv.invalidate`). |
+| `harness-announce-next-turn-copy` | that, and the next turn's size | The same, but a prompt is copied only when its next turn will be prefilled on the prefill worker: the size is at or above `LOCAL_PREFILL_TOKENS`. The "aimed copy". |
+| `harness-announce-next-turn-move` | that, and the next turn's size | Such a prompt is moved (`kv.move`), not copied, and a decode worker is told not to store the prompts of a session that said `true` (`kv.no_retain`). The "aimed move". |
+
+`REUSE_LIMIT_HEADER=x-claude-code-reuse-prefix-tokens` is an option of all three: the
+plugin then also reads the reuse limit. The limit was tried with the two next-turn presets.
+With `harness-announce` the plugin takes the parameters, which a unit test checks, and
+nothing else has run that combination.
+
+Two KVCR actions appear here that section 1 does not list. `kv.prefetch` tells a worker to
+copy blocks from its pool into another worker's pool and to keep its own copy. `kv.no_retain`
+tells a worker not to store the named blocks in its pool, until it is told otherwise. Both
+are actions of KVCR at pull request 196.
+
+### What each plugin parameter does
+
+| Parameter | Set by | What it does |
+| --- | --- | --- |
+| `announce_ttl_ms` | all three presets, from `ANNOUNCE_TTL_MS` | At the decode booking of a request that said `false`, the request's whole prompt is announced: kept for this many milliseconds as if a request were already waiting for it. It is copied into free slots of the prefill pool after the prefixes of the requests that are waiting, oldest announcement first. The prefill pool makes room for it only from blocks nobody needs, and gives its blocks up only for a request that is here or for the free slots the pool keeps (`pool_headroom_blocks`), newest announcement first. The session's next request that starts with the prompt releases it, and announces its own prompt if it says `false` again. |
+| `session_end` | all three presets | At the decode booking of a request that said `true`, what was announced for the session stops being kept, and every pool is told to drop the session's blocks. Never a block that a waiting, running or announced request needs, and never a block that requests of two sessions have used, such as a shared system prompt. A session that sends again is alive again. |
+| `next_turn_header` | the two next-turn presets, from `NEXT_TURN_HEADER` | The header with the next turn's size. The router prefills a turn on its decode worker when fewer than `LOCAL_PREFILL_TOKENS` tokens of its prompt are new there, so the size gives an announced prompt an aim. At or above the threshold the next turn takes the prefill hop: the prompt is kept and sent to the prefill pool. Below it the next turn stays on the decode worker, which has the prompt on its GPU: nothing is sent and no room is kept in the prefill pool. No number: as without the parameter. |
+| `announce_moves` | `harness-announce-next-turn-move` | An announced prompt whose next turn takes the prefill hop is sent with `kv.move`, so the decode pool keeps no second copy. A block that a request used within `drop_grace_ms` is not moved yet, nor any block behind it in the prompt, because the turn that announced it may still be reading it. A block two sessions have used is copied. |
+| `no_retain` | `harness-announce-next-turn-move` | The decode worker at whose booking a session ended is told not to store that session's prompts in its pool. The last turn's KV, which `session_end` would have the pool drop a moment later, is then never written. KVCR keeps such a mark until it is told otherwise, so the plugin takes it back when the session sends again, when another request needs the block, and when it forgets the ended prompt. |
+| `reuse_limit_header` | any of the three, from `REUSE_LIMIT_HEADER` | The header with the reuse limit. At the decode booking of a request that does not say `true`, the blocks of its prompt beyond the limit are dropped from every pool once `drop_grace_ms` is over, and with `no_retain` the decode worker is told not to store them. A request that says `false` has its prompt announced only as far as the limit. The session's other announcements stay, which is what `true` cannot say. These are the blocks of a one-off call, of a sub-agent's last request, of a turn after which the history is rewritten. |
+| `drop_grace_ms` | no preset; the default is 5000 | No block is dropped or moved because of what a harness said while a request used it within this many milliseconds. A turn that its decode worker prefills itself reads its prefix from the pools after its booking. |
+| `announce_one_copy` | no preset | A block of an announced prompt that a prefill pool holds is dropped from the decode pools. The aimed move reaches the same end without making the second copy. |
+
+What the plugin cannot do. It cannot pin a block: a full pool evicts by arrival time,
+whatever was announced, and the plugin only chooses what leaves before that. It does not see
+a turn end, so what is announced is the request's prompt in full blocks and not what the turn
+adds to it. And it trusts the session ID and the word of every request: a client that says
+`true` for a session ends that session's KV. It is for clients that trust each other, behind
+an ingress that sets or checks these headers.
+
+### When each piece is expected to help, and when not
+
+These follow from how each piece works. They say what to look for, not what you will
+measure.
+
+- **Announcements** (`false`). Move + invalidate can only send a prefix ahead while its
+  request waits in the router. An announced prompt is sent before the request exists, so it
+  is expected to help where the next turn reaches the router late and then hardly waits:
+  fewer client slots than sessions, sessions that pause. It does nothing for a turn that
+  stays on its decode worker. Without the next turn's size such a turn's prompt is copied all
+  the same and takes room in the prefill pool from prompts that will be read there. And an
+  announced prompt holds its slots until it is used or expires, and never displaces another
+  one: with a prefill pool much smaller than the prompts of the live sessions, most
+  announced prompts find no room there and stay in the decode pool, where they are evicted
+  as before.
+- **Stream over** (`true`). KVCR cannot tell a finished session's blocks from a live one's
+  and evicts by arrival time. Dropping finished sessions first is expected to help when the
+  pools are full and sessions end during the load. It does nothing while the pools have
+  room, or when no session ends.
+- **The next turn's size.** It is expected to help when many turns are small, as in an agent
+  loop of tool calls with an occasional large input: the small turns' prompts are no longer
+  copied, and the prefill pool is left to the prompts that will be read there. It does
+  nothing when every next turn is at or above the threshold. The number is only compared
+  with `LOCAL_PREFILL_TOKENS`, so a harness that knows "small" or "large" can send 0 or any
+  number above the threshold. A size that is wrong sends a prompt to the wrong side. Too
+  large costs room in the prefill pool for a prompt that is not read there. Too small means
+  the prompt is not sent ahead; the request then waits in the router like any other and its
+  prefix is moved, as by move + invalidate.
+- **Moving instead of copying.** The copy leaves a second copy in the decode pool. Moving is
+  expected to help when the decode pool is short of room. It relies on the size being right:
+  if the turn stays on the decode worker after all and that worker's GPU has dropped the
+  prompt, the worker fetches it back from the prefill pool.
+- **`kv.no_retain`.** It saves the write of a finished session's last turn into the decode
+  pool and the slots that copy would hold until it is dropped. It is expected to help where
+  `session_end` helps, and does nothing when no session ends.
+- **The reuse limit.** It names blocks that no other header names, in a session that goes
+  on. It is expected to help when such blocks take a visible share of a full pool: many
+  sub-agents, many one-off calls, frequent rewriting of the history. It does little when few
+  requests have a limit below their prompt, or when the pools have room. A limit that is
+  too high keeps blocks as before. One that is too low costs a prefill and never a wrong
+  answer: a request whose prompt runs past an earlier limit stops the dropping, what was
+  dropped is computed again, and the plugin stops reading that session's limits.
+
+A harness is rarely exact. A session or a request that says nothing is treated as by move +
+invalidate, so what the hints add shrinks with the share of sessions that send them. A
+harness that never says `true` leaves finished prompts in the pools until KVCR evicts them.
+One that announces a turn that never comes holds room for it until the announcement expires.
+
+### How long an announcement lives
+
+`ANNOUNCE_TTL_MS` (the parameter `announce_ttl_ms`, 300000 in the presets) has to follow the
+real gap between a session's turns: the time from the end of one turn to the arrival of the
+session's next request at the router, with everything the client waits in between, such as
+a tool's run time or a free client slot. An announcement that expires before the next turn
+arrives is gone when it is needed, and that turn is served as with no announcement. One that
+lives much longer than the gap holds its slots for turns that never come, when the harness
+announces such turns. So no single number fits every load: measure the gap between turns in
+your deployment, and set the value above it.
+
+### Limits
+
+- Tried with one prefill and one decode worker only, on the workload of section 6.
+- **Models with more than one KV cache group are not supported with hints**: models whose
+  layers do not all use ordinary or latent attention, such as those with sliding-window,
+  linear-attention or recurrent-state layers. The launcher starts every worker with
+  `--disable-hybrid-kv-cache-manager`, which makes a model one group or stops it at start.
+  With vLLM's hybrid manager switched on, KVCR refuses a move, a copy or an invalidation for
+  a block hash that is stored under two groups, and the plugin follows a worker's first group
+  only, and only when that is ordinary or latent attention; otherwise it sends nothing and
+  reports no error. This holds for every hint policy of this guide, not only for this
+  section's.
+- **Without hints a decode worker's host memory is not read**, as long as its GPU holds the
+  prompts it decodes from, which was the case in the setups these policies were developed
+  on. The worker reuses a session's prompt from its GPU, where the last turn left it, and no
+  other worker can ask for what its host tier holds. Host memory therefore belongs on the
+  prefill worker. Keep that in mind when a hint policy is compared with no hints at equal
+  memory (section 6): the fair no-hint baseline has its host memory on the prefill worker,
+  not half of it on each.
+
+### Trying it without a harness
+
+The benchmark's replay client can speak as a harness. It works out from the manifest what
+an exact harness would know and sends it: `bench/agentx/replay.py --harness-hints
+[--next-turn-header NAME] [--reuse-limit-header NAME]`. It counts what a later request
+reuses in whole KV blocks of the engine: `--hint-block-tokens N` is the workers'
+`BLOCK_SIZE` (default 256), and `run_arms.sh` passes it. `compare-policies.sh` switches the
+harness on for every policy of a run in which `POLICIES` names a harness preset (section
+6). Options make the client a harness that is silent, coarse or wrong, one policy at a time
+(`ARM_CLIENT_<preset>`):
+
+| Client option | What the client's harness does |
+| --- | --- |
+| `--hint-silent-sessions F` | Each session says nothing at all with the chance F. |
+| `--hint-silent-requests F` | Each request says nothing with the chance F. |
+| `--next-turn-class B` | The size is sent as a class: 0 below B tokens, a number above any threshold otherwise. |
+| `--next-turn-noise S` | The size is wrong by a random factor; S is the spread in doublings. |
+| `--hint-false-announce F` | Each stream end says `false` with the chance F: a next turn that never comes. |
+| `--hint-missing-end F` | Each request that would say `true` says nothing with the chance F. |
+| `--reuse-limit-scale X` | Every limit is the exact one times X. Below 1 the harness says too little. |
+| `--hint-seed N` | Seeds the draws of the options above. |
+
+A chance is drawn for each session or request by itself, so the number that is hit depends
+on the seed; the client's summary (`requests.summary.json`) has the counts.
+
+## 4. Settings
 
 A preset reads a few plain settings and turns them into launcher settings. A launcher setting
 that you give explicitly always wins over the preset, and the launcher says so in its log.
 
 | Setting | Read by | Meaning |
 | --- | --- | --- |
-| `POLICY` | launcher | The preset: `no-hints`, `no-hints-shortest-first-held`, `fetch` or `move-invalidate-early`. Without it the launcher behaves as before and reads only its own settings ([README.md](README.md), section 4). |
-| `MEM_PER_WORKER_GIB` | all | Host memory each worker may use for KV outside its GPU, in GiB. The first three presets make all of it the worker's host tier. Move + invalidate splits it into host tier and pool. |
+| `POLICY` | launcher | The preset: `no-hints`, `no-hints-shortest-first-held`, `fetch`, `move-invalidate-early`, or one of the harness presets `harness-announce`, `harness-announce-next-turn-copy` and `harness-announce-next-turn-move`. Without it the launcher behaves as before and reads only its own settings ([README.md](README.md), section 4). |
+| `MEM_PER_WORKER_GIB` | all | Host memory each worker may use for KV outside its GPU, in GiB. The first three presets make all of it the worker's host tier. Move + invalidate and the harness presets split it into host tier and pool. |
 | `LOCAL_PREFILL_TOKENS` | all | The threshold of section 1: about what a decode worker computes in half a second (prefill rate in tokens per second x 0.5). |
 | `QUEUE_ORDER` | all but `no-hints-shortest-first-held` | `arrival` (default): first come, first served; the launcher's `QUEUE_POLICY=fcfs`. `shortest-first`: fewest tokens to compute first; `QUEUE_POLICY=wspt`. |
 | `QUEUE_HOLD_FRAC` | all but `no-hints-shortest-first-held` | The hold fraction, default 60. The router gives a prefill worker new requests while the prompts in their prefill hop there are below this many times the engine's batched-token budget, and holds the rest. A lower value holds more: with 5, about one long prompt is inside the engine at a time. The order applies to held requests only. |
@@ -171,6 +359,12 @@ that you give explicitly always wins over the preset, and the launcher says so i
 | `KV_BYTES_PER_TOKEN` | `move-invalidate-early` | Bytes of KV one prompt token takes on a worker, for the pool's slot count. Ordinary attention: layers x 2 x KV heads x head size x 2 bytes (bfloat16); Llama 3.1 8B: 32 x 2 x 8 x 128 x 2 = 131072. Models that keep a compressed attention state take less (DeepSeek-V2-Lite: 31104). A worker's log states its host tier's size in blocks, which gives the bytes per block. |
 | `PREFILL_HOST_TIER_GIB`, `DECODE_HOST_TIER_GIB` | `move-invalidate-early` | The part of `MEM_PER_WORKER_GIB` that stays the worker's host tier. Default: room for one prompt of `MAX_MODEL_LEN` tokens, in whole GiB. |
 | `WAITING_TTL_MS` | `move-invalidate-early` | How long a waiting request's prefix is kept for it. Default 600000 in arrival order, 60000 with a shortest-first queue. |
+| `ANNOUNCE_TTL_MS` | the harness presets | How long an announced prompt is kept for the session's next turn, in milliseconds. Default 300000. It has to follow the real gap between a session's turns (section 3). |
+| `NEXT_TURN_HEADER` | the two next-turn presets | The header with the next turn's size. Default `x-claude-code-next-input-tokens`. |
+| `REUSE_LIMIT_HEADER` | the harness presets | Optional. The header with the reuse limit, such as `x-claude-code-reuse-prefix-tokens`. Unset: no limit is read. |
+
+The harness presets also read the settings of `move-invalidate-early`, with one difference:
+`WAITING_TTL_MS` defaults to 600000 in both queue orders.
 
 What each preset sets:
 
@@ -186,14 +380,23 @@ What each preset sets:
 | `DECODE_HOP_HINTS` | | | | 1 |
 | `BLOCK_SIZE` | 256 | 256 | 256 | 256 |
 
-## 4. Running one policy
+A harness preset sets what `move-invalidate-early` sets, and adds to `PEER_PARAMETERS` the
+plugin parameters of section 3.
 
-`dynamo-kvcr-hint-policies:v1`, the image named here and in section 5, is not published in a
-registry and this repository has no Dockerfile for it. It stands for the stack of section 8 on
+## 5. Running one policy
+
+`dynamo-kvcr-hint-policies:v1`, the image named here and in section 6, is not published in a
+registry and this repository has no Dockerfile for it. It stands for the stack of section 9 on
 `vllm/vllm-openai:v0.35.0`: this branch's Dynamo runtime and launcher, KVCR at pull request
-196 installed as the only KVCR, and vLLM at pull request 66154. Build an image of that stack
-and give it this name, or name yours in `IMAGE`. Without an image, install the stack and use
-the last paragraph of this section.
+196 installed as the only KVCR, and vLLM at pull request 66154, which for the comparison
+also has to register the metric that section 9 names. Build an image of that stack and give
+it this name, or name yours in `IMAGE`. Without an image, install the stack and use the last
+paragraph of this section. An image whose Dynamo is older than this branch does not have
+the plugin parameters of section 3: its router refuses a harness preset's policy file each
+time it tries to install the plugin, so the plugin is never installed, and in the benchmark
+such an arm is never ready. That holds for an image that was built under this name before
+this branch, for the four policies of section 2: build it again from this branch, or give
+the new image another name in `IMAGE`.
 
 The image's default command is the launcher, so a policy is one `docker run`. This starts move
 + invalidate for DeepSeek-V2-Lite with 40 GiB of host memory per worker:
@@ -222,26 +425,35 @@ curl -s http://127.0.0.1:8000/v1/models
   docker commands (`sudo docker`, `--runtime=nvidia`) work as usual. A name that is not a
   preset stops the launcher with the list of presets, and so does a `POLICY` that is set but
   empty.
+- A harness preset takes the same settings as move + invalidate, as in the command above
+  with `POLICY=harness-announce-next-turn-move`, and optionally `ANNOUNCE_TTL_MS`,
+  `NEXT_TURN_HEADER` and `REUSE_LIMIT_HEADER` (section 4).
 - `docker logs hints` begins with what the preset resolved to, one launcher setting per
   line. Three lines follow: the KVCR and the vLLM that the workers import, each with its
-  commit where the installation records one, and the KV transport (section 7). That is the
-  place to check what is running.
+  commit where the installation records one, and the KV transport (section 8). That is the
+  place to check what is running. For a harness preset the resolution ends with the request
+  headers its plugin listens to.
 - The endpoint is OpenAI compatible and the model's name is `/model`. Send every request of
-  a session with the same `x-dynamo-session-id` header.
+  a session with the same `x-dynamo-session-id` header. With a harness preset the client, or
+  the harness in front of it, also sends the headers of section 3; a request without them is
+  served as by move + invalidate.
 - `PREFILL_GPU_KV_BYTES` is not part of a policy. It caps the prefill worker's GPU KV cache,
   which is how the comparison makes that cache smaller than the sessions' KV.
+- KVCR's counters are off in this command (`KVCR_TELEMETRY`, 0 by default): a policy needs
+  none. The comparison of section 6 turns them on, and section 9 says what they need of
+  vLLM.
 
 Outside a container, with this branch's Dynamo and the rest of the stack installed, the same
 settings go in front of `serve.sh`: `POLICY=fetch MEM_PER_WORKER_GIB=40 ... bash serve.sh`.
 
-## 5. Comparing the four
+## 6. Comparing the policies
 
 `bench/compare-policies.sh` runs the four policies on the same requests with the same host
 memory on every worker, each in a container of its own, and prints one table:
 
 ```bash
 cd bench
-bash compare-policies.sh configs/policies-deepseek-v2-lite.env /models/deepseek-v2-lite-chat /data/results/dsv2
+bash compare-policies.sh configs/policies-deepseek-v2-lite.env /models/deepseek-v2-lite-chat results/dsv2
 ```
 
 The three arguments are a settings file, the model as a directory of real files, and a
@@ -272,11 +484,32 @@ What the script does:
   client slots) and sends a session's next turn when the previous one has finished. The
   sessions were picked for turns that add much to a long cached prefix, which is where these
   policies differ; it is not a neutral sample. `WORKLOAD=<file>` replays another manifest.
+- **Policies.** `POLICIES` names the presets to run; the default is the four of section 2.
+  To compare harness policies, name them, with the policies to read them against:
+  `POLICIES="no-hints move-invalidate-early harness-announce-next-turn-copy
+  harness-announce-next-turn-move" bash compare-policies.sh ...`.
+- **Harness hints.** When `POLICIES` names a harness preset, the replay client of every
+  policy of the run speaks as an exact agent harness (section 3) and sends the headers the
+  presets listen to. All policies then get the same requests, and a policy whose plugin does
+  not listen ignores the headers. `REUSE_LIMIT_HEADER=x-claude-code-reuse-prefix-tokens`
+  turns the reuse limit on in every harness preset of the run, and `ANNOUNCE_TTL_MS` sets how
+  long their announcements live. `ARM_CLIENT_<preset>`, exported, with the preset's name
+  written with `_` for `-`, gives one policy's client the options that make its harness
+  imperfect: `export ARM_CLIENT_harness_announce_next_turn_copy="--hint-silent-sessions 0.5
+  --hint-seed 1"`. The script prints what the clients send, and `DRY_RUN=1` prints each
+  client's options. An option that `run_arms.sh` would refuse is refused here first, in a
+  dry run too.
 - **Memory.** Every policy gets `MEM_PER_WORKER_GIB` on each worker and divides it as its
   preset says. `MEM_PER_WORKER_GIB=32 bash compare-policies.sh ...` overrides the file.
-  Side by side, the four policies take eight times that much host memory.
-- **Queue.** `no-hints-shortest-first-held` has its own queue. The other three get
-  `QUEUE_ORDER` and `QUEUE_HOLD_FRAC` (default: arrival order, 60).
+  Side by side, the four policies take eight times that much host memory. The script cannot
+  place a no-hint policy's memory on the prefill worker (section 3, "Limits"); for that
+  baseline start `run_arms.sh` yourself.
+- **Queue.** `no-hints-shortest-first-held` has its own queue. The other policies get
+  `QUEUE_ORDER` and `QUEUE_HOLD_FRAC` (default: arrival order, 60). With
+  `QUEUE_ORDER=shortest-first` a waiting request's prefix is kept for 60000 ms by
+  `move-invalidate-early` and for 600000 ms by the harness presets (section 4). To compare
+  them in that order give `WAITING_TTL_MS=600000`, so that they differ only in what they do
+  with the harness's words.
 - **GPUs.** A policy needs 2 x `TP_SIZE` GPUs. By default the script takes every GPU on
   which no process holds memory, runs as many policies side by side as fit and the rest
   after them. `GPUS=0,1,2,3` names the GPUs; `SEQUENTIAL=1` runs one policy at a time.
@@ -293,26 +526,26 @@ What the script does:
   `local.env` is used by every script in `bench/`, so leave it out unless all of them should
   run that image.
 - **KV transport.** The script prints `UCX_TLS` and `UCX_NET_DEVICES` with every run and in
-  the table's heading (section 7).
+  the table's heading (section 8).
 
 Results: `OUT_DIR/run1/<preset>/` and `OUT_DIR/run2/<preset>/` hold each policy's logs,
 requests and counters. Beside them, `<preset>-launch.json` is what the policy was started
 with, every launcher setting included, and `<preset>-serve.log` is the launcher's output. It
-begins with the three lines about the KVCR, the vLLM and the KV transport (section 4) and
+begins with the three lines about the KVCR, the vLLM and the KV transport (section 5) and
 does not hold the preset's resolution, because here the script resolved the preset.
 `OUT_DIR/table.md` is the table; its heading names the settings file, the model, the
 workload, the client slots, the memory, the image and the KV transport. With fewer GPUs than
 policies a run is split (`run1-1`, `run1-2`). A comparison counts only if the script exits 0
 and no request failed. Nothing else should use the machine meanwhile.
 
-## 6. Reading the table
+## 7. Reading the table
 
 One row per policy and run.
 
 | Column | Meaning |
 | --- | --- |
 | Policy, Run | The preset's name in words, and the run number. |
-| Queue, Host memory per worker | What the row ran with: queue order and hold fraction (section 3; a lower fraction holds more in the router), host tier and pool on each worker. |
+| Queue, Host memory per worker | What the row ran with: queue order and hold fraction (section 4; a lower fraction holds more in the router), host tier and pool on each worker. |
 | Output tok/s | Output tokens of completed requests over the wall time. Higher is better. With outputs capped at 16 tokens it measures how fast prompts get through prefill. |
 | Wall s | From the first request sent to the last one finished. |
 | TTFT p50 s, TTFT p99 s | Time from sending a request to its first token, at the median and for the slowest one in a hundred. Compare both: a queue order can improve the median and worsen the tail. |
@@ -321,6 +554,7 @@ One row per policy and run.
 | kv.fetch hints: sent; served | Hints the router attached, and how many of them were sent as insurance only (naming a copy the worker needs only if it drops its own). Served: hints whose request went on to copy blocks, and the blocks copied. |
 | kv.move actions: sent; served | Moves the router sent and the blocks they named. Served: blocks that arrived in the destination pool. |
 | kv.invalidate actions: sent; served | Invalidations sent and the blocks they named. Served: blocks the router saw dropped, from the workers' KV events (the messages a worker publishes when it stores or drops a block). `n/a` there is not a failure: the plugin counts confirmed moves and invalidations together, so the invalidations' share is printed only when everything it sent was confirmed. |
+| Harness hints: said; what the plugin did | Only in a run whose clients spoke as a harness. Said: how many requests said `false` and `true`, and how many sizes and limits were sent. What the plugin did, from its own counters: prompts announced and sessions ended, where the harness said the next turn would be prefilled, the blocks sent ahead for announced prompts and how many of them as moves, the blocks dropped for ended sessions, the blocks marked not to be stored, and the limits that cut a prompt. `the policy does not listen` marks a policy whose plugin has no parameter for them. |
 
 What to check:
 
@@ -330,10 +564,15 @@ What to check:
   invalidations sent. Its fetch hints are mostly insurance and rarely used. **Moves sent but
   no blocks arrived**
   means the workers' KVCR is not the one of pull request 196 or the transport does not
-  complete (section 7). For the first, read the `KVCR:` line at the top of
+  complete (section 8). For the first, read the `KVCR:` line at the top of
   `<preset>-serve.log`: it must end in `takes kv.move and kv.invalidate on its control
   endpoint: yes`. The loader's `WARNING` about the KVCR appears only when the launcher itself
-  loads the preset (`POLICY=`, section 4), not in a comparison.
+  loads the preset (`POLICY=`, section 5), not in a comparison.
+- A harness policy: prompts announced and sessions ended are close to what the client said,
+  the next-turn presets show both aims, and the aimed move shows blocks sent as moves and
+  blocks marked. **Requests said `false` and no prompt was announced** means the headers did
+  not reach the plugin or its parameters do not listen. Its copies of announced prompts are
+  `kv.prefetch` actions, which a note under the table counts.
 - The lines under the table name anything unusual: blocks that expired unconfirmed, blocks a
   worker was asked for and no longer held, missing counters.
 - The two runs of a policy show the run-to-run spread. Two policies closer than that are
@@ -344,7 +583,7 @@ What to check:
 after each run, above the table. It is detail for development: its `problems:` line lists
 counters that are not zero and is not a verdict. The table and the checks above are.
 
-## 7. KV transport
+## 8. KV transport
 
 Workers copy KV to each other with NIXL over UCX, and `UCX_TLS` lists the transports UCX may
 use. The image's default is `tcp,sm,self,cuda_copy,cuda_ipc`: no RDMA. Between two workers on
@@ -382,32 +621,34 @@ The workers of all policies that run side by side then share those adapters. Tha
 arrangement has not been tried; `SEQUENTIAL=1` gives the adapters to one policy at a time.
 The script prints a `WARNING` when RDMA transports are in the list and no adapter is named.
 
-For one policy add the same arguments to the `docker run` of section 4. Compare a policy with
+For one policy add the same arguments to the `docker run` of section 5. Compare a policy with
 and without RDMA before relying on it: a faster copy does not by itself make a run faster.
 For the run without RDMA give the plain arguments in front of the command
 (`DOCKER_GPU_ARGS="--gpus all" bash compare-policies.sh ...`), which wins over a line of that
 form, or take the line out of `local.env`. Then check that the `KV transport:` lines of the
 two runs differ.
 
-## 8. Versions
+## 9. Versions
 
 | Component | Version |
 | --- | --- |
-| Dynamo | upstream `679f73f` plus the commits of this branch (router plugin `kvcr-peer-fetch`, router changes for it, worker handler, launcher). |
-| KVCR | pull request [ai-dynamo/kvcr#196](https://github.com/ai-dynamo/kvcr/pull/196) at `3aefcfc6e72a07b7cc0b144ddb7bfdd6feecc0a6`, four commits on KVCR main `8839674` (0.3.0). It is the one KVCR in the image and every policy runs it. Move + invalidate needs it. The no-hint and fetch policies do not: main serves `kv.fetch`, and they were developed on main. |
+| Dynamo | upstream `679f73f` plus the commits of this branch (router plugin `kvcr-peer-fetch` with its harness parameters, router changes for it, worker handler, launcher). |
+| KVCR | pull request [ai-dynamo/kvcr#196](https://github.com/ai-dynamo/kvcr/pull/196), developed at `3aefcfc6e72a07b7cc0b144ddb7bfdd6feecc0a6`, four commits on KVCR main `8839674` (0.3.0). Move + invalidate and the harness policies need it, together with the change that delivers inventory events on the framework's thread, which is being added to the pull request (section 2). The no-hint and fetch policies do not: main serves `kv.fetch`, and they were developed on main. |
 | vLLM | pull request [vllm-project/vllm#66154](https://github.com/vllm-project/vllm/pull/66154) at `f8f0dd1251` (bounded store admission), on vLLM main `631cab71e6`. Move + invalidate needs it; the other policies need no vLLM feature beyond the KVCR tier. No policy needs anything else of vLLM. The comparison has one need of its own, which is not a policy's: the table's served columns come from KVCR's counters (`KVCR_TELEMETRY=1`, which `run_arms.sh` sets for every arm), and with the counters on the workers' vLLM has to register the `kvcr_unserved_blocks` metric in its KVCR adapter. vLLM 0.35.0 registers it; the pull request's tree at `f8f0dd1251` does not. The need comes with the counters, which are off unless asked for (`KVCR_TELEMETRY`, [README.md](README.md), section 1). |
 | NIXL | 1.5.2, as in the `vllm/vllm-openai:v0.35.0` image the stack is built on. |
 
-## 9. Files
+## 10. Files
 
 | Path | Content |
 | --- | --- |
-| `policies/*.env` | The four presets. Each begins with what the router sends, what the policy needs and its knobs. |
+| `policies/*.env` | The presets. Each begins with what the router sends, what the policy needs and its knobs. |
 | `policies/load.sh` | Loads a preset; describes the plain settings. |
+| `policies/harness.sh` | What the three harness presets share; describes their settings. |
 | `serve.sh`, `configure.py` | The launcher. `POLICY` is read at the top of `serve.sh`. |
 | `stack_info.py` | The three lines the launcher prints at start: KVCR, vLLM and the KV transport. `python3 stack_info.py` prints them without starting anything. |
 | `bench/compare-policies.sh` | The comparison. Its header lists every variable. |
 | `bench/policy_table.py` | The table, from the results directories. |
+| `bench/agentx/replay.py` | The replay client. Its `--harness-hints` and the options beside it make it speak as an agent harness. |
 | `bench/configs/policies-*.env` | Settings files for the comparison. |
 | `bench/manifests/bigturn32-out16.json` | The requests. |
 | `bench/transport-probe/` | The KV transport probe. |
