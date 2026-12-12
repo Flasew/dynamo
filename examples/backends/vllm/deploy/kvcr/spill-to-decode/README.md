@@ -203,7 +203,6 @@ RUN_DIR="$PWD/run-spill" SPILL_POLICY=spill bash "$example/serve.sh"    # or rea
 | `SPILL_PARAMETERS` | unset | JSON merged into the plugin's parameters. |
 | `LOCAL_PREFILL_TOKENS` | unset | Section 6. Prefill a request on its decode worker when that worker would compute fewer tokens than this. |
 | `LOCAL_PREFILL_EXTRA` | unset | More fields for the router's conditional-disaggregation settings, as `"key":value` pairs without spaces. |
-| `KVCR_POOL_PREFAULT` | 0 | 1 faults the KVCR pools in at start. Needs the adapter patch in `patches/`. |
 | `EXTRA_VLLM_ARGS` | unset | Extra `dynamo.vllm` arguments for both workers, such as `--trust-remote-code`. |
 
 The frontend logs one `kvcr-decode-spill hints` line per booking that carries an action and one
@@ -271,12 +270,6 @@ qualifies too. Everything else is existing router behaviour, set by `serve.sh` t
 
 **What it no longer uses.** `kv.move`, the watermarks and the prefill KVCR pool. Read-back
 remains only as a fallback for the turns over the threshold.
-
-**Pool pre-fault.** The vLLM KVCR adapter maps a pool without touching it, so the first write to
-each page faults and zero-fills it and runs at about a quarter of the later rate. A decode worker
-does those writes on the one thread that also serves read-backs. `patches/vllm-kvcr-pool-prefault.patch`
-adds `KVCR_POOL_PREFAULT=1`. It matters wherever a KVCR pool is written, which is the first
-policy and `readback`.
 
 Known limits:
 

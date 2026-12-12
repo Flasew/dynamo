@@ -122,13 +122,19 @@ prefix that has waited longest. Together the two pools behave as one store of bo
 memory.
 
 - Depends on:
-  - KVCR at pull request 196 on both workers. Moves and invalidations are sent straight to
-    KVCR's control endpoint, with no request to carry them, and only that KVCR runs them.
-    Another KVCR drops them without a sign; the launcher warns when it sees one.
-  - vLLM with bounded store admission (pull request 66154) on both workers, so that reads
-    from a pool are not starved by writes into the small host tier.
-  - vLLM's KVCR adapter with the two patches in [patches/](patches/) (pool pre-fault,
-    inventory lock).
+  - KVCR at pull request 196
+    ([ai-dynamo/kvcr#196](https://github.com/ai-dynamo/kvcr/pull/196)) on both workers. Moves
+    and invalidations are sent straight to KVCR's control endpoint, with no request to carry
+    them, and only that KVCR runs them. Another KVCR drops them without a sign; the launcher
+    warns when it sees one.
+  - For a framework whose inventory callback is not thread-safe, which vLLM's KVCR adapter
+    is: the KVCR-side change that delivers inventory events on the framework's thread. It is
+    being added to that pull request. KVCR runs a move or an invalidation on its own thread
+    and reports what its pool stored and dropped from there.
+  - vLLM at pull request 66154
+    ([vllm-project/vllm#66154](https://github.com/vllm-project/vllm/pull/66154), bounded store
+    admission) on both workers, so that reads from a pool are not starved by writes into the
+    small host tier. Nothing else is needed on the vLLM side.
   - A host tier on each worker that holds one longest prompt and more than 128 blocks; the
     pool gets the rest of the worker's memory.
 - Expected to help most where the baseline does worst: arrival order, the prefill worker as
@@ -177,18 +183,17 @@ What each preset sets:
 | `QUEUE_POLICY`, `PREFILL_QUEUE_FRAC` | from the queue settings | `wspt`, 5 | from the queue settings | from the queue settings |
 | `PEER_PARAMETERS` | | | `{"insure":true}` | insurance, early moves sent straight to KVCR, invalidation; see the preset |
 | `PREFILL_TIERING_EXTRA`, `DECODE_TIERING_EXTRA` | | | | vLLM's bounded store admission |
-| `KVCR_POOL_PREFAULT`, `DECODE_HOP_HINTS` | | | | 1, 1 |
+| `DECODE_HOP_HINTS` | | | | 1 |
 | `BLOCK_SIZE` | 256 | 256 | 256 | 256 |
 
 ## 4. Running one policy
 
 `dynamo-kvcr-hint-policies:v1`, the image named here and in section 5, is not published in a
-registry and this repository has no Dockerfile for it. It is the stack of section 8 on
+registry and this repository has no Dockerfile for it. It stands for the stack of section 8 on
 `vllm/vllm-openai:v0.35.0`: this branch's Dynamo runtime and launcher, KVCR at pull request
-196 installed as the only KVCR, and vLLM at pull request 66154 with the two adapter patches
-in [patches/](patches/). The image and its build recipe are handed out as a package, together
-with this benchmark. Without the image, install that stack and use the last paragraph of this
-section.
+196 installed as the only KVCR, and vLLM at pull request 66154. Build an image of that stack
+and give it this name, or name yours in `IMAGE`. Without an image, install the stack and use
+the last paragraph of this section.
 
 The image's default command is the launcher, so a policy is one `docker run`. This starts move
 + invalidate for DeepSeek-V2-Lite with 40 GiB of host memory per worker:
@@ -201,7 +206,7 @@ docker run --rm -d --name hints --network host --gpus all \
   -e PREFILL_HOST_TIER_GIB=4 -e DECODE_HOST_TIER_GIB=3 \
   -e GPU_IDS=0,1 -e TP_SIZE=1 -e MODEL=/model -e MAX_MODEL_LEN=131072 \
   -e PREFILL_GPU_KV_BYTES=8589934592 -e EXTRA_VLLM_ARGS=--trust-remote-code \
-  -e KVCR_TELEMETRY=1 -e DYN_HTTP_PORT=8000 -e RUN_DIR=/results/hints \
+  -e DYN_HTTP_PORT=8000 -e RUN_DIR=/results/hints \
   -v /models/deepseek-v2-lite-chat:/model:ro -v "$PWD/results:/results" \
   dynamo-kvcr-hint-policies:v1
 # Ready when this lists "/model". Logs and configuration are in results/hints/.
@@ -211,8 +216,8 @@ curl -s http://127.0.0.1:8000/v1/models
 - `GPU_IDS` lists the prefill worker's `TP_SIZE` GPUs, then the decode worker's. `RUN_DIR`
   must not exist yet.
 - `--shm-size` must be at least the two host tiers plus 16 GiB; twice `MEM_PER_WORKER_GIB`
-  plus 16 is always enough. The pools are not in `/dev/shm`, but they are host memory: with
-  `KVCR_POOL_PREFAULT=1` a worker takes its pool at start.
+  plus 16 is always enough. The pools are not in `/dev/shm`, but they are host memory: a
+  pool's pages are taken as blocks are first written into them.
 - For another policy change `POLICY` and leave out the settings it does not read. Other
   docker commands (`sudo docker`, `--runtime=nvidia`) work as usual. A name that is not a
   preset stops the launcher with the list of presets, and so does a `POLICY` that is set but
@@ -390,11 +395,8 @@ two runs differ.
 | --- | --- |
 | Dynamo | upstream `679f73f` plus the commits of this branch (router plugin `kvcr-peer-fetch`, router changes for it, worker handler, launcher). |
 | KVCR | pull request [ai-dynamo/kvcr#196](https://github.com/ai-dynamo/kvcr/pull/196) at `3aefcfc6e72a07b7cc0b144ddb7bfdd6feecc0a6`, four commits on KVCR main `8839674` (0.3.0). It is the one KVCR in the image and every policy runs it. Move + invalidate needs it. The no-hint and fetch policies do not: main serves `kv.fetch`, and they were developed on main. |
-| vLLM | pull request [vllm-project/vllm#66154](https://github.com/vllm-project/vllm/pull/66154) at `f8f0dd1251` (bounded store admission), on vLLM main `631cab71e6`. On its KVCR adapter: the `kvcr_unserved_blocks` metric registration of vLLM pull request 69317, and the two patches in `patches/`. |
+| vLLM | pull request [vllm-project/vllm#66154](https://github.com/vllm-project/vllm/pull/66154) at `f8f0dd1251` (bounded store admission), on vLLM main `631cab71e6`. Move + invalidate needs it; the other policies need no vLLM feature beyond the KVCR tier. No policy needs anything else of vLLM. The comparison has one need of its own, which is not a policy's: the table's served columns come from KVCR's counters (`KVCR_TELEMETRY=1`, which `run_arms.sh` sets for every arm), and with the counters on the workers' vLLM has to register the `kvcr_unserved_blocks` metric in its KVCR adapter. vLLM 0.35.0 registers it; the pull request's tree at `f8f0dd1251` does not. The need comes with the counters, which are off unless asked for (`KVCR_TELEMETRY`, [README.md](README.md), section 1). |
 | NIXL | 1.5.2, as in the `vllm/vllm-openai:v0.35.0` image the stack is built on. |
-
-The launcher's `patches/` directory also holds a KVCR patch for a copy thread switch
-(`KVCR_NIXL_THREADS`). No preset uses it.
 
 ## 9. Files
 

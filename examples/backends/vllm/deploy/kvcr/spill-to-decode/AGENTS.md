@@ -131,7 +131,8 @@ bash bench/compare.sh bench/configs/glm-4-32b.env /models/glm-4-32b-0414 results
 Most of a run's time is model loading and the slowest arm's replay.
 
 What a settings file sets, for reference (values are in the files; each also reads
-`configs/common.env`, which turns pool pre-fault on and sets policy 1's plugin parameters):
+`configs/common.env`, which sets the block size, the client slots and policy 1's plugin
+parameters):
 
 | Variable | Meaning |
 | --- | --- |
@@ -216,7 +217,7 @@ Nothing in `bench/` is built into the image, so any of it can be swapped.
 docker run --rm -d --name arm --network host --gpus all --shm-size=80g --ulimit memlock=-1 \
   -e GPU_IDS=0,1,2,3 -e TP_SIZE=2 -e MODEL=/model -e MAX_MODEL_LEN=32768 -e BLOCK_SIZE=256 \
   -e DYN_HTTP_PORT=8000 -e RUN_DIR=/results/arm \
-  -e SPILL_POLICY=readback -e LOCAL_PREFILL_TOKENS=2052 -e KVCR_POOL_PREFAULT=1 \
+  -e SPILL_POLICY=readback -e LOCAL_PREFILL_TOKENS=2052 \
   -e PREFILL_SLOTS=512 -e DECODE_SLOTS=8192 \
   -e PREFILL_HOST_BYTES=17179869184 -e DECODE_HOST_BYTES=51539607552 \
   -e PREFILL_GPU_KV_BYTES=4294967296 -e PREFILL_QUEUE_FRAC=30 \
@@ -274,7 +275,6 @@ To stop a run, interrupt the script; it stops its containers. If it was killed, 
 | `bench/` | `compare.sh`, `run_arms.sh`, `configs/`, `manifests/`, the replay harness in `agentx/`, `table.py` and `summarize_v2.py`. Not in the image. |
 | [README.md](README.md) | How the policies work: running KVCR on decode, what changed in Dynamo, how a hint is built and sent, both policies, every launcher variable. |
 | `serve.sh`, `configure.py`, `stack_info.py` | The launcher the image runs, and the lines it prints at start about the KVCR, the vLLM and the KV transport it runs. |
-| `patches/` | Patches the images apply: to vLLM's KVCR adapter (pool pre-fault, inventory lock) and to KVCR (a copy thread switch). They are made for vLLM at pull request 66154, the stack of [POLICIES.md](POLICIES.md); the image of section 3 carries the pre-fault patch in its earlier form for vLLM 0.34.0. |
 
 The code is this branch: upstream Dynamo `679f73f` plus the commits on top. Branch
 `kvcr-decode-poc-claude-policy1` stops after policy 1. KVCR is `8839674`, unchanged.
