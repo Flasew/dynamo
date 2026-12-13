@@ -253,6 +253,50 @@
 //! It is off unless asked for, and without it the plugin decides as it did before: the prefix
 //! is kept until `waiting_ttl_ms` is over.
 //!
+//! Two parameters more ask a prefill worker's own host tier, and no KVCR pool, to hold what a
+//! harness announced. Both are off unless asked for, and with `host_lease` off the plugin
+//! decides as it did before them and sends nothing new.
+//!
+//! - `host_lease`: a request that carries `x-dynamo-session-final: false` and is booked on a
+//!   prefill worker also carries `cpu.retain`, which is an action of vLLM's host tier and
+//!   not of KVCR. When the request ends, the tier puts the blocks of the request's prompt
+//!   that it holds under a lease named after the session, and from then on it evicts a
+//!   leased block only when the others do not give the room. The lease names no block: the
+//!   tier takes what the request loaded from it and stored in it. Every such request of the
+//!   session asks again under the same name, which keeps what the lease holds, adds what
+//!   the request saw and starts its time anew.
+//!
+//!   The lease is given up with `cpu.release` at the decode booking of a request that says
+//!   `true`, and at the decode booking of a request of the session that starts with the
+//!   leased prompt and says nothing: the turn that was announced has come and announces no
+//!   other. The host tier takes these actions from a request only, so the release rides on
+//!   the next request booked on that prefill worker, whatever its session, and at most
+//!   eight ride on one booking. It never rides on a request of the session itself: the tier
+//!   applies a release when the request enters its engine, which can be long before the
+//!   request's lookup, and the prompt would be the first to go while its own turn waits. A
+//!   request of the session that is booked on that prefill worker before the release was
+//!   sent takes it back, and so does one that says `false` anywhere.
+//!
+//!   A turn that the router prefills on its decode worker asks for nothing and renews
+//!   nothing: only a request that runs on the prefill worker can. If it says `true`, or
+//!   starts with the leased prompt and says nothing, the lease is released as after a hop.
+//!   If it says `false` the lease stays as it is, for the turn after it.
+//! - `host_lease_ttl_ms`: for how long the tier keeps a lease after the request that last
+//!   asked for it has ended. Unset, it is five minutes; the tier takes at most an hour. It
+//!   covers a session that is never heard of again and a release whose carrier never
+//!   reached the engine. It has to be longer than the real gap between a session's turns.
+//!
+//! The plugin keeps the leases it has asked for, by session and prefill worker, with the
+//! prompt of the request that asked. They are read from the bookings alone, not from the
+//! workers' events: a lease is asked for before any block of the turn is reported. A lease
+//! is forgotten when its release is sent or its time is over. The time is counted from the
+//! decode booking of the request that asked, which stands in for the request's end.
+//!
+//! It needs a prefill worker that writes what it computes into its own host tier
+//! (`PREFILL_SELF_OFFLOAD=1`) and a vLLM whose host tier takes `cpu.retain` and
+//! `cpu.release`. It needs no pool, and no other parameter. KVCR sees the same hint, refuses
+//! the two actions it does not know and still runs a `kv.fetch` beside them.
+//!
 //! The plugin follows every worker's vLLM KV-event stream, because the router's index keeps
 //! no engine hashes and drops KVCR-owned blocks. Events are also its only evidence that a move
 //! or a prefetch finished.
@@ -261,7 +305,9 @@
 //! tier, the peer and what it holds, what the fetch names and adds, or why there is no fetch.
 //! The `inventory` line every 30 s ends with the direct sends taken and refused and with how
 //! long moves, prefetches and invalidations took from being named to being confirmed. With
-//! `landing_timeout_ms` it goes on with what became of the moved blocks after that.
+//! `landing_timeout_ms` it goes on with what became of the moved blocks after that. With
+//! `host_lease` a `lease` line says each lease that is asked for, a `lease-release` line each
+//! release that is sent, and a `leases` line every 30 s what became of them all.
 //!
 //! Scope of this proof of concept: one model per frontend, DP rank 0, plain-text prompts.
 
@@ -338,6 +384,23 @@ const SESSION_HEADERS: [&str; 4] = [
 /// With `reuse_limit_header`: the sessions remembered whose limit is read no more, because
 /// a request ran past a limit their harness had said. Beyond it the oldest is believed again.
 const MAX_DISTRUSTED: usize = 1024;
+/// With `host_lease`: how long a prefill worker's host tier keeps a lease after the request
+/// that last asked for it has ended, unless `host_lease_ttl_ms` says another time.
+const LEASE_TTL: Duration = Duration::from_secs(300);
+/// With `host_lease`: the longest time vLLM's host tier keeps a lease, in milliseconds. It
+/// cuts a longer one down to this, and the plugin's books would then be wrong.
+const MAX_LEASE_TTL_MS: u64 = 3_600_000;
+/// With `host_lease`: the characters vLLM's host tier takes in a lease's name. It skips an
+/// action with a longer one.
+const MAX_LEASE_ID: usize = 256;
+/// With `host_lease`: the leases remembered. Beyond it the one nearest its end is forgotten
+/// unreleased, and the host tier ends it when its time is over.
+const MAX_LEASES: usize = 4096;
+/// With `host_lease`: the releases one booking carries.
+const MAX_RELEASES_PER_BOOKING: usize = 8;
+/// The actions the router takes in one hint. It refuses all the actions of a booking that
+/// offers more, so a lease action is added only where it fits.
+const MAX_HINT_ACTIONS: usize = 32;
 /// Who the bookings that covered a block were for: nobody yet, a request without an agent
 /// session, or a session, as a number above these two.
 const NOBODY: u64 = 0;
@@ -551,6 +614,23 @@ struct Config {
     /// `prefetch` sent for, until `waiting_ttl_ms` is over.
     #[serde(default)]
     forget_local_turns: bool,
+    /// A request whose harness says that its session continues
+    /// (`x-dynamo-session-final: false`) and that is booked on a prefill worker carries
+    /// `cpu.retain`: the worker's own host tier then holds the blocks of the request's
+    /// prompt under a lease named after the session, and evicts them only when nothing
+    /// else gives the room. The lease is released (`cpu.release`, on the next request
+    /// booked on that worker) once a request says that the session is over, or once a
+    /// request of the session that starts with the leased prompt has been booked on its
+    /// decode worker and announces no other turn. For a prefill worker that keeps what it
+    /// computes in its host tier, and a vLLM whose host tier takes the two actions.
+    #[serde(default)]
+    host_lease: bool,
+    /// With `host_lease`: for how many milliseconds the host tier keeps a lease after the
+    /// request that last asked for it has ended. Unset is five minutes, and the tier takes
+    /// no more than an hour. It covers a session that is never heard of again, so it has to
+    /// be longer than the gap between a session's turns and not much longer.
+    #[serde(default)]
+    host_lease_ttl_ms: Option<u64>,
 }
 
 fn default_drop_grace_ms() -> u64 {
@@ -850,6 +930,33 @@ impl Config {
         if self.forget_local_turns && self.local_prefill_tokens.is_none() {
             return Err("forget_local_turns needs local_prefill_tokens".into());
         }
+        // The time is read only where a lease is asked for, so without the switch it would
+        // be ignored in silence. No time at all is no lease, and the host tier cuts a time
+        // above its own limit down, which the plugin's books would not know.
+        if let Some(ttl) = self.host_lease_ttl_ms {
+            if !self.host_lease {
+                return Err("host_lease_ttl_ms needs host_lease".into());
+            }
+            if ttl == 0 {
+                return Err("host_lease_ttl_ms must be positive".into());
+            }
+            if ttl > MAX_LEASE_TTL_MS {
+                return Err(format!(
+                    "host_lease_ttl_ms must be at most {MAX_LEASE_TTL_MS}: the host tier keeps no \
+                     lease longer"
+                ));
+            }
+        }
+        // The router drops all the actions of a booking that offers more than a hint takes.
+        // A prefill booking's fetch and its `cpu.retain` are two of them, beside the moves
+        // and prefetches it carries without `direct`. Releases ride only where there is
+        // room left.
+        if self.host_lease && !self.direct && self.max_actions_per_booking > MAX_HINT_ACTIONS - 2 {
+            return Err(format!(
+                "host_lease needs max_actions_per_booking of at most {} without direct",
+                MAX_HINT_ACTIONS - 2
+            ));
+        }
         if self.direct {
             if self.direct_tick_ms == 0 {
                 return Err("direct_tick_ms must be positive".into());
@@ -877,6 +984,13 @@ impl Config {
             .landing_timeout_ms
             .map_or(LANDING_TIMEOUT, Duration::from_millis);
         landing.min(Duration::from_millis(self.transfer_timeout_ms))
+    }
+
+    /// With `host_lease`: how long a host tier keeps a lease after the request that last
+    /// asked for it has ended: `host_lease_ttl_ms`, or five minutes.
+    fn lease_ttl(&self) -> Duration {
+        self.host_lease_ttl_ms
+            .map_or(LEASE_TTL, Duration::from_millis)
     }
 }
 
@@ -1304,6 +1418,75 @@ struct Said {
     limited: Option<(usize, usize, usize)>,
 }
 
+/// With `host_lease`: a lease that a prefill worker's host tier was asked for, from the
+/// booking that asked until its release is sent or its time is over.
+struct Lease {
+    session: String,
+    /// The prefill worker whose host tier holds it.
+    worker: usize,
+    /// The token-block hashes of the request that asked for it, as far as
+    /// `max_prefix_blocks` reaches: the request's own blocks, which no worker's event has to
+    /// report first. A later prompt of the session is compared with them. Of two requests
+    /// that asked, the longer prompt stays when it starts with the other.
+    prompt: Vec<u64>,
+    /// Until when the host tier keeps it, as far as the plugin can tell: the lease's time
+    /// after the last booking that asked for it, and after the decode booking of that
+    /// request, which is when the tier grants it.
+    until: Instant,
+    /// The request that asked for it last, while it is in its prefill hop. The host tier
+    /// grants at that request's end, and a release that came before would cancel it.
+    asking: Option<String>,
+    /// Since when its release is due, and why. It rides on the next request booked on
+    /// `worker`.
+    due: Option<(Instant, Due)>,
+}
+
+/// With `host_lease`: why a lease is released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Due {
+    /// A request said that the session is over.
+    Ended,
+    /// A request of the session that starts with the leased prompt was booked on its decode
+    /// worker and announced no other turn.
+    Served,
+}
+
+impl Due {
+    fn name(self) -> &'static str {
+        match self {
+            Due::Ended => "ended",
+            Due::Served => "served",
+        }
+    }
+}
+
+/// With `host_lease`: what became of the leases, for the `leases` line.
+#[derive(Default)]
+struct Leased {
+    /// Bookings that carried `cpu.retain`, and how many of them asked again for a lease
+    /// the plugin remembered.
+    asked: u64,
+    renewed: u64,
+    /// Leases whose `cpu.release` a booking carried.
+    released: u64,
+    /// Releases that were due and were taken back, because the session sent again.
+    kept: u64,
+    /// Leases forgotten because their time was over, and because more than `MAX_LEASES`
+    /// were remembered.
+    lapsed: u64,
+    forgotten: u64,
+}
+
+/// With `host_lease`: what a booking carries for the leases: whether its own request asks
+/// its worker's host tier for its session's lease, and if so whether the plugin remembered
+/// that lease already; and the sessions whose leases it releases there, each with the
+/// reason and with how many milliseconds the release was due.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Carried {
+    asked: Option<bool>,
+    released: Vec<(String, Due, u64)>,
+}
+
 /// Actions for blocks other than the carrying request's: what to send, the pool the blocks go
 /// to, and the blocks.
 type Transfers = Vec<(Kind, usize, Vec<u64>)>;
@@ -1354,6 +1537,10 @@ struct State {
     /// in which they were found out.
     distrusted: HashSet<String>,
     distrust_order: VecDeque<String>,
+    /// With `host_lease`: the leases the prefill workers' host tiers were asked for and
+    /// still hold, as far as the plugin can tell, and what became of all of them.
+    leases: Vec<Lease>,
+    leased: Leased,
     /// For the tests: the blocks that pools were told to drop for a tail.
     #[cfg(test)]
     harness_tail_dropped: Vec<u64>,
@@ -1391,6 +1578,8 @@ impl State {
             counters: Counters::default(),
             distrusted: HashSet::new(),
             distrust_order: VecDeque::new(),
+            leases: Vec::new(),
+            leased: Leased::default(),
             #[cfg(test)]
             harness_tail_dropped: Vec::new(),
             #[cfg(test)]
@@ -1593,6 +1782,13 @@ impl State {
                     "kvcr-peer-fetch overdue"
                 );
             }
+        }
+        // With `host_lease`: a lease whose time is over is gone from its host tier, whether
+        // its release was sent or not.
+        if !self.leases.is_empty() {
+            let before = self.leases.len();
+            self.leases.retain(|lease| now < lease.until);
+            self.leased.lapsed += (before - self.leases.len()) as u64;
         }
         if self.announced.is_empty() {
             return;
@@ -2085,6 +2281,213 @@ impl State {
             sender.unpark();
         }
         said
+    }
+
+    /// With `host_lease`: what a booking does to the leases that prefill workers' host tiers
+    /// were asked for, and what it carries for them. `words` is what the request's harness
+    /// says, `None` for a request without a session. `prefill` is the prefill worker the
+    /// request is booked on, or was prefilled on before this decode booking, and `None` for
+    /// a turn its decode worker prefills itself. `room` is how many more actions the
+    /// booking's hint takes.
+    ///
+    /// A prefill booking of a request that says `false` asks that worker's host tier for
+    /// the session's lease: the tier grants it when the request ends, over what the request
+    /// saw in it, and a lease the session has there already is renewed. The decode booking
+    /// of that request is the nearest the plugin comes to its end on the prefill worker,
+    /// so the lease's time is counted from there.
+    ///
+    /// A decode booking, after a prefill hop or with none, of a request that says `true`
+    /// makes the release of every lease of the session due. One of a request that says
+    /// nothing does so for a lease whose prompt the request starts with: the turn that the
+    /// lease was for has come and announces no other. Not while another request of the
+    /// session that asked for the lease is in its prefill hop: the tier grants at that
+    /// request's end, and a release before it would cancel the grant. A request that says
+    /// nothing and shares only some first blocks with the leased prompt, such as a one-off
+    /// call between two turns, leaves the lease alone.
+    ///
+    /// A release is never carried by a request of the session itself. A request of the
+    /// session that is booked on the worker that holds the lease takes back a release that
+    /// has not been sent, whatever it says: it is about to read its prompt there. So does a
+    /// request that says `false`, at any of its bookings on any worker: the session goes on.
+    /// A turn that its decode worker prefills itself cannot renew a lease, so with `false`
+    /// the lease stays as it is and ends when its time is over, unless a later turn of the
+    /// session takes the prefill hop and asks again.
+    ///
+    /// A prefill booking then carries the releases that are due on its worker, the longest
+    /// due first, at most `MAX_RELEASES_PER_BOOKING` and as many as its hint takes. Their
+    /// leases are forgotten: a release whose request never reaches the worker's engine is
+    /// not said again, and that lease ends when its time is over.
+    #[allow(clippy::too_many_arguments)]
+    fn lease_booked(
+        &mut self,
+        config: &Config,
+        (booked, prefill): (Booked, Option<usize>),
+        words: Option<Words<'_>>,
+        request_id: &str,
+        prompt: &[u64],
+        mut room: usize,
+        now: Instant,
+    ) -> Carried {
+        let mut carried = Carried::default();
+        let prompt = &prompt[..prompt.len().min(config.max_prefix_blocks)];
+        let until = now + config.lease_ttl();
+        if let Some(Words { session, last, .. }) = words {
+            let mut kept = 0;
+            match (booked, last) {
+                (Booked::Prefill, _) => {
+                    let here = |lease: &&mut Lease| {
+                        lease.session == session
+                            && (Some(lease.worker) == prefill || last == Some(false))
+                    };
+                    for lease in self.leases.iter_mut().filter(here) {
+                        kept += u64::from(lease.due.take().is_some());
+                    }
+                    // A prompt without a full block has nothing for a lease to hold.
+                    if let Some(worker) = prefill
+                        && last == Some(false)
+                        && !prompt.is_empty()
+                        && room > 0
+                    {
+                        let (index, renewed) = self.lease_of(session, worker, prompt, until);
+                        self.leases[index].asking = Some(request_id.to_owned());
+                        self.leased.asked += 1;
+                        self.leased.renewed += u64::from(renewed);
+                        carried.asked = Some(renewed);
+                        room -= 1;
+                    }
+                }
+                (_, Some(true)) => {
+                    let of_session = |lease: &&mut Lease| lease.session == session;
+                    for lease in self.leases.iter_mut().filter(of_session) {
+                        lease.due.get_or_insert((now, Due::Ended));
+                    }
+                }
+                (_, Some(false)) => {
+                    let of_session = |lease: &&mut Lease| lease.session == session;
+                    for lease in self.leases.iter_mut().filter(of_session) {
+                        kept += u64::from(lease.due.take().is_some());
+                    }
+                    if booked == Booked::Handoff
+                        && let Some(worker) = prefill
+                        && !prompt.is_empty()
+                    {
+                        // The request has ended on its prefill worker, whose host tier has
+                        // granted what the request asked for: the time starts now. A lease
+                        // that the plugin forgot while the hop lasted is remembered again.
+                        let (index, _) = self.lease_of(session, worker, prompt, until);
+                        let lease = &mut self.leases[index];
+                        if lease.asking.as_deref() == Some(request_id) {
+                            lease.asking = None;
+                        }
+                    }
+                }
+                (_, None) => {
+                    let served = |lease: &&mut Lease| {
+                        lease.session == session
+                            && lease.asking.is_none()
+                            && prompt.starts_with(&lease.prompt)
+                    };
+                    for lease in self.leases.iter_mut().filter(served) {
+                        lease.due.get_or_insert((now, Due::Served));
+                    }
+                }
+            }
+            self.leased.kept += kept;
+        }
+        let (Booked::Prefill, Some(worker)) = (booked, prefill) else {
+            return carried;
+        };
+        let mut due: Vec<(Instant, usize, Due)> = self
+            .leases
+            .iter()
+            .enumerate()
+            .filter(|(_, lease)| lease.worker == worker)
+            .filter_map(|(index, lease)| lease.due.map(|(since, why)| (since, index, why)))
+            .collect();
+        due.sort_unstable_by_key(|&(since, index, _)| (since, index));
+        due.truncate(room.min(MAX_RELEASES_PER_BOOKING));
+        for &(since, index, why) in &due {
+            let waited = now.saturating_duration_since(since).as_millis() as u64;
+            carried
+                .released
+                .push((self.leases[index].session.clone(), why, waited));
+        }
+        let mut gone: Vec<usize> = due.iter().map(|&(_, index, _)| index).collect();
+        gone.sort_unstable_by_key(|&index| Reverse(index));
+        for index in gone {
+            self.leases.remove(index);
+        }
+        self.leased.released += carried.released.len() as u64;
+        carried
+    }
+
+    /// With `host_lease`: the lease of `session` on prefill worker `worker`, for which a
+    /// request with `prompt` has asked: its place among the leases, and whether it was
+    /// remembered already. It lasts until `until` at least.
+    fn lease_of(
+        &mut self,
+        session: &str,
+        worker: usize,
+        prompt: &[u64],
+        until: Instant,
+    ) -> (usize, bool) {
+        let found = self
+            .leases
+            .iter()
+            .position(|lease| lease.session == session && lease.worker == worker);
+        if let Some(index) = found {
+            let lease = &mut self.leases[index];
+            // An earlier turn of the session that is booked late asks for the same lease.
+            // The longer prompt stays the one that a later request is compared with.
+            if !(lease.prompt.len() > prompt.len() && lease.prompt.starts_with(prompt)) {
+                lease.prompt = prompt.to_vec();
+            }
+            lease.until = lease.until.max(until);
+            return (index, true);
+        }
+        while self.leases.len() >= MAX_LEASES {
+            let nearest = (0..self.leases.len()).min_by_key(|&index| self.leases[index].until);
+            self.leases.remove(nearest.unwrap_or(0));
+            self.leased.forgotten += 1;
+        }
+        self.leases.push(Lease {
+            session: session.to_owned(),
+            worker,
+            prompt: prompt.to_vec(),
+            until,
+            asking: None,
+            due: None,
+        });
+        (self.leases.len() - 1, false)
+    }
+
+    /// With `host_lease`: the leases that are remembered and what became of all of them,
+    /// for the `leases` line. Of the `live` ones, `asking` wait for the end of the prefill
+    /// hop of the request that asked, and `due` for a request to carry their release.
+    /// `asked` are the bookings that carried `cpu.retain`, `renewed` those of them that
+    /// asked again for a lease that was remembered, `released` the leases whose
+    /// `cpu.release` a booking carried, `kept` the releases that were taken back because
+    /// the session sent again, `lapsed` the leases whose time was over, and `forgotten`
+    /// those that went because too many were remembered.
+    fn lease_line(&self, config: &Config) -> Option<String> {
+        if !config.host_lease {
+            return None;
+        }
+        let count = |of: fn(&Lease) -> bool| self.leases.iter().filter(|lease| of(lease)).count();
+        let l = &self.leased;
+        Some(format!(
+            "live {} asking {} due {} | asked {} renewed {} released {} kept {} lapsed {} \
+             forgotten {}",
+            self.leases.len(),
+            count(|lease| lease.asking.is_some()),
+            count(|lease| lease.due.is_some()),
+            l.asked,
+            l.renewed,
+            l.released,
+            l.kept,
+            l.lapsed,
+            l.forgotten,
+        ))
     }
 
     /// `drops_in` with the block sets built for this call.
@@ -4036,6 +4439,37 @@ fn owner(session: Option<&str>) -> u64 {
     hasher.finish().max(ANONYMOUS + 1)
 }
 
+/// With `host_lease`: the name of a session's lease in a host tier, the same on every
+/// request of the session. A name beyond what the tier takes is cut and ends with a number
+/// made from the whole session, so that two sessions that differ only after the cut still
+/// have two leases.
+fn lease_id(session: &str) -> String {
+    let id = format!("{TYPE}:{session}");
+    if id.chars().count() <= MAX_LEASE_ID {
+        return id;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    session.hash(&mut hasher);
+    let tail = format!("#{:016x}", hasher.finish());
+    let head: String = id.chars().take(MAX_LEASE_ID - tail.len()).collect();
+    head + &tail
+}
+
+/// With `host_lease`: an action of vLLM's host tier, `@1.0`, for the lease of `session`:
+/// `cpu.retain` with the seconds the lease is to last, or `cpu.release` with none.
+fn lease_action(session: &str, ttl: Option<Duration>) -> KvHintAction {
+    let mut payload =
+        BTreeMap::from([("lease_id".to_string(), serde_json::json!(lease_id(session)))]);
+    let action_type = match ttl {
+        Some(ttl) => {
+            payload.insert("ttl_s".to_string(), serde_json::json!(ttl.as_secs_f64()));
+            "cpu.retain"
+        }
+        None => "cpu.release",
+    };
+    KvHintAction::unnumbered(action_type, "1.0", payload)
+}
+
 /// A KVCR `@1.0` action naming a peer and blocks by the engine's hashes.
 fn action(action_type: &str, peer_key: &str, peer: &str, hashes: &[u64]) -> KvHintAction {
     KvHintAction::unnumbered(
@@ -4134,12 +4568,18 @@ impl Shared {
         let prompt: Vec<u64> = prompt.into_iter().collect();
         let mut actions = Vec::new();
         let mut transfers = Transfers::new();
-        let (plan, summary, said, pools, marks, overruns) = {
+        let (plan, summary, said, pools, marks, overruns, leases) = {
             let mut state = self.state.lock();
             state.expire(config, now);
             state.workers[worker].router_id = Some(router_id);
             let chain = state.chain(config, prompt.iter().copied());
             state.touch_for(&chain, owner(words.map(|words| words.session)), now);
+            // With `host_lease`: the prefill worker of the hop that this booking ends, if
+            // it ends one. That worker's host tier holds what the request asked for.
+            let hopped_on = match config.host_lease {
+                true => state.hops.get(request_id).and_then(|hop| hop.worker),
+                false => None,
+            };
             let mut handoff = false;
             match config.workers[worker].role {
                 Role::Prefill => {
@@ -4246,7 +4686,25 @@ impl Shared {
                 transfers = state.plan_transfers(config, worker, now);
             }
             let summary = (!transfers.is_empty()).then(|| state.summary(config));
-            (plan, summary, said, pools, marks, overruns)
+            // With `host_lease`: what the request's word does to its session's leases, and
+            // the lease actions this booking carries beside the others, where they fit.
+            let leases = match config.host_lease {
+                true => {
+                    let at = match (config.workers[worker].role, handoff) {
+                        (Role::Prefill, _) => (Booked::Prefill, Some(worker)),
+                        (Role::Decode, true) => (Booked::Handoff, hopped_on),
+                        (Role::Decode, false) => (Booked::Decode, None),
+                    };
+                    let others = actions.len()
+                        + usize::from(!marks.clear.is_empty())
+                        + usize::from(!marks.set.is_empty())
+                        + transfers.len();
+                    let room = MAX_HINT_ACTIONS.saturating_sub(others);
+                    state.lease_booked(config, at, words, request_id, &prompt, room, now)
+                }
+                false => Carried::default(),
+            };
+            (plan, summary, said, pools, marks, overruns, leases)
         };
         let next_tokens = words.and_then(|words| words.next_tokens);
         let session = words.map_or("-", |words| words.session);
@@ -4395,6 +4853,35 @@ impl Shared {
                 &config.workers[*target].control,
                 hashes,
             ));
+        }
+        // With `host_lease`: the lease actions come last, the releases before the booked
+        // request's own `cpu.retain`. The host tier ends a released lease when the request
+        // enters its engine, and grants the request's own when the request ends.
+        for (released, why, due_ms) in &leases.released {
+            tracing::info!(
+                session = %released,
+                request_id,
+                booked = %config.workers[worker].name,
+                lease_id = %lease_id(released),
+                reason = why.name(),
+                due_ms,
+                "kvcr-peer-fetch lease-release"
+            );
+            actions.push(lease_action(released, None));
+        }
+        if let Some(renewed) = leases.asked {
+            let ttl = config.lease_ttl();
+            tracing::info!(
+                session,
+                request_id,
+                booked = %config.workers[worker].name,
+                lease_id = %lease_id(session),
+                ttl_s = ttl.as_secs_f64(),
+                prompt_blocks = prompt.len().min(config.max_prefix_blocks),
+                renewed,
+                "kvcr-peer-fetch lease"
+            );
+            actions.push(lease_action(session, Some(ttl)));
         }
         actions
     }
@@ -4781,16 +5268,21 @@ fn observe(shared: Weak<Shared>, worker: usize) {
         };
         if worker == 0 && last_summary.elapsed() >= Duration::from_secs(30) {
             last_summary = Instant::now();
-            let (summary, sessions) = {
+            let (summary, sessions, leases) = {
                 let state = shared.state.lock();
                 (
                     state.summary(&shared.config),
                     state.sessions(&shared.config, last_summary),
+                    state.lease_line(&shared.config),
                 )
             };
             tracing::info!(%summary, "kvcr-peer-fetch inventory");
             if let Some(sessions) = sessions {
                 tracing::info!(%sessions, "kvcr-peer-fetch sessions");
+            }
+            // Only with `host_lease`, so that the lines of an arm without it are unchanged.
+            if let Some(leases) = leases {
+                tracing::info!(%leases, "kvcr-peer-fetch leases");
             }
         }
         if !readable {
@@ -13113,5 +13605,937 @@ mod tests {
             sent(true),
             vec![(2, vec![(Kind::Prefetch, 0, blocks(1, 0..4))])]
         );
+    }
+
+    // The host-tier lease (`host_lease`).
+
+    /// `config` without pools, asking the prefill workers' host tiers to hold what a
+    /// harness announces.
+    fn leasing(decodes: usize, switch: impl Fn(&mut Config)) -> Config {
+        let mut config = config(decodes);
+        config.host_lease = true;
+        switch(&mut config);
+        config.validate().unwrap();
+        config
+    }
+
+    /// A plugin that no worker has sent an event yet: of a prompt it knows only what the
+    /// request itself brings.
+    fn unseen(config: Config) -> Shared {
+        let state = State::new(config.workers.len());
+        Shared {
+            config,
+            state: Mutex::new(state),
+        }
+    }
+
+    /// Lease actions in the order a booking carries them: the action, the lease's name, and
+    /// for a `cpu.retain` the seconds the lease is to last.
+    type LeaseActions = Vec<(String, String, Option<f64>)>;
+
+    /// The lease actions among a booking's actions.
+    fn leased(actions: &[KvHintAction]) -> LeaseActions {
+        let of_tier = |action: &&KvHintAction| action.action_type.starts_with("cpu.");
+        actions
+            .iter()
+            .filter(of_tier)
+            .map(|action| {
+                assert_eq!(action.action_version, "1.0");
+                let name = action.payload["lease_id"].as_str().unwrap().to_string();
+                let ttl = action.payload.get("ttl_s").map(|ttl| ttl.as_f64().unwrap());
+                assert_eq!(action.payload.len(), 1 + usize::from(ttl.is_some()));
+                (action.action_type.clone(), name, ttl)
+            })
+            .collect()
+    }
+
+    fn retain(session: &str) -> (String, String, Option<f64>) {
+        let name = format!("kvcr-peer-fetch:{session}");
+        ("cpu.retain".to_string(), name, Some(300.0))
+    }
+
+    fn release(session: &str) -> (String, String, Option<f64>) {
+        let name = format!("kvcr-peer-fetch:{session}");
+        ("cpu.release".to_string(), name, None)
+    }
+
+    /// The leases the plugin remembers: the session, the prefill worker, the blocks of the
+    /// prompt that was asked for, whether the request that asked is in its hop, and why a
+    /// release is due.
+    fn leases(shared: &Shared) -> Vec<(String, usize, usize, bool, Option<Due>)> {
+        let state = shared.state.lock();
+        let leases = state.leases.iter();
+        leases
+            .map(|lease| {
+                let due = lease.due.map(|(_, why)| why);
+                let asking = lease.asking.is_some();
+                (
+                    lease.session.clone(),
+                    lease.worker,
+                    lease.prompt.len(),
+                    asking,
+                    due,
+                )
+            })
+            .collect()
+    }
+
+    /// Let `by` pass for the leases.
+    fn later(shared: &Shared, by: Duration) {
+        for lease in &mut shared.state.lock().leases {
+            lease.until -= by;
+            if let Some((since, _)) = &mut lease.due {
+                *since -= by;
+            }
+        }
+    }
+
+    /// A turn that takes the prefill hop: the lease actions of its prefill booking and of
+    /// its decode booking.
+    fn hop(
+        shared: &Shared,
+        id: &str,
+        (session, word): (&str, Option<bool>),
+        prompt: Vec<u64>,
+    ) -> (LeaseActions, LeaseActions) {
+        let said = Some((session, word));
+        let on_prefill = shared.booked(Some("tcp://p:1"), 1, id, prompt.clone(), said);
+        let on_decode = shared.booked(Some("tcp://d0:1"), 2, id, prompt, said);
+        (leased(&on_prefill), leased(&on_decode))
+    }
+
+    /// A turn that the router prefills on its decode worker: the lease actions of its one
+    /// booking.
+    fn local(
+        shared: &Shared,
+        id: &str,
+        (session, word): (&str, Option<bool>),
+        prompt: Vec<u64>,
+    ) -> LeaseActions {
+        leased(&shared.booked(Some("tcp://d0:1"), 2, id, prompt, Some((session, word))))
+    }
+
+    /// The lease actions that the prefill booking of a request without a session carries.
+    fn carrier(shared: &Shared, id: &str) -> LeaseActions {
+        leased(&shared.actions(Some("tcp://p:1"), 1, id, vec![9001, 9002]))
+    }
+
+    #[test]
+    fn the_host_lease_is_off_unless_asked_for_and_is_checked() {
+        let config: Config = serde_json::from_value(parameters(1, 0)).unwrap();
+        assert!(!config.host_lease);
+        assert_eq!(config.host_lease_ttl_ms, None);
+        // Workers without pools, as a launcher that wants no pool traffic passes them.
+        let poolless = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = parameters(1, 0);
+            edit(&mut value);
+            let config: Config =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            config.validate().map(|()| config)
+        };
+        // The switch is enough: no pool, no threshold and no other parameter. A lease then
+        // lasts five minutes.
+        let config = poolless(&|v| v["host_lease"] = true.into()).unwrap();
+        assert!(config.host_lease);
+        assert_eq!(config.lease_ttl(), secs(300));
+        let config = poolless(&|v| {
+            v["host_lease"] = true.into();
+            v["host_lease_ttl_ms"] = 150_000.into();
+        })
+        .unwrap();
+        assert_eq!(config.lease_ttl(), secs(150));
+        // The time is read only where a lease is asked for.
+        for switch in [None, Some(false)] {
+            assert_eq!(
+                check(|v| {
+                    if let Some(switch) = switch {
+                        v["host_lease"] = switch.into();
+                    }
+                    v["host_lease_ttl_ms"] = 300_000.into();
+                }),
+                Err("host_lease_ttl_ms needs host_lease".to_string())
+            );
+        }
+        // It is a whole number of milliseconds above 0, and no more than the host tier takes.
+        let timed = |ttl: serde_json::Value| {
+            check(|v| {
+                v["host_lease"] = true.into();
+                v["host_lease_ttl_ms"] = ttl.clone();
+            })
+        };
+        assert_eq!(
+            timed(0.into()),
+            Err("host_lease_ttl_ms must be positive".to_string())
+        );
+        assert!(timed(1.into()).is_ok());
+        assert!(timed(3_600_000.into()).is_ok());
+        assert_eq!(
+            timed(3_600_001.into()),
+            Err(
+                "host_lease_ttl_ms must be at most 3600000: the host tier keeps no lease longer"
+                    .to_string()
+            )
+        );
+        for wrong in [
+            serde_json::json!(true),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("300000"),
+        ] {
+            assert!(timed(wrong).is_err());
+        }
+        // Only `true` and `false` are taken.
+        assert!(check(|v| v["host_lease"] = 1.into()).is_err());
+        // A booking's fetch and its `cpu.retain` have to fit beside the moves and prefetches
+        // that it carries without `direct`.
+        assert_eq!(MAX_HINT_ACTIONS, dynamo_kv_hints::MAX_KV_HINT_ACTIONS);
+        let carrying = |actions: usize, direct: bool| {
+            check(|v| {
+                v["host_lease"] = true.into();
+                v["max_actions_per_booking"] = actions.into();
+                v["max_blocks_per_action"] = 8.into();
+                v["direct"] = direct.into();
+            })
+        };
+        assert!(carrying(30, false).is_ok());
+        assert_eq!(
+            carrying(31, false),
+            Err(
+                "host_lease needs max_actions_per_booking of at most 30 without direct".to_string()
+            )
+        );
+        assert!(carrying(31, true).is_ok());
+        // The parameters of the preset that holds on announcement, on top of what a launcher
+        // passes for one prefill and one decode worker without pools.
+        let arm = r#"{"host_lease":true,"host_lease_ttl_ms":300000,"min_fetch_blocks":1000000}"#;
+        let arm: serde_json::Value = serde_json::from_str(arm).unwrap();
+        let config = poolless(&|v| {
+            v["min_fetch_blocks"] = 16.into();
+            v["local_prefill_tokens"] = 4332.into();
+            for (key, setting) in arm.as_object().unwrap() {
+                v[key.as_str()] = setting.clone();
+            }
+        })
+        .unwrap();
+        assert!(config.host_lease && config.min_fetch_blocks > config.max_prefix_blocks);
+        assert!(!config.spill && !config.prefetch && !config.direct && !config.session_end);
+        assert_eq!(config.announce_ttl_ms, 0);
+        assert!(config.workers.iter().all(|worker| worker.pool_blocks == 0));
+    }
+
+    #[test]
+    fn with_host_lease_off_no_lease_action_is_sent_and_the_bookings_are_as_before() {
+        // Two turns of session 1 that take the prefill hop, a turn of session 2 on its decode
+        // worker, and a request without a session, with what each one's harness says. The
+        // decode worker's host tier holds the head of session 1's prompt, so that a
+        // prefill booking carries a fetch.
+        let run = |lease: bool, words: [Option<(&str, Option<bool>)>; 5]| {
+            let mut config = config(1);
+            config.host_lease = lease;
+            config.validate().unwrap();
+            let now = Instant::now();
+            let mut state = known(&config, 2, 6);
+            state.store(D, &blocks(1, 0..4), HOST, now);
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            let carried = vec![
+                shared.booked(Some("tcp://p:1"), 1, "a", prompt(1, 4), words[0]),
+                shared.booked(Some("tcp://d0:1"), 2, "a", prompt(1, 4), words[1]),
+                shared.booked(Some("tcp://p:1"), 1, "b", prompt(1, 6), words[2]),
+                shared.booked(Some("tcp://d0:1"), 2, "b", prompt(1, 6), words[3]),
+                shared.booked(Some("tcp://d0:1"), 2, "c", prompt(2, 6), words[4]),
+                shared.actions(Some("tcp://p:1"), 1, "d", prompt(2, 3)),
+            ];
+            let state = shared.state.lock();
+            let line = state.lease_line(&shared.config);
+            (
+                carried,
+                state.leases.len(),
+                line,
+                state.summary(&shared.config),
+            )
+        };
+        let spoken = [
+            Some(("s1", CONTINUES)),
+            Some(("s1", CONTINUES)),
+            Some(("s1", FINAL)),
+            Some(("s1", FINAL)),
+            Some(("s2", CONTINUES)),
+        ];
+        // Without a session, as `actions` books: two fetches and nothing else.
+        let plain = run(false, [None; 5]);
+        let fetches = |carried: &[Vec<KvHintAction>]| {
+            let sent = carried.iter().flatten();
+            sent.filter(|action| action.action_type == "kv.fetch")
+                .count()
+        };
+        assert_eq!((fetches(&plain.0), plain.0.concat().len()), (2, 2));
+        assert_eq!((plain.1, &plain.2), (0, &None));
+        // With the switch off, what a harness says changes nothing: no action, nothing
+        // remembered, no `leases` line, and the inventory line is the one it was.
+        assert_eq!(run(false, spoken), plain);
+        assert_eq!(run(false, [Some(("s1", None)); 5]), plain);
+        // With it on and nothing announced, the bookings carry what they carried.
+        let silent = run(true, [None; 5]);
+        assert_eq!((&silent.0, silent.1, &silent.3), (&plain.0, 0, &plain.3));
+        assert_eq!(run(true, [Some(("s1", None)); 5]).0, plain.0);
+        // With it on and a harness that speaks, the lease actions are added to them: one
+        // lease asked for and one released.
+        let on = run(true, spoken);
+        let added: Vec<_> = on.0.iter().map(|actions| leased(actions)).collect();
+        let none = Vec::new;
+        assert_eq!(
+            added,
+            vec![
+                vec![retain("s1")],
+                none(),
+                none(),
+                none(),
+                none(),
+                vec![release("s1")]
+            ]
+        );
+        let others: Vec<Vec<KvHintAction>> =
+            on.0.iter()
+                .map(|actions| {
+                    let of_kvcr = |action: &&KvHintAction| !action.action_type.starts_with("cpu.");
+                    actions.iter().filter(of_kvcr).cloned().collect()
+                })
+                .collect();
+        assert_eq!((&others, &on.3), (&plain.0, &plain.3));
+    }
+
+    #[test]
+    fn a_prefill_booking_of_a_request_that_announces_a_next_turn_asks_for_its_sessions_lease() {
+        let shared = unseen(leasing(1, |_| {}));
+        let turn = prompt(1, 6);
+        let said = Some(("s1", CONTINUES));
+        let actions = shared.booked(Some("tcp://p:1"), 1, "t1", turn.clone(), said);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            (
+                actions[0].action_type.as_str(),
+                actions[0].action_version.as_str()
+            ),
+            ("cpu.retain", "1.0")
+        );
+        assert_eq!(
+            serde_json::to_value(&actions[0].payload).unwrap(),
+            serde_json::json!({"lease_id": "kvcr-peer-fetch:s1", "ttl_s": 300.0})
+        );
+        {
+            // The lease is remembered with the request's own blocks: no worker has
+            // reported one of them, and nothing is known of their ancestry.
+            let state = shared.state.lock();
+            assert!(state.children.is_empty() && state.meta.is_empty());
+            assert_eq!(state.leases.len(), 1);
+            let lease = &state.leases[0];
+            assert_eq!((lease.session.as_str(), lease.worker), ("s1", P));
+            assert_eq!(lease.prompt, turn);
+            assert_eq!(lease.asking.as_deref(), Some("t1"));
+            assert!(lease.due.is_none());
+        }
+        // The request's decode booking carries nothing: the lease is the prefill worker's.
+        assert!(
+            shared
+                .booked(Some("tcp://d0:1"), 2, "t1", turn, said)
+                .is_empty()
+        );
+        // Nothing is asked for a request that says nothing, one that says its session is
+        // over, and one without a session.
+        for (id, said) in [
+            ("n", Some(("s2", None))),
+            ("f", Some(("s3", FINAL))),
+            ("x", None),
+        ] {
+            assert!(
+                shared
+                    .booked(Some("tcp://p:1"), 1, id, prompt(2, 6), said)
+                    .is_empty()
+            );
+        }
+        // Nor on a decode worker, for a turn it prefills itself, nor for a prompt without a
+        // full block, nor on a worker the plugin does not know.
+        assert!(local(&shared, "l", ("s4", CONTINUES), prompt(2, 6)).is_empty());
+        let said = Some(("s5", CONTINUES));
+        assert!(
+            shared
+                .booked(Some("tcp://p:1"), 1, "e", Vec::new(), said)
+                .is_empty()
+        );
+        let said = Some(("s6", CONTINUES));
+        assert!(
+            shared
+                .booked(Some("tcp://x:1"), 9, "u", prompt(2, 6), said)
+                .is_empty()
+        );
+        assert_eq!(leases(&shared), vec![("s1".to_string(), P, 6, false, None)]);
+        let state = shared.state.lock();
+        assert_eq!(
+            state.lease_line(&shared.config).unwrap(),
+            "live 1 asking 0 due 0 | asked 1 renewed 0 released 0 kept 0 lapsed 0 forgotten 0"
+        );
+        // A prompt is remembered as far as `max_prefix_blocks` reaches, like every prompt.
+        drop(state);
+        let shared = unseen(leasing(1, |config| config.max_prefix_blocks = 4));
+        hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 6));
+        assert_eq!(shared.state.lock().leases[0].prompt, prompt(1, 4));
+    }
+
+    #[test]
+    fn a_sessions_lease_has_one_name_on_every_request() {
+        let shared = unseen(leasing(1, |_| {}));
+        let first = hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 4));
+        assert_eq!(first, (vec![retain("s1")], Vec::new()));
+        assert_eq!(hop(&shared, "t2", ("s1", CONTINUES), prompt(1, 6)), first);
+        // Another session has another, and a release names the lease as its retain did.
+        let other = hop(&shared, "u1", ("s2", CONTINUES), prompt(2, 4));
+        assert_eq!(other.0, vec![retain("s2")]);
+        assert!(local(&shared, "t3", ("s1", FINAL), prompt(1, 8)).is_empty());
+        assert_eq!(carrier(&shared, "o"), vec![release("s1")]);
+        assert_eq!(lease_id("s1"), "kvcr-peer-fetch:s1");
+        // The host tier takes a name of 256 characters. A longer one is cut, and two
+        // sessions that differ only beyond the cut still have two leases.
+        let fits = "y".repeat(240);
+        assert_eq!(lease_id(&fits), format!("kvcr-peer-fetch:{fits}"));
+        let (one, other) = (format!("{fits}a"), format!("{fits}b"));
+        for name in [lease_id(&one), lease_id(&other)] {
+            assert_eq!(name.chars().count(), 256);
+            assert!(name.starts_with("kvcr-peer-fetch:yyyy"));
+        }
+        assert_ne!(lease_id(&one), lease_id(&other));
+        assert_eq!(lease_id(&one), lease_id(&one));
+        // Characters, as the host tier counts them, not bytes.
+        let wide = "é".repeat(240);
+        assert_eq!(lease_id(&wide), format!("kvcr-peer-fetch:{wide}"));
+        assert_eq!(lease_id(&"é".repeat(300)).chars().count(), 256);
+    }
+
+    #[test]
+    fn a_lease_is_released_after_the_hop_of_a_turn_that_announces_no_other() {
+        let shared = unseen(leasing(1, |_| {}));
+        let first = hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 4));
+        assert_eq!(first, (vec![retain("s1")], Vec::new()));
+        // Another request on the prefill worker carries nothing for it meanwhile.
+        assert!(carrier(&shared, "o1").is_empty());
+        // The turn that was announced starts with the leased prompt and says nothing. Its
+        // prefill booking carries no lease action: it asks for nothing, and the release of
+        // its own lease does not ride on it.
+        let said = Some(("s1", None));
+        assert!(
+            shared
+                .booked(Some("tcp://p:1"), 1, "t2", prompt(1, 6), said)
+                .is_empty()
+        );
+        // Nor on another request while the turn is in its hop.
+        assert!(carrier(&shared, "o2").is_empty());
+        assert_eq!(leases(&shared), vec![("s1".to_string(), P, 4, false, None)]);
+        // Its decode booking: the hop is over. The release is due, and this booking, which
+        // is on a decode worker, does not carry it.
+        assert!(
+            shared
+                .booked(Some("tcp://d0:1"), 2, "t2", prompt(1, 6), said)
+                .is_empty()
+        );
+        let due = Some(Due::Served);
+        assert_eq!(leases(&shared), vec![("s1".to_string(), P, 4, false, due)]);
+        assert!(local(&shared, "o3", ("s2", None), prompt(2, 4)).is_empty());
+        // The next request booked on the prefill worker carries it, whatever its session,
+        // and the lease is forgotten. It is said once.
+        assert_eq!(carrier(&shared, "o4"), vec![release("s1")]);
+        assert!(leases(&shared).is_empty());
+        assert!(carrier(&shared, "o5").is_empty());
+        let state = shared.state.lock();
+        assert_eq!(
+            state.lease_line(&shared.config).unwrap(),
+            "live 0 asking 0 due 0 | asked 1 renewed 0 released 1 kept 0 lapsed 0 forgotten 0"
+        );
+    }
+
+    #[test]
+    fn a_lease_is_released_at_the_decode_booking_of_a_request_that_ends_its_session() {
+        let shared = unseen(leasing(1, |_| {}));
+        hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 4));
+        hop(&shared, "u1", ("s2", CONTINUES), prompt(2, 4));
+        // Session 1's final request takes the prefill hop. Its prefill booking releases
+        // nothing: the request has yet to read its prompt there, and it may fail in its hop
+        // and be sent again.
+        let said = Some(("s1", FINAL));
+        assert!(
+            shared
+                .booked(Some("tcp://p:1"), 1, "t2", prompt(1, 6), said)
+                .is_empty()
+        );
+        assert!(leases(&shared).iter().all(|lease| lease.4.is_none()));
+        // At its decode booking the session is over.
+        assert!(
+            shared
+                .booked(Some("tcp://d0:1"), 2, "t2", prompt(1, 6), said)
+                .is_empty()
+        );
+        assert_eq!(
+            leases(&shared),
+            vec![
+                ("s1".to_string(), P, 4, false, Some(Due::Ended)),
+                ("s2".to_string(), P, 4, false, None),
+            ]
+        );
+        // The next prefill booking is session 2's own next turn: it carries the release of
+        // session 1's lease, and after it the retain of its own.
+        let said = Some(("s2", CONTINUES));
+        let actions = shared.booked(Some("tcp://p:1"), 1, "u2", prompt(2, 6), said);
+        assert_eq!(leased(&actions), vec![release("s1"), retain("s2")]);
+        assert_eq!(leases(&shared), vec![("s2".to_string(), P, 6, true, None)]);
+        assert!(
+            shared
+                .booked(Some("tcp://d0:1"), 2, "u2", prompt(2, 6), said)
+                .is_empty()
+        );
+        // A final request ends its session whatever its prompt is, here one that does not
+        // start with the leased one, and also when its decode worker prefills it.
+        assert!(local(&shared, "u3", ("s2", FINAL), prompt(3, 2)).is_empty());
+        assert_eq!(
+            leases(&shared),
+            vec![("s2".to_string(), P, 6, false, Some(Due::Ended))]
+        );
+        assert_eq!(carrier(&shared, "o"), vec![release("s2")]);
+        let state = shared.state.lock();
+        assert_eq!(
+            state.lease_line(&shared.config).unwrap(),
+            "live 0 asking 0 due 0 | asked 3 renewed 1 released 2 kept 0 lapsed 0 forgotten 0"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_announces_again_renews_the_lease_and_nothing_is_released() {
+        let shared = unseen(leasing(1, |_| {}));
+        hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 4));
+        // The announced turn says `false` again: it asks under the same name, and from now
+        // on its prompt is the leased one.
+        let second = hop(&shared, "t2", ("s1", CONTINUES), prompt(1, 6));
+        assert_eq!(second, (vec![retain("s1")], Vec::new()));
+        assert_eq!(leases(&shared), vec![("s1".to_string(), P, 6, false, None)]);
+        assert!(carrier(&shared, "o1").is_empty());
+        // An earlier turn of the session that is booked late asks as well, since it too
+        // says that a turn is coming. The longer prompt stays the leased one.
+        let early = hop(&shared, "t0", ("s1", CONTINUES), prompt(1, 2));
+        assert_eq!(early, (vec![retain("s1")], Vec::new()));
+        assert_eq!(shared.state.lock().leases[0].prompt, prompt(1, 6));
+        // A turn that rewrote its history shares only the first blocks: its prompt takes
+        // the place of the leased one.
+        let rewritten = vec![1000, 1001, 7002, 7003];
+        hop(&shared, "t3", ("s1", CONTINUES), rewritten.clone());
+        assert_eq!(shared.state.lock().leases[0].prompt, rewritten);
+        assert!(carrier(&shared, "o2").is_empty());
+        let state = shared.state.lock();
+        assert_eq!(
+            state.lease_line(&shared.config).unwrap(),
+            "live 1 asking 0 due 0 | asked 4 renewed 3 released 0 kept 0 lapsed 0 forgotten 0"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_its_decode_worker_prefills_still_ends_the_lease() {
+        // The announced turn is prefilled on its decode worker, with no prefill booking. It
+        // says nothing, or that the session is over: the lease on the prefill worker is
+        // released by the next request booked there, as after a hop.
+        for (word, why) in [(None, Due::Served), (FINAL, Due::Ended)] {
+            let shared = unseen(leasing(1, |_| {}));
+            hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 4));
+            assert!(local(&shared, "t2", ("s1", word), prompt(1, 6)).is_empty());
+            assert_eq!(
+                leases(&shared),
+                vec![("s1".to_string(), P, 4, false, Some(why))]
+            );
+            assert_eq!(carrier(&shared, "o"), vec![release("s1")]);
+            assert!(leases(&shared).is_empty());
+        }
+        // It says `false`: nothing is asked of the decode worker, and the lease stays as it
+        // is. Its time is not started anew, since only a request on the prefill worker can.
+        let shared = unseen(leasing(1, |_| {}));
+        hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 4));
+        let until = shared.state.lock().leases[0].until;
+        assert!(local(&shared, "t2", ("s1", CONTINUES), prompt(1, 6)).is_empty());
+        {
+            let state = shared.state.lock();
+            let lease = &state.leases[0];
+            assert_eq!((lease.until, lease.due.is_none()), (until, true));
+            assert_eq!(lease.prompt, prompt(1, 4));
+            assert_eq!((state.leased.asked, state.leased.renewed), (1, 0));
+        }
+        assert!(carrier(&shared, "o1").is_empty());
+        // The turn after it takes the hop and says nothing: the lease is released after it.
+        let third = hop(&shared, "t3", ("s1", None), prompt(1, 8));
+        assert_eq!(third, (Vec::new(), Vec::new()));
+        assert_eq!(carrier(&shared, "o2"), vec![release("s1")]);
+
+        // A router whose rule prefills a large turn on its decode worker when the prefill
+        // worker is busy: the plugin expected the turn on the prefill hop. Its decode
+        // booking ends the wait and, with the session, the lease.
+        let config = leasing(1, |config| {
+            config.local_prefill_tokens = Some(8);
+            config.forget_local_turns = true;
+        });
+        let shared = Shared {
+            state: Mutex::new(known(&config, 1, 8)),
+            config,
+        };
+        hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 4));
+        let large = prompt(1, 8);
+        let now = Instant::now();
+        let mut state = shared.state.lock();
+        state.credit(&shared.config, &query("t2", 2, &large, 16), now);
+        assert_eq!(state.waiting.len(), 1);
+        drop(state);
+        assert!(local(&shared, "t2", ("s1", FINAL), large).is_empty());
+        assert!(shared.state.lock().waiting.is_empty());
+        assert_eq!(
+            leases(&shared),
+            vec![("s1".to_string(), P, 4, false, Some(Due::Ended))]
+        );
+        assert_eq!(carrier(&shared, "o"), vec![release("s1")]);
+    }
+
+    #[test]
+    fn a_lease_is_forgotten_when_its_time_is_over() {
+        let shared = unseen(leasing(1, |_| {}));
+        let ttl = secs(300);
+        let said = Some(("s1", CONTINUES));
+        // From the prefill booking the lease is remembered for its time.
+        let before = Instant::now();
+        shared.booked(Some("tcp://p:1"), 1, "t1", prompt(1, 4), said);
+        let asked = shared.state.lock().leases[0].until;
+        assert!(before + ttl <= asked && asked <= Instant::now() + ttl);
+        // The hop takes 100 s. At the decode booking the host tier has granted the lease,
+        // and its time starts there.
+        later(&shared, secs(100));
+        let before = Instant::now();
+        shared.booked(Some("tcp://d0:1"), 2, "t1", prompt(1, 4), said);
+        let granted = shared.state.lock().leases[0].until;
+        assert!(before + ttl <= granted && granted <= Instant::now() + ttl);
+        // A second before its end it is remembered, and at its end it is not.
+        later(&shared, secs(299));
+        let mut state = shared.state.lock();
+        state.expire(&shared.config, Instant::now());
+        assert_eq!((state.leases.len(), state.leased.lapsed), (1, 0));
+        drop(state);
+        later(&shared, secs(1));
+        let mut state = shared.state.lock();
+        state.expire(&shared.config, Instant::now());
+        assert_eq!((state.leases.len(), state.leased.lapsed), (0, 1));
+        drop(state);
+        // The session ends after that: there is no lease to release.
+        assert!(local(&shared, "t2", ("s1", FINAL), prompt(1, 6)).is_empty());
+        assert!(carrier(&shared, "o1").is_empty());
+        // A release that no request carried before the lease's end is not sent either.
+        hop(&shared, "u1", ("s2", CONTINUES), prompt(2, 4));
+        local(&shared, "u2", ("s2", FINAL), prompt(2, 6));
+        assert_eq!(
+            leases(&shared),
+            vec![("s2".to_string(), P, 4, false, Some(Due::Ended))]
+        );
+        later(&shared, ttl);
+        assert!(carrier(&shared, "o2").is_empty());
+        let state = shared.state.lock();
+        assert_eq!(
+            state.lease_line(&shared.config).unwrap(),
+            "live 0 asking 0 due 0 | asked 2 renewed 0 released 0 kept 0 lapsed 2 forgotten 0"
+        );
+        drop(state);
+        // A request that asks again restarts the time of a lease that is running out.
+        hop(&shared, "v1", ("s3", CONTINUES), prompt(3, 4));
+        later(&shared, secs(299));
+        let before = Instant::now();
+        hop(&shared, "v2", ("s3", CONTINUES), prompt(3, 6));
+        assert!(shared.state.lock().leases[0].until >= before + ttl);
+
+        // The time is a parameter, and the host tier is told it in seconds.
+        let shared = unseen(leasing(1, |config| config.host_lease_ttl_ms = Some(1_500)));
+        let before = Instant::now();
+        let asked = hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 4)).0;
+        let name = "kvcr-peer-fetch:s1".to_string();
+        assert_eq!(asked, vec![("cpu.retain".to_string(), name, Some(1.5))]);
+        let until = shared.state.lock().leases[0].until;
+        let ttl = Duration::from_millis(1_500);
+        assert!(before + ttl <= until && until <= Instant::now() + ttl);
+    }
+
+    #[test]
+    fn a_session_that_sends_again_takes_back_a_release_that_was_not_sent() {
+        let shared = unseen(leasing(1, |_| {}));
+        hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 4));
+        local(&shared, "t2", ("s1", None), prompt(1, 6));
+        let due = |shared: &Shared| leases(shared)[0].4;
+        assert_eq!(due(&shared), Some(Due::Served));
+        // The session's next request is the first to be booked on the prefill worker since.
+        // It does not carry the release of its own session's lease, which the host tier
+        // would apply before the request has read its prompt, and the release is due no
+        // more: not for the next request either, while this one is in its hop.
+        let said = Some(("s1", None));
+        assert!(
+            shared
+                .booked(Some("tcp://p:1"), 1, "t3", prompt(1, 8), said)
+                .is_empty()
+        );
+        assert_eq!(due(&shared), None);
+        assert!(carrier(&shared, "o1").is_empty());
+        // Its decode booking makes the release due again: it too continues the prompt and
+        // says nothing.
+        shared.booked(Some("tcp://d0:1"), 2, "t3", prompt(1, 8), said);
+        assert_eq!(due(&shared), Some(Due::Served));
+        // A turn on the decode worker that says `false` takes it back as well: the session
+        // goes on.
+        assert!(local(&shared, "t4", ("s1", CONTINUES), prompt(1, 10)).is_empty());
+        assert_eq!(due(&shared), None);
+        assert!(carrier(&shared, "o2").is_empty());
+        // And a session that said it was over and sends again is alive again: its request
+        // on the prefill worker asks for the lease anew.
+        local(&shared, "t5", ("s1", FINAL), prompt(1, 10));
+        assert_eq!(due(&shared), Some(Due::Ended));
+        let again = hop(&shared, "t6", ("s1", CONTINUES), prompt(1, 12));
+        assert_eq!(again, (vec![retain("s1")], Vec::new()));
+        assert_eq!(
+            leases(&shared),
+            vec![("s1".to_string(), P, 12, false, None)]
+        );
+        assert!(carrier(&shared, "o3").is_empty());
+        let state = shared.state.lock();
+        assert_eq!(
+            state.lease_line(&shared.config).unwrap(),
+            "live 1 asking 0 due 0 | asked 2 renewed 1 released 0 kept 3 lapsed 0 forgotten 0"
+        );
+    }
+
+    #[test]
+    fn a_request_that_says_nothing_releases_only_the_lease_whose_turn_it_is() {
+        let shared = unseen(leasing(1, |_| {}));
+        hop(&shared, "t1", ("s1", CONTINUES), prompt(1, 4));
+        let untouched = vec![("s1".to_string(), P, 4, false, None)];
+        // A one-off call of the session that shares only the first two blocks, on either
+        // worker: the lease is for the turn that is still to come.
+        let one_off = vec![1000, 1001, 7002];
+        assert!(local(&shared, "c1", ("s1", None), one_off.clone()).is_empty());
+        assert_eq!(
+            hop(&shared, "c2", ("s1", None), one_off),
+            (Vec::new(), Vec::new())
+        );
+        // An earlier turn of the session, booked late: the leased prompt goes on from it.
+        local(&shared, "c3", ("s1", None), prompt(1, 3));
+        // A request of another session with the same prompt.
+        local(&shared, "c4", ("s2", None), prompt(1, 6));
+        assert_eq!(leases(&shared), untouched);
+        assert!(carrier(&shared, "o1").is_empty());
+        // While a request of the session that asked for the lease is in its prefill hop,
+        // the host tier has not granted what it asked for. A release would cancel it, so a
+        // request that continues the prompt and says nothing releases nothing yet.
+        let said = Some(("s1", CONTINUES));
+        shared.booked(Some("tcp://p:1"), 1, "t2", prompt(1, 6), said);
+        local(&shared, "t3", ("s1", None), prompt(1, 8));
+        assert_eq!(leases(&shared), vec![("s1".to_string(), P, 6, true, None)]);
+        // Once that hop is over, such a request does.
+        shared.booked(Some("tcp://d0:1"), 2, "t2", prompt(1, 6), said);
+        local(&shared, "t4", ("s1", None), prompt(1, 8));
+        assert_eq!(
+            leases(&shared),
+            vec![("s1".to_string(), P, 6, false, Some(Due::Served))]
+        );
+        assert_eq!(carrier(&shared, "o2"), vec![release("s1")]);
+    }
+
+    #[test]
+    fn a_booking_carries_at_most_eight_releases_the_longest_due_first() {
+        let shared = unseen(leasing(1, |_| {}));
+        let name = |session: u64| format!("s{session}");
+        for session in 1..=10 {
+            hop(
+                &shared,
+                &format!("a{session}"),
+                (&name(session), CONTINUES),
+                prompt(session, 4),
+            );
+        }
+        // Ten sessions end, the tenth first and a second apart.
+        for session in (1..=10).rev() {
+            local(
+                &shared,
+                &format!("z{session}"),
+                (&name(session), FINAL),
+                prompt(session, 4),
+            );
+            later(&shared, secs(1));
+        }
+        let first: Vec<_> = (3..=10)
+            .rev()
+            .map(|session| release(&name(session)))
+            .collect();
+        assert_eq!(carrier(&shared, "o1"), first);
+        assert_eq!(carrier(&shared, "o2"), vec![release("s2"), release("s1")]);
+        assert!(carrier(&shared, "o3").is_empty());
+        assert_eq!(shared.state.lock().leased.released, 10);
+
+        // A booking's hint takes so many actions and no more. With no room left an
+        // announcing request asks for nothing, nothing is released, and the books say so.
+        let config = leasing(1, |_| {});
+        let now = Instant::now();
+        let mut state = State::new(config.workers.len());
+        let on_prefill = (Booked::Prefill, Some(P));
+        for word in [CONTINUES, FINAL] {
+            for session in 1..=3 {
+                let (id, turn) = (name(session), prompt(session, 4));
+                let at = match word == FINAL {
+                    true => (Booked::Decode, None),
+                    false => on_prefill,
+                };
+                state.lease_booked(&config, at, words(&id, word, None), &id, &turn, 32, now);
+            }
+        }
+        let asks = words("s9", CONTINUES, None);
+        let full = state.lease_booked(&config, on_prefill, asks, "r", &prompt(9, 4), 0, now);
+        assert_eq!(full, Carried::default());
+        assert_eq!(
+            (
+                state.leases.len(),
+                state.leased.asked,
+                state.leased.released
+            ),
+            (3, 3, 0)
+        );
+        // With room for two, its own retain comes first and one release rides with it.
+        let two = state.lease_booked(&config, on_prefill, asks, "r", &prompt(9, 4), 2, now);
+        assert_eq!(two.asked, Some(false));
+        assert_eq!(two.released, vec![("s1".to_string(), Due::Ended, 0)]);
+        assert_eq!(
+            (
+                state.leases.len(),
+                state.leased.asked,
+                state.leased.released
+            ),
+            (3, 4, 1)
+        );
+    }
+
+    #[test]
+    fn the_lease_actions_ride_beside_a_fetch_in_the_hint_the_host_tier_parses() {
+        let config = leasing(1, |_| {});
+        let now = Instant::now();
+        let mut state = known(&config, 2, 6);
+        state.store(D, &blocks(1, 0..4), HOST, now);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        // Session 2 has ended, and the release of its lease is due.
+        hop(&shared, "u1", ("s2", CONTINUES), prompt(2, 4));
+        local(&shared, "u2", ("s2", FINAL), prompt(2, 6));
+        // Session 1's turn is booked on the prefill worker. The decode worker's host tier
+        // holds four blocks of its prompt: the booking's fetch names them, and the two
+        // lease actions follow it, the release first.
+        let said = Some(("s1", CONTINUES));
+        let actions = shared.booked(Some("tcp://p:1"), 1, "t1", prompt(1, 6), said);
+        assert_eq!(fetched(&actions), blocks(1, 0..4));
+        // The hint as the router sends it to the worker: it numbers the actions and names
+        // the message after the request.
+        let mut hint = dynamo_kv_hints::KvHint::for_request("t1");
+        hint.append_numbered(actions).unwrap();
+        let wire = serde_json::json!({
+            "protocol_version": "0.1",
+            "message_id": "t1",
+            "actions": [
+                {"action_id": "a1", "action_type": "kv.fetch", "action_version": "1.0",
+                 "payload": {"source_control_endpoint": "tcp://d0:1",
+                             "block_hashes": [100, 101, 102, 103]}},
+                {"action_id": "a2", "action_type": "cpu.release", "action_version": "1.0",
+                 "payload": {"lease_id": "kvcr-peer-fetch:s2"}},
+                {"action_id": "a3", "action_type": "cpu.retain", "action_version": "1.0",
+                 "payload": {"lease_id": "kvcr-peer-fetch:s1", "ttl_s": 300.0}},
+            ],
+        });
+        assert_eq!(serde_json::to_value(&hint).unwrap(), wire);
+        // The seconds are a number with a fraction on the wire, which the host tier takes.
+        assert!(
+            serde_json::to_string(&hint)
+                .unwrap()
+                .contains(r#""ttl_s":300.0"#)
+        );
+    }
+
+    #[test]
+    fn with_two_prefill_workers_a_lease_is_released_on_the_worker_that_holds_it() {
+        let mut config = two_prefill(0);
+        config.host_lease = true;
+        config.validate().unwrap();
+        let shared = unseen(config);
+        let (first, second, decode) = ("tcp://prefill:1", "tcp://prefill1:1", "tcp://decode:1");
+        let turn = |id: &str, prefill: &str, said: (&str, Option<bool>), len: u64| {
+            let on_prefill = shared.booked(Some(prefill), 1, id, prompt(1, len), Some(said));
+            shared.booked(Some(decode), 3, id, prompt(1, len), Some(said));
+            leased(&on_prefill)
+        };
+        // Two turns of one session run on the two prefill workers: each worker's host tier
+        // is asked for a lease of the session's name.
+        assert_eq!(turn("t1", first, ("s1", CONTINUES), 4), vec![retain("s1")]);
+        assert_eq!(turn("t2", second, ("s1", CONTINUES), 6), vec![retain("s1")]);
+        assert_eq!(
+            leases(&shared),
+            vec![
+                ("s1".to_string(), 0, 4, false, None),
+                ("s1".to_string(), 1, 6, false, None)
+            ]
+        );
+        // The session ends on its decode worker: both are due.
+        let said = Some(("s1", FINAL));
+        let ended = shared.booked(Some(decode), 3, "t3", prompt(1, 8), said);
+        assert!(ended.is_empty());
+        let due = |shared: &Shared| {
+            let leases = leases(shared);
+            leases.iter().filter(|lease| lease.4.is_some()).count()
+        };
+        assert_eq!(due(&shared), 2);
+        // It sends again and says `false`: the release is taken back on both workers, not
+        // only on the one that the request is booked on.
+        assert_eq!(turn("t4", second, ("s1", CONTINUES), 8), vec![retain("s1")]);
+        assert_eq!((due(&shared), shared.state.lock().leased.kept), (0, 2));
+        // It ends again, and each lease is released by a request that is booked on the
+        // worker that holds it.
+        let ended = shared.booked(Some(decode), 3, "t5", prompt(1, 8), said);
+        assert!(ended.is_empty());
+        assert_eq!(due(&shared), 2);
+        let on_second = shared.actions(Some(second), 2, "o1", vec![9001]);
+        assert_eq!(leased(&on_second), vec![release("s1")]);
+        assert_eq!(
+            leases(&shared),
+            vec![("s1".to_string(), 0, 4, false, Some(Due::Ended))]
+        );
+        assert!(leased(&shared.actions(Some(second), 2, "o2", vec![9001])).is_empty());
+        let on_first = shared.actions(Some(first), 1, "o3", vec![9001]);
+        assert_eq!(leased(&on_first), vec![release("s1")]);
+        assert!(leases(&shared).is_empty());
+    }
+
+    #[test]
+    fn at_most_max_leases_are_remembered() {
+        let config = leasing(1, |_| {});
+        let start = Instant::now();
+        let mut state = State::new(config.workers.len());
+        let on_prefill = (Booked::Prefill, Some(P));
+        // One session more than the bound asks, each a millisecond after the one before.
+        for session in 0..=MAX_LEASES as u64 {
+            let id = format!("s{session}");
+            let said = words(&id, CONTINUES, None);
+            let now = start + Duration::from_millis(session);
+            let carried = state.lease_booked(&config, on_prefill, said, &id, &[session], 32, now);
+            assert_eq!(carried.asked, Some(false));
+        }
+        // The lease nearest its end went, which is the first one, and the host tier ends it
+        // by itself when its time is over.
+        assert_eq!(
+            (state.leases.len(), state.leased.forgotten),
+            (MAX_LEASES, 1)
+        );
+        assert!(state.leases.iter().all(|lease| lease.session != "s0"));
+        assert_eq!(state.leases[0].session, "s1");
+        assert_eq!(state.leased.asked, MAX_LEASES as u64 + 1);
     }
 }
