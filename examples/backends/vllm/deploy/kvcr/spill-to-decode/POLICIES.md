@@ -100,8 +100,9 @@ soon, before the prefix is pushed out.
   little and made the 90th percentile longer, because the large request that was released
   holds the prefill worker while cheaper ones wait. With the preset `hold-on-announcement`
   on the same setup it shortened the longest waits as much and did not lower the output;
-  with more client slots it lowered that preset's output too (section 3, "Hold on
-  announcement"). The comparison of section 6 runs without it.
+  with more client slots and short outputs it lowered that preset's output too, and with
+  outputs at their recorded length it did not (section 3, "Hold on announcement"). The
+  comparison of section 6 runs without it.
 - With this queue a turn's prefix is usually still on the prefill worker's GPU when the turn
   runs, which leaves a hint policy less to fetch or move.
 
@@ -409,6 +410,12 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   the sessions that are alive. `ANNOUNCE_TTL_MS` bounds that. It has to be longer than the
   real gap between a session's turns, as for the other harness presets, and not much
   longer.
+- That gap is not the harness's alone. A session's next turn waits behind the turns of the
+  other sessions, so the gap grows with the length of the outputs and with the number of
+  sessions that share the workers. A lease that ends before its turn protects nothing, and
+  the turn computes its prompt again. The plugin's `leases` line counts such leases under
+  `lapsed`: a count that keeps growing while the sessions are alive says that
+  `ANNOUNCE_TTL_MS` is too short for the load. This was seen on GPUs (below).
 - A release needs a later request on the same prefill worker to carry it. On an idle
   worker it waits, and the lease ends by its time.
 - The plugin does not use the next turn's size or the reuse limit here: a request that says
@@ -453,8 +460,18 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   lowered the preset's output clearly, and a longer deadline brought no more output
   back: the price of the deadline grows with the number of requests in flight. And a
   higher `LOCAL_PREFILL_TOKENS`, which helps the no-hint setup with short outputs,
-  brought the preset nothing. One model, short outputs and a few clients say little
-  about another load. `bench/compare-policies.sh` (section 6) measures the presets
+  brought the preset nothing. Further trials ran the workload with outputs at their
+  recorded length, where generating takes more of the time than computing prompts. The
+  preset still led the best no-hint setup in output, by less than with short outputs,
+  and its median time to first token was much shorter. That held with a few and with
+  more client slots, and on a second model. The preset with pools had no clear lead
+  there. With more client slots the deadline then bounded the longest waits and did not
+  lower the output. On the second model the default `ANNOUNCE_TTL_MS` was shorter than
+  the gap between a session's turns, which had grown with the outputs: a large part of
+  the leases ended before their turn and the preset kept only part of its lead. With a
+  longer time few leases ended early and the lead was whole. Two models and one
+  workload say little about another load. `bench/compare-policies.sh` (section 6)
+  measures the presets
   on yours, each with its own memory split and with 32 client slots unless `CONCURRENCY`
   says otherwise; a no-hint baseline with its memory on the prefill worker, or a pool
   preset with another split, needs `run_arms.sh` (section 6, "Memory"). The plugin's part
