@@ -3202,12 +3202,22 @@ impl State {
 
     /// Free slots in a worker's pool, counting blocks on their way in.
     fn room(&self, config: &Config, worker: usize) -> usize {
-        usize::try_from(self.slack(config, worker)).unwrap_or(0)
+        config.workers[worker]
+            .pool_blocks
+            .saturating_sub(self.workers[worker].pool + self.promised(config, worker))
     }
 
     /// `room` before it is cut off at nothing: below zero by the blocks on their way into
-    /// the pool that it has no free slot for.
+    /// the pool that it has no free slot for. Only `room_counts_drops` reads it.
     fn slack(&self, config: &Config, worker: usize) -> i64 {
+        // A count that the signed one cannot hold stops at its largest value.
+        let signed = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
+        let taken = self.workers[worker].pool + self.promised(config, worker);
+        signed(config.workers[worker].pool_blocks) - signed(taken)
+    }
+
+    /// The blocks on their way into a worker's pool, which its inventory does not show yet.
+    fn promised(&self, config: &Config, worker: usize) -> usize {
         // A block named in a move to this pool may be in it already: a copy the move only
         // drops at its source, or a block that has landed while the source's drop is not
         // confirmed. The older modes count it a second time. That is one block there and a whole
@@ -3233,8 +3243,7 @@ impl State {
             .keys()
             .filter(|hash| self.arriving(config, worker, hash))
             .count();
-        let taken = self.workers[worker].pool + incoming + landing;
-        config.workers[worker].pool_blocks as i64 - taken as i64
+        incoming + landing
     }
 
     /// With `direct`: the blocks `worker`'s pool has been told to drop and has not yet
@@ -13605,6 +13614,24 @@ mod tests {
             sent(true),
             vec![(2, vec![(Kind::Prefetch, 0, blocks(1, 0..4))])]
         );
+    }
+
+    /// A pool with more slots than a signed 64-bit count holds: no real pool, but a size
+    /// the parameter takes. Its room is counted without a sign, as it was before the signed
+    /// count that `room_counts_drops` reads, and that count stops at its largest value.
+    #[test]
+    fn the_room_of_a_pool_larger_than_a_signed_count_is_what_it_was() {
+        for pool_blocks in [1usize << 63, usize::MAX] {
+            let mut value = parameters(1, 10);
+            value["workers"][0]["pool_blocks"] = (pool_blocks as u64).into();
+            let config: Config = serde_json::from_value(value).unwrap();
+            config.validate().unwrap();
+            let mut state = known(&config, 1, 8);
+            state.store(P, &blocks(1, 0..4), POOL, Instant::now());
+            assert_eq!(state.room(&config, P), pool_blocks - 4);
+            assert!(state.slack(&config, P) >= i64::MAX - 4);
+            assert_eq!(state.fillable(&config, P), pool_blocks - 4);
+        }
     }
 
     // The host-tier lease (`host_lease`).
