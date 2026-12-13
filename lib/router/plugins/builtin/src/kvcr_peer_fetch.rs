@@ -223,6 +223,28 @@
 //!   request's limit takes that tail back at its first booking, and the limit of that
 //!   session is not read again.
 //!
+//! Two parameters more are for workers whose events reach the plugin late. Each is off unless
+//! asked for, and with both off the plugin decides as it did before them.
+//!
+//! - `landing_timeout_ms`: how long a moved block counts as in the pool it went to, once its
+//!   source pool has reported the drop and until that pool reports the block. Unset, it is
+//!   five seconds. A prefill pool whose store events come later than this is sent more
+//!   blocks than it has slots for, and KVCR makes the room by evicting prefixes that are
+//!   needed. A longer time has a price: a block that its source had lost before it was asked
+//!   never arrives, and holds its slot until the time is over. So it is for workers whose
+//!   decode pools report what they evict promptly. It is never longer than
+//!   `transfer_timeout_ms`.
+//! - `room_counts_drops`: what is sent into a prefill pool is sized by its free slots and
+//!   the slots that the plugin's own `kv.invalidate` actions for that pool, not yet
+//!   confirmed, are freeing. Without it a prefix is sent only when the pool's events show
+//!   the slots free: with `direct` one engine step of the prefill worker later, and as much
+//!   later again as its events are late. The room is counted before it is cut off at
+//!   nothing, so the slots already promised to blocks on their way in are taken off the
+//!   slots being freed, both when a send is sized and when the pool's next drops are. It
+//!   needs `landing_timeout_ms` of at least `transfer_timeout_ms`: it fills a slot as soon
+//!   as the slot is being freed, so a slot that a late store event leaves looking free is
+//!   filled at once, and with the shorter time it does worse than the plugin without it.
+//!
 //! The plugin follows every worker's vLLM KV-event stream, because the router's index keeps
 //! no engine hashes and drops KVCR-owned blocks. Events are also its only evidence that a move
 //! or a prefetch finished.
@@ -230,7 +252,8 @@
 //! Every booking logs one `plan` line: what the booked worker holds of the prompt in each
 //! tier, the peer and what it holds, what the fetch names and adds, or why there is no fetch.
 //! The `inventory` line every 30 s ends with the direct sends taken and refused and with how
-//! long moves, prefetches and invalidations took from being named to being confirmed.
+//! long moves, prefetches and invalidations took from being named to being confirmed. With
+//! `landing_timeout_ms` it goes on with what became of the moved blocks after that.
 //!
 //! Scope of this proof of concept: one model per frontend, DP rank 0, plain-text prompts.
 
@@ -273,7 +296,8 @@ const SEND_HWM: i32 = 8;
 /// That keeps an envelope far below the 16 MiB above which KVCR drops it.
 const MAX_ENVELOPE_BLOCKS: usize = 1 << 13;
 /// How long a moved block that its source pool has dropped may take to show in the pool it
-/// went to. The two events come from two workers' streams, so the second can lag the first.
+/// went to, unless `landing_timeout_ms` says another time. The two events come from two
+/// workers' streams, so the second can lag the first.
 /// A block the source had lost before it was asked never shows, and is forgotten after this.
 const LANDING_TIMEOUT: Duration = Duration::from_secs(5);
 /// With `prefetch_booked`: how long a request may take from its prefill booking to its decode
@@ -497,6 +521,20 @@ struct Config {
     /// `x-claude-code-` or `x-codex-`. Empty is off.
     #[serde(default)]
     reuse_limit_header: String,
+    /// With `prefetch_over_gpu` or `prefetch_booked`: for how many milliseconds a moved
+    /// block counts as in the pool it went to, after its source pool has dropped it and
+    /// until that pool reports it. Unset is five seconds, and it is never longer than
+    /// `transfer_timeout_ms`. For a prefill worker whose store events can come later than
+    /// five seconds: its pool is otherwise sent more blocks than it has slots for. A block
+    /// that its source had lost before it was asked holds its slot for this long.
+    #[serde(default)]
+    landing_timeout_ms: Option<u64>,
+    /// With `prefetch` and `direct`: size what is sent into a prefill pool by its free slots
+    /// and the slots that its own invalidations in flight are freeing, less the blocks
+    /// already on their way in, so that a prefix does not wait for the events that confirm
+    /// the drops. Needs `landing_timeout_ms` of at least `transfer_timeout_ms`.
+    #[serde(default)]
+    room_counts_drops: bool,
 }
 
 fn default_drop_grace_ms() -> u64 {
@@ -756,6 +794,41 @@ impl Config {
                 return Err("reuse_limit_header must not be next_turn_header's name".into());
             }
         }
+        // A moved block counts as landing only with these two switches, so without them the
+        // time would be ignored in silence. No time at all gives every moved block's slot
+        // away a second time.
+        if let Some(landing) = self.landing_timeout_ms {
+            if landing == 0 {
+                return Err("landing_timeout_ms must be positive".into());
+            }
+            if !self.prefetch_over_gpu && !self.prefetch_booked {
+                return Err("landing_timeout_ms needs prefetch_over_gpu or prefetch_booked".into());
+            }
+        }
+        if self.room_counts_drops {
+            if !self.prefetch {
+                return Err("room_counts_drops needs prefetch".into());
+            }
+            // Only with `direct` does an invalidation run with no request, and only then are
+            // the blocks a pool is dropping counted.
+            if !self.direct {
+                return Err("room_counts_drops needs direct".into());
+            }
+            // It fills a slot as soon as the slot is being freed. With a landing time below
+            // the transfer timeout, a moved block whose store event is only late gives its
+            // slot away, the pool is sent more than it holds, and KVCR evicts what is needed:
+            // worse than without the switch.
+            if self
+                .landing_timeout_ms
+                .is_none_or(|landing| landing < self.transfer_timeout_ms)
+            {
+                return Err(format!(
+                    "room_counts_drops needs landing_timeout_ms of at least transfer_timeout_ms \
+                     ({})",
+                    self.transfer_timeout_ms
+                ));
+            }
+        }
         if self.direct {
             if self.direct_tick_ms == 0 {
                 return Err("direct_tick_ms must be positive".into());
@@ -773,6 +846,16 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// How long a moved block that its source pool has dropped counts as in the pool it
+    /// went to: `landing_timeout_ms`, or five seconds, and never longer than a transfer is
+    /// waited for.
+    fn landing(&self) -> Duration {
+        let landing = self
+            .landing_timeout_ms
+            .map_or(LANDING_TIMEOUT, Duration::from_millis);
+        landing.min(Duration::from_millis(self.transfer_timeout_ms))
     }
 }
 
@@ -816,6 +899,12 @@ struct Counters {
     move_wait: Wait,
     prefetch_wait: Wait,
     invalidate_wait: Wait,
+    /// How long moved blocks took from their source pool's drop to the store event of the
+    /// pool they went to, and the moved blocks forgotten because that event did not come
+    /// within the landing time. They are on the inventory line only with
+    /// `landing_timeout_ms`.
+    landing_wait: Wait,
+    landing_expired: u64,
 }
 
 impl Counters {
@@ -827,10 +916,7 @@ impl Counters {
             Kind::Prefetch => &mut self.prefetch_wait,
             Kind::Invalidate => &mut self.invalidate_wait,
         };
-        let waited = waited.as_millis() as u64;
-        wait.blocks += 1;
-        wait.total_ms += waited;
-        wait.max_ms = wait.max_ms.max(waited);
+        wait.add(waited);
     }
 }
 
@@ -845,6 +931,14 @@ struct Wait {
 impl Wait {
     fn mean_ms(&self) -> u64 {
         self.total_ms / self.blocks.max(1)
+    }
+
+    /// One more block, whose event came `waited` after what it is timed from.
+    fn add(&mut self, waited: Duration) {
+        let waited = waited.as_millis() as u64;
+        self.blocks += 1;
+        self.total_ms += waited;
+        self.max_ms = self.max_ms.max(waited);
     }
 }
 
@@ -877,6 +971,10 @@ struct Worker {
     /// With `no_retain`: the marks a booking on this worker carried within `MARK_SETTLE`,
     /// with the time of the booking.
     rode: HashMap<u64, Instant>,
+    /// Blocks its pool dropped that no move or invalidation in flight had named: what KVCR
+    /// evicted by itself, and what an action dropped after it had been forgotten. It is on
+    /// the inventory line only with `landing_timeout_ms`, for the prefill workers.
+    unasked: u64,
 }
 
 /// When a booked request's prompt last covered a block, and where the block sits in it.
@@ -1296,8 +1394,11 @@ impl State {
             }
             state.pool += 1;
             // A moved block that its source had dropped has now arrived.
-            if self.landing.get(&hash).is_some_and(|(to, _)| *to == worker) {
-                self.landing.remove(&hash);
+            if self.landing.get(&hash).is_some_and(|(to, _)| *to == worker)
+                && let Some((_, dropped)) = self.landing.remove(&hash)
+            {
+                let waited = now.saturating_duration_since(dropped);
+                self.counters.landing_wait.add(waited);
             }
             if !self.meta.contains_key(&hash) {
                 let meta = self.arrival(hash, now);
@@ -1387,6 +1488,9 @@ impl State {
                 if transfer.kind == Kind::Move && !there {
                     self.landing.insert(*hash, (transfer.to, now));
                 }
+            } else {
+                // Nobody asked for it in an action that is still waited for.
+                self.workers[worker].unasked += 1;
             }
         }
     }
@@ -1437,9 +1541,11 @@ impl State {
             .retain(|_, transfer| now.duration_since(transfer.at) < timeout);
         self.counters.expired_blocks += (before - self.transfers.len()) as u64;
         // A moved block the source had lost before it was asked never arrives.
-        let landing = timeout.min(LANDING_TIMEOUT);
+        let landing = config.landing();
+        let before = self.landing.len();
         self.landing
             .retain(|_, (_, at)| now.saturating_duration_since(*at) < landing);
+        self.counters.landing_expired += (before - self.landing.len()) as u64;
         let ttl = Duration::from_millis(config.waiting_ttl_ms);
         while self
             .waiting
@@ -2672,6 +2778,12 @@ impl State {
 
     /// Free slots in a worker's pool, counting blocks on their way in.
     fn room(&self, config: &Config, worker: usize) -> usize {
+        usize::try_from(self.slack(config, worker)).unwrap_or(0)
+    }
+
+    /// `room` before it is cut off at nothing: below zero by the blocks on their way into
+    /// the pool that it has no free slot for.
+    fn slack(&self, config: &Config, worker: usize) -> i64 {
         // A block named in a move to this pool may be in it already: a copy the move only
         // drops at its source, or a block that has landed while the source's drop is not
         // confirmed. The older modes count it a second time. That is one block there and a whole
@@ -2697,9 +2809,30 @@ impl State {
             .keys()
             .filter(|hash| self.arriving(config, worker, hash))
             .count();
-        config.workers[worker]
-            .pool_blocks
-            .saturating_sub(self.workers[worker].pool + incoming + landing)
+        let taken = self.workers[worker].pool + incoming + landing;
+        config.workers[worker].pool_blocks as i64 - taken as i64
+    }
+
+    /// With `direct`: the blocks `worker`'s pool has been told to drop and has not yet
+    /// reported as dropped.
+    fn freeing(&self, worker: usize) -> usize {
+        self.transfers
+            .values()
+            .filter(|transfer| transfer.kind == Kind::Invalidate && transfer.from == worker)
+            .count()
+    }
+
+    /// The slots of `worker`'s pool that blocks may be sent into now: its free slots. With
+    /// `room_counts_drops`, also the slots that its invalidations in flight are freeing, less
+    /// the blocks on their way in that its free slots do not cover.
+    fn fillable(&self, config: &Config, worker: usize) -> usize {
+        match config.room_counts_drops {
+            true => {
+                let free = self.slack(config, worker) + self.freeing(worker) as i64;
+                usize::try_from(free).unwrap_or(0)
+            }
+            false => self.room(config, worker),
+        }
     }
 
     /// How many blocks one more round of actions may name.
@@ -2818,7 +2951,9 @@ impl State {
     }
 
     /// The prefill pool that prefetched prefixes go to: with several, the one with the most
-    /// free room, and the first of equals. Not one whose worker takes no envelope.
+    /// free room, and the first of equals. Not one whose worker takes no envelope. With
+    /// `room_counts_drops` the room a pool is making counts, so that the pool that was told
+    /// to drop blocks for a prefix is the one the prefix is sent to.
     fn prefetch_target(&self, config: &Config) -> Option<usize> {
         (0..self.workers.len())
             .filter(|&worker| {
@@ -2826,7 +2961,7 @@ impl State {
                     && config.workers[worker].pool_blocks > 0
                     && !self.workers[worker].refusing
             })
-            .max_by_key(|&worker| (self.room(config, worker), Reverse(worker)))
+            .max_by_key(|&worker| (self.fillable(config, worker), Reverse(worker)))
     }
 
     /// Blocks in `source`'s pool that requests waiting for their prefill hop will need on a
@@ -2922,7 +3057,9 @@ impl State {
             }
         }
         // Only into free slots: KVCR would make room by dropping the oldest prefix there, and
-        // what leaves that pool is decided in `make_room`.
+        // what leaves that pool is decided in `make_room`. With `room_counts_drops`, also
+        // into the slots that `make_room` is freeing: the drop runs when the pool's KVCR
+        // takes it, and only the event that reports it waits for the engine.
         let mut rooms: HashMap<usize, usize> = HashMap::new();
         let mut left = self.allowance(config, *budget);
         // The blocks for each pool, the pools in the order they were first picked for. One
@@ -2955,7 +3092,7 @@ impl State {
             };
             let room = rooms
                 .entry(target)
-                .or_insert_with(|| self.room(config, target));
+                .or_insert_with(|| self.fillable(config, target));
             // An announced prompt leaves the headroom free. `make_room` would restore it by
             // dropping announced blocks, the ones that had just been copied in.
             let floor = match index < requests {
@@ -3124,18 +3261,24 @@ impl State {
         // then the blocks already being dropped here count as the room they will make, or
         // every round would name as many victims again.
         let freeing = match config.direct {
-            true => self
-                .transfers
-                .values()
-                .filter(|transfer| transfer.kind == Kind::Invalidate && transfer.from == worker)
-                .count(),
+            true => self.freeing(worker),
             false => 0,
         };
-        let free = self.room(config, worker) + freeing;
+        // With `room_counts_drops` a slot that is being freed may already be promised to a
+        // block on its way in, so the room is not cut off at nothing before the two are
+        // added: a pool that is promised more than its free slots drops that much more. Cut
+        // off first, the promised slots would count as free a second time, too little would
+        // be dropped, and KVCR would make the room by itself.
+        let room = match config.room_counts_drops {
+            true => self.slack(config, worker),
+            false => self.room(config, worker) as i64,
+        };
+        let free = room + freeing as i64;
+        let lacking = |want: usize| usize::try_from(want as i64 - free).unwrap_or(0);
         // What the requests that are here and the headroom lack, and with it what the
         // announced prompts lack.
-        let short = (wanted + config.pool_headroom_blocks).saturating_sub(free);
-        let hoped = (wanted + hoped.len() + config.pool_headroom_blocks).saturating_sub(free);
+        let short = lacking(wanted + config.pool_headroom_blocks);
+        let hoped = lacking(wanted + hoped.len() + config.pool_headroom_blocks);
         let allowance = self.allowance(config, *budget);
         let limit = hoped.min(allowance);
         if limit == 0 {
@@ -3581,7 +3724,7 @@ impl State {
             })
             .collect();
         let c = &self.counters;
-        format!(
+        let line = format!(
             "{} | bookings {} decode_hops {} fetch_hints {} fetch_blocks {} insure_hints {} credits {} \
              credit_blocks {} move_hints {} moved_blocks {} duplicates {} prefetch_hints {} \
              prefetch_blocks {} invalidate_hints {} invalidated_blocks {} confirmed {} expired {} \
@@ -3620,6 +3763,34 @@ impl State {
             c.prefetch_wait.max_ms,
             c.invalidate_wait.mean_ms(),
             c.invalidate_wait.max_ms,
+        );
+        self.landings(config, line)
+    }
+
+    /// The inventory line with what became of the moved blocks after it, only with
+    /// `landing_timeout_ms`, so that the line of an arm without it is unchanged. `landing`
+    /// are the moved blocks that count as in the pool they went to and are not reported
+    /// there yet. `landed` were reported, the times are from their source pool's drop to that
+    /// report, and `landing_expired` were forgotten unreported. `prefill_unasked_drops` are
+    /// the blocks that prefill pools dropped and no action in flight had named: with a
+    /// prefill worker that stores nothing itself, what KVCR evicted from a pool that was
+    /// sent more than it had room for.
+    fn landings(&self, config: &Config, line: String) -> String {
+        if config.landing_timeout_ms.is_none() {
+            return line;
+        }
+        let prefill = self.workers.iter().zip(&config.workers);
+        let prefill = prefill.filter(|(_, named)| named.role == Role::Prefill);
+        let unasked: u64 = prefill.map(|(worker, _)| worker.unasked).sum();
+        let c = &self.counters;
+        format!(
+            "{line} landing {} landed {} landing_expired {} landing_mean_ms {} \
+             landing_max_ms {} prefill_unasked_drops {unasked}",
+            self.landing.len(),
+            c.landing_wait.blocks,
+            c.landing_expired,
+            c.landing_wait.mean_ms(),
+            c.landing_wait.max_ms,
         )
     }
 
@@ -12411,5 +12582,435 @@ mod tests {
         state.expire(&config, start + secs(7));
         assert_eq!(tails(&state), vec![("a".to_string(), 6, blocks(1, 6..8))]);
         assert_eq!(dropped(&mut state, &config, D, start + secs(20)), vec![107, 106]);
+    }
+
+    // `landing_timeout_ms` and `room_counts_drops`.
+
+    /// `moving` with a prefill pool that is sent into the room its drops in flight are
+    /// making, and the landing time that this needs.
+    fn ahead(decodes: usize, switch: impl Fn(&mut Config)) -> Config {
+        moving(decodes, |config| {
+            config.prefetch_over_gpu = true;
+            config.landing_timeout_ms = Some(config.transfer_timeout_ms);
+            config.room_counts_drops = true;
+            switch(config);
+        })
+    }
+
+    #[test]
+    fn the_landing_time_and_room_counts_drops_are_off_unless_asked_for_and_are_checked() {
+        let config: Config = serde_json::from_value(parameters(1, 10)).unwrap();
+        assert_eq!(config.landing_timeout_ms, None);
+        assert!(!config.room_counts_drops);
+        assert_eq!(config.landing(), LANDING_TIMEOUT);
+        // Prefixes sent ahead, straight to KVCR, also when the prefill GPU holds them.
+        let sends = |v: &mut serde_json::Value| {
+            v["prefetch"] = true.into();
+            v["local_prefill_tokens"] = 2048.into();
+            v["direct"] = true.into();
+            v["prefetch_over_gpu"] = true.into();
+        };
+        // The landing time is read only where a moved block counts as landing, and it is a
+        // whole number of milliseconds above 0.
+        assert_eq!(
+            check(|v| v["landing_timeout_ms"] = 30_000.into()),
+            Err("landing_timeout_ms needs prefetch_over_gpu or prefetch_booked".to_string())
+        );
+        for switch in ["prefetch_over_gpu", "prefetch_booked"] {
+            assert!(
+                check(|v| {
+                    sends(v);
+                    v["prefetch_over_gpu"] = false.into();
+                    v[switch] = true.into();
+                    v["landing_timeout_ms"] = 30_000.into();
+                })
+                .is_ok()
+            );
+        }
+        assert_eq!(
+            check(|v| {
+                sends(v);
+                v["landing_timeout_ms"] = 0.into();
+            }),
+            Err("landing_timeout_ms must be positive".to_string())
+        );
+        for wrong in [
+            serde_json::json!(true),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            assert!(
+                check(|v| {
+                    sends(v);
+                    v["landing_timeout_ms"] = wrong.clone();
+                })
+                .is_err()
+            );
+        }
+        // It is never longer than a transfer is waited for, as before.
+        let landing = |landing: Option<u64>, timeout: u64| {
+            let mut config: Config = serde_json::from_value(parameters(1, 10)).unwrap();
+            config.landing_timeout_ms = landing;
+            config.transfer_timeout_ms = timeout;
+            config.landing()
+        };
+        assert_eq!(landing(Some(20_000), 30_000), secs(20));
+        assert_eq!(landing(Some(60_000), 30_000), secs(30));
+        assert_eq!(landing(None, 2_000), secs(2));
+
+        // Room counted from drops in flight needs prefixes that are sent ahead, straight to
+        // KVCR.
+        assert_eq!(
+            check(|v| v["room_counts_drops"] = true.into()),
+            Err("room_counts_drops needs prefetch".to_string())
+        );
+        assert_eq!(
+            check(|v| {
+                sends(v);
+                v["direct"] = false.into();
+                v["landing_timeout_ms"] = 30_000.into();
+                v["room_counts_drops"] = true.into();
+            }),
+            Err("room_counts_drops needs direct".to_string())
+        );
+        // And never a landing time below the transfer timeout: not the five seconds of a
+        // plugin that is told nothing, and not a time that the transfer timeout was raised
+        // above.
+        let short = |timeout: u64| {
+            Err(format!(
+                "room_counts_drops needs landing_timeout_ms of at least transfer_timeout_ms \
+                 ({timeout})"
+            ))
+        };
+        assert_eq!(
+            check(|v| {
+                sends(v);
+                v["room_counts_drops"] = true.into();
+            }),
+            short(30_000)
+        );
+        assert_eq!(
+            check(|v| {
+                sends(v);
+                v["landing_timeout_ms"] = 29_999.into();
+                v["room_counts_drops"] = true.into();
+            }),
+            short(30_000)
+        );
+        assert_eq!(
+            check(|v| {
+                sends(v);
+                v["landing_timeout_ms"] = 30_000.into();
+                v["transfer_timeout_ms"] = 60_000.into();
+                v["room_counts_drops"] = true.into();
+            }),
+            short(60_000)
+        );
+        assert!(
+            check(|v| {
+                sends(v);
+                v["landing_timeout_ms"] = 30_000.into();
+                v["room_counts_drops"] = true.into();
+            })
+            .is_ok()
+        );
+        // Only `true` and `false` are taken.
+        assert!(check(|v| v["room_counts_drops"] = 1.into()).is_err());
+        // Both in a parameter string as a launcher passes it, on top of its own.
+        let arm = concat!(
+            r#"{"insure":true,"prefetch":true,"prefetch_moves":true,"pool_headroom_blocks":128,"#,
+            r#""waiting_ttl_ms":600000,"max_actions_per_booking":8,"max_inflight_blocks":1024,"#,
+            r#""direct":true,"prefetch_over_gpu":true,"prefetch_booked":true,"#,
+            r#""release_promoted":true,"landing_timeout_ms":30000,"room_counts_drops":true}"#,
+        );
+        let mut value = parameters(1, 404);
+        value["workers"][0]["pool_blocks"] = 5252.into();
+        value["local_prefill_tokens"] = 4332.into();
+        let arm: serde_json::Value = serde_json::from_str(arm).unwrap();
+        for (key, setting) in arm.as_object().unwrap() {
+            value[key.as_str()] = setting.clone();
+        }
+        let config: Config = serde_json::from_value(value).unwrap();
+        config.validate().unwrap();
+        assert!(config.room_counts_drops);
+        assert_eq!(config.landing(), secs(30));
+    }
+
+    #[test]
+    fn the_landing_time_is_a_parameter() {
+        let start = Instant::now();
+        let first = vec![(D, vec![(Kind::Move, P, blocks(1, 0..4))])];
+        // The state of `with_either_switch_a_moved_block_keeps_its_slot_until_its_pool_reports_it`:
+        // four moved blocks that the decode pool has dropped and the prefill pool has not
+        // reported, with a second request waiting for their slots. Whether the slots are
+        // still taken `before` and are given back `after`.
+        let gives_back = |landing: Option<u64>, timeout: u64, (before, after): (u64, u64)| {
+            let config = moving(1, |config| {
+                config.prefetch_over_gpu = true;
+                config.landing_timeout_ms = landing;
+                config.transfer_timeout_ms = timeout;
+            });
+            let shared = two_waiting_for_four_slots(config, true);
+            let config = &shared.config;
+            assert_eq!(shared.round(1, &mut |_, _| true), first);
+            let mut state = shared.state.lock();
+            state.removed(D, &blocks(1, 0..4), POOL, start);
+            state.expire(config, start + Duration::from_millis(before));
+            let taken = (state.landing.len(), state.room(config, P)) == (4, 0);
+            let none_yet = state.counters.landing_expired == 0;
+            state.expire(config, start + Duration::from_millis(after));
+            let given = (state.landing.len(), state.room(config, P)) == (0, 4);
+            taken && none_yet && given && state.counters.landing_expired == 4
+        };
+        // Told nothing, or told five seconds: as before.
+        assert!(gives_back(None, 30_000, (4_999, 5_000)));
+        assert!(gives_back(Some(5_000), 30_000, (4_999, 5_000)));
+        // For a prefill pool whose store events can come later than that.
+        assert!(gives_back(Some(30_000), 30_000, (29_999, 30_000)));
+        assert!(gives_back(Some(1_000), 30_000, (999, 1_000)));
+        // Never longer than a transfer is waited for.
+        assert!(gives_back(Some(60_000), 30_000, (29_999, 30_000)));
+        assert!(gives_back(None, 2_000, (1_999, 2_000)));
+    }
+
+    #[test]
+    fn with_a_landing_time_the_inventory_line_says_what_became_of_the_moved_blocks() {
+        let start = Instant::now();
+        // Four blocks are moved into the prefill pool. The decode pool reports the drop, the
+        // prefill pool reports two of them two seconds later and the other two never, and it
+        // drops a block that no action named. The inventory line four seconds after the
+        // drop and thirty seconds after it.
+        let lines = |landing: Option<u64>| {
+            let config = moving(1, |config| {
+                config.prefetch_over_gpu = true;
+                config.landing_timeout_ms = landing;
+            });
+            let shared = two_waiting_for_four_slots(config, true);
+            let config = &shared.config;
+            assert_eq!(shared.round(1, &mut |_, _| true).len(), 1);
+            let mut state = shared.state.lock();
+            state.removed(D, &blocks(1, 0..4), POOL, start);
+            state.store(P, &blocks(1, 0..2), POOL, start + secs(2));
+            state.removed(P, &blocks(3, 5..6), POOL, start + secs(3));
+            state.expire(config, start + secs(4));
+            let early = state.summary(config);
+            state.expire(config, start + secs(30));
+            (early, state.summary(config))
+        };
+        // Without the parameter the line is the one it was.
+        let (early, late) = lines(None);
+        assert!(early.ends_with(" invalidate_confirm_mean_ms 0 invalidate_confirm_max_ms 0"));
+        // With it the new fields follow the old ones: two blocks are landing still, two
+        // have landed after two seconds, and the prefill pool dropped one block unasked.
+        let landing = "landing_mean_ms 2000 landing_max_ms 2000 prefill_unasked_drops 1";
+        assert_eq!(
+            lines(Some(30_000)).0,
+            format!("{early} landing 2 landed 2 landing_expired 0 {landing}")
+        );
+        // The two that never came are forgotten when the landing time is over.
+        assert_eq!(
+            lines(Some(30_000)).1,
+            format!("{late} landing 0 landed 2 landing_expired 2 {landing}")
+        );
+        assert_eq!(
+            lines(Some(5_000)).1,
+            format!("{late} landing 0 landed 2 landing_expired 2 {landing}")
+        );
+    }
+
+    #[test]
+    fn with_room_counts_drops_a_prefix_is_sent_in_the_round_that_makes_its_room() {
+        // The state of `with_direct_room_for_a_waiting_prefix_is_made_once_and_then_filled`:
+        // a waiting request's four blocks in the decode pool, and a prefill pool full of
+        // blocks nobody needs.
+        let waiting_for_a_full_pool = |config: Config| {
+            let now = Instant::now();
+            let mut state = known(&config, 1, 8);
+            state.store(D, &blocks(1, 0..4), POOL, now);
+            let others: Vec<u64> = (901..=910).collect();
+            state.store(P, &others, POOL, now);
+            let waiting = prompt(1, 8);
+            state.credit(&config, &query("a", 5, &waiting, 0), now);
+            assert_eq!(state.waiting.len(), 1);
+            Shared {
+                config,
+                state: Mutex::new(state),
+            }
+        };
+        let drops = (P, vec![(Kind::Invalidate, P, vec![901, 902, 903, 904])]);
+        let moves = (D, vec![(Kind::Move, P, blocks(1, 0..4))]);
+        // Without the switch the prefix waits for the event that reports the drop.
+        let shared = waiting_for_a_full_pool(moving(1, |config| config.prefetch_over_gpu = true));
+        assert_eq!(shared.round(5, &mut |_, _| true), vec![drops.clone()]);
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        shared.state.lock().remove(P, &[901, 902, 903, 904], POOL);
+        assert_eq!(shared.round(5, &mut |_, _| true), vec![moves.clone()]);
+
+        // With it the prefill pool is told to drop four blocks, and in the same round the
+        // decode pool is told to move the prefix into the slots they leave.
+        let shared = waiting_for_a_full_pool(ahead(1, |_| {}));
+        let config = &shared.config;
+        assert_eq!(shared.round(5, &mut |_, _| true), vec![drops, moves]);
+        // The four slots are made once and filled once, however many rounds pass before
+        // the events come and in whatever order they do.
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        shared.state.lock().remove(P, &[901, 902, 903, 904], POOL);
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        let now = Instant::now();
+        shared.state.lock().removed(D, &blocks(1, 0..4), POOL, now);
+        assert_eq!(shared.state.lock().landing.len(), 4);
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        shared.state.lock().store(P, &blocks(1, 0..4), POOL, now);
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        let state = shared.state.lock();
+        let c = &state.counters;
+        assert_eq!((c.invalidated_blocks, c.moved_blocks), (4, 4));
+        assert_eq!((c.confirmed_blocks, state.transfers.len()), (8, 0));
+        assert_eq!((state.workers[P].pool, state.slack(config, P)), (10, 0));
+        assert_eq!(state.workers[P].unasked, 0);
+    }
+
+    #[test]
+    fn with_room_counts_drops_a_slot_promised_to_a_block_on_its_way_in_is_not_free_again() {
+        let config = ahead(1, |_| {});
+        let now = Instant::now();
+        // Two prefixes of four blocks in the decode pool, and a prefill pool full of blocks
+        // nobody needs. The first request waits.
+        let mut state = known(&config, 2, 8);
+        state.store(D, &blocks(1, 0..4), POOL, now);
+        state.store(D, &blocks(2, 0..4), POOL, now);
+        let others: Vec<u64> = (901..=910).collect();
+        state.store(P, &others, POOL, now);
+        let (first, second) = (prompt(1, 8), prompt(2, 8));
+        state.credit(&config, &query("a", 5, &first, 0), now);
+        let shared = Shared {
+            config,
+            state: Mutex::new(state),
+        };
+        let config = &shared.config;
+        // Four blocks are dropped for it, and its four are sent into their slots.
+        assert_eq!(shared.round(5, &mut |_, _| true).len(), 2);
+        {
+            let mut state = shared.state.lock();
+            // No event has come. The pool has no slot to give, and the four that are being
+            // freed are promised: it is four short, not level.
+            assert_eq!((state.room(config, P), state.freeing(P)), (0, 4));
+            assert_eq!((state.slack(config, P), state.fillable(config, P)), (-4, 0));
+            // The second request starts to wait.
+            state.credit(config, &query("b", 5, &second, 0), now);
+            assert_eq!(state.waiting.len(), 2);
+        }
+        // Its four blocks need four slots more. Counted from a room cut off at nothing, the
+        // four slots being freed would look free again, nothing would be dropped for them,
+        // and eight blocks would be sent into four slots.
+        let sent = shared.round(5, &mut |_, _| true);
+        assert_eq!(
+            sent,
+            vec![
+                (P, vec![(Kind::Invalidate, P, vec![905, 906, 907, 908])]),
+                (D, vec![(Kind::Move, P, blocks(2, 0..4))]),
+            ]
+        );
+        assert!(shared.round(5, &mut |_, _| true).is_empty());
+        // When every event has come the pool is full to the slot, and KVCR had nothing to
+        // evict by itself.
+        let mut state = shared.state.lock();
+        state.remove(P, &[901, 902, 903, 904, 905, 906, 907, 908], POOL);
+        for session in 1..=2 {
+            state.removed(D, &blocks(session, 0..4), POOL, now);
+            state.store(P, &blocks(session, 0..4), POOL, now);
+        }
+        assert!(state.transfers.is_empty() && state.landing.is_empty());
+        assert_eq!((state.workers[P].pool, state.slack(config, P)), (10, 0));
+        assert_eq!(state.workers[P].unasked, 0);
+    }
+
+    #[test]
+    fn with_room_counts_drops_a_moved_block_whose_store_event_is_late_keeps_its_slot() {
+        let start = Instant::now();
+        let first = vec![(D, vec![(Kind::Move, P, blocks(1, 0..4))])];
+        // Four moved blocks that the decode pool dropped six seconds ago and the prefill
+        // pool has not reported, and a second request waiting for four slots. What the
+        // next round sends.
+        let six_seconds_on = |config: Config| {
+            let shared = two_waiting_for_four_slots(config, true);
+            assert_eq!(shared.round(1, &mut |_, _| true), first);
+            {
+                let mut state = shared.state.lock();
+                state.removed(D, &blocks(1, 0..4), POOL, start);
+                state.expire(&shared.config, start + secs(6));
+            }
+            shared.round(1, &mut |_, _| true)
+        };
+        // The blocks are in the prefill pool, unreported: nothing is sent into their slots.
+        assert!(six_seconds_on(ahead(1, |_| {})).is_empty());
+        // What `validate` keeps out. With the five seconds of a plugin that is told nothing
+        // the slots look free and are filled at once: a pool of ten is named fourteen blocks.
+        let mut config = ahead(1, |_| {});
+        config.landing_timeout_ms = None;
+        assert!(config.validate().is_err());
+        assert_eq!(
+            six_seconds_on(config),
+            vec![(D, vec![(Kind::Move, P, blocks(2, 0..4))])]
+        );
+    }
+
+    #[test]
+    fn with_room_counts_drops_a_prefix_goes_to_the_prefill_pool_that_is_making_room() {
+        let start = Instant::now();
+        // Two prefill pools of ten (0 and 1) and a decode pool (2) that holds a waiting
+        // request's four blocks. The first prefill pool is full and has been told to drop
+        // five blocks, which it has not reported. The second has one free slot. What a
+        // round sends.
+        let sent = |counts_drops: bool| {
+            let mut config = two_prefill(10);
+            config.direct = true;
+            config.prefetch_over_gpu = true;
+            if counts_drops {
+                config.landing_timeout_ms = Some(config.transfer_timeout_ms);
+                config.room_counts_drops = true;
+            }
+            config.validate().unwrap();
+            let mut state = known(&config, 1, 6);
+            state.workers[2].router_id = Some(71);
+            state.store(2, &blocks(1, 0..4), POOL, start);
+            let full: Vec<u64> = (901..=910).collect();
+            state.store(0, &full, POOL, start);
+            let nearly: Vec<u64> = (921..=929).collect();
+            state.store(1, &nearly, POOL, start);
+            let (mut budget, mut actions) = (4, Transfers::new());
+            let dropping: Vec<u64> = (901..=905).collect();
+            state.send(
+                &config,
+                (Kind::Invalidate, 0, 0),
+                dropping,
+                &mut budget,
+                start,
+                &mut actions,
+            );
+            let asked = prompt(1, 6);
+            state.credit(&config, &query("a", 71, &asked, 0), start);
+            assert_eq!(state.waiting.len(), 1);
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            shared.round(1, &mut |_, _| true)
+        };
+        // Without the switch the pool with the free slot is the one with the most room: it
+        // is told to drop three blocks more, and one block is sent.
+        assert_eq!(
+            sent(false),
+            vec![
+                (1, vec![(Kind::Invalidate, 1, vec![921, 922, 923])]),
+                (2, vec![(Kind::Prefetch, 1, blocks(1, 0..1))]),
+            ]
+        );
+        // With it the prefix goes whole to the pool that is making the room, and nothing
+        // more is dropped anywhere.
+        assert_eq!(
+            sent(true),
+            vec![(2, vec![(Kind::Prefetch, 0, blocks(1, 0..4))])]
+        );
     }
 }

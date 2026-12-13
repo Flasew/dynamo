@@ -159,6 +159,31 @@ memory.
   computes the prompt again. Fetch suits that case better.
 - With the shortest-first queue held in the router the prefix is usually still on the
   prefill worker's GPU, so the pool is filled and hardly read.
+- It plans from the KV events of both workers and assumes that they are prompt. Two
+  settings are for workers whose events reach the router late. Both are off by default.
+  - `LANDING_TIMEOUT_MS` (the plugin's `landing_timeout_ms`): how long a moved block counts
+    as in the pool it went to before that pool has reported it. The default is five
+    seconds. When the prefill worker's store events are later than that, the plugin counts
+    the blocks' slots as free, sends the pool more blocks than it has slots for, and KVCR
+    evicts prefixes that are needed. A longer time has a price only when the decode worker's
+    events are late too: a block that the decode pool had already evicted when it was asked
+    for then holds a slot of the prefill pool until the time is over.
+  - `ROOM_COUNTS_DROPS=1` (the plugin's `room_counts_drops`): a prefix is sent into the
+    slots the prefill pool is freeing as soon as the pool is told to drop the blocks.
+    Otherwise it is sent when the pool's events report the drop, which is one step of the
+    prefill engine later and as much later again as the events are late. It needs the
+    landing time to be as long as the plugin waits for a transfer (30000 ms), and the
+    preset sets it. With a shorter one it fills a slot that a late store event leaves
+    looking free at once and does worse than the policy without it, so the plugin refuses
+    that combination.
+
+  With either setting the plugin's `inventory` line ends with what became of the moved
+  blocks: `landing` and `landed`, `landing_expired` (not reported within the landing time),
+  `landing_mean_ms` and `landing_max_ms` (from the source pool's drop to the destination's
+  report), and `prefill_unasked_drops` (blocks the prefill pool dropped that the plugin had
+  not asked it to: what KVCR evicted because the pool was sent too much). Both settings
+  come from a simulation of late events and are covered by the plugin's unit tests. They
+  were not measured on GPUs.
 
 These expectations follow from how each policy works. They were tried with one prefill and
 one decode worker only, on a workload chosen to stress the prefill hop (section 6). They say
@@ -359,6 +384,8 @@ that you give explicitly always wins over the preset, and the launcher says so i
 | `KV_BYTES_PER_TOKEN` | `move-invalidate-early` | Bytes of KV one prompt token takes on a worker, for the pool's slot count. Ordinary attention: layers x 2 x KV heads x head size x 2 bytes (bfloat16); Llama 3.1 8B: 32 x 2 x 8 x 128 x 2 = 131072. Models that keep a compressed attention state take less (DeepSeek-V2-Lite: 31104). A worker's log states its host tier's size in blocks, which gives the bytes per block. |
 | `PREFILL_HOST_TIER_GIB`, `DECODE_HOST_TIER_GIB` | `move-invalidate-early` | The part of `MEM_PER_WORKER_GIB` that stays the worker's host tier. Default: room for one prompt of `MAX_MODEL_LEN` tokens, in whole GiB. |
 | `WAITING_TTL_MS` | `move-invalidate-early` | How long a waiting request's prefix is kept for it. Default 600000 in arrival order, 60000 with a shortest-first queue. |
+| `LANDING_TIMEOUT_MS` | `move-invalidate-early` | Optional, for workers whose KV events reach the router late. How long a moved block counts as in the pool it went to before that pool has reported it, in milliseconds. Unset: the plugin's five seconds (section 2). |
+| `ROOM_COUNTS_DROPS` | `move-invalidate-early` | Optional, for the same case. 1: a prefix is sent into the slots the prefill pool is freeing without waiting for the event that reports the drop. Sets `LANDING_TIMEOUT_MS` to 30000 unless it is given, and stops when it is given lower (section 2). |
 | `ANNOUNCE_TTL_MS` | the harness presets | How long an announced prompt is kept for the session's next turn, in milliseconds. Default 300000. It has to follow the real gap between a session's turns (section 3). |
 | `NEXT_TURN_HEADER` | the two next-turn presets | The header with the next turn's size. Default `x-claude-code-next-input-tokens`. |
 | `REUSE_LIMIT_HEADER` | the harness presets | Optional. The header with the reuse limit, such as `x-claude-code-reuse-prefix-tokens`. Unset: no limit is read. |
