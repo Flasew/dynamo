@@ -412,6 +412,17 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
 - The plugin does not use the next turn's size or the reuse limit here: a request that says
   `false` and takes the prefill hop asks for the lease over everything it loaded and
   stored, also when the next turn will stay on the decode worker.
+- A session whose harness sends no header gets no lease, and the tier evicts unleased
+  blocks before leased ones, so that session's prompts are the first to go. Under no hints
+  they would have competed with the others on equal terms: a silent session is served
+  worse here than there. Which eviction policy the tier has then matters, and no one policy
+  is right for every fleet. `arc` evicts blocks it has seen once before blocks it has seen
+  more often. That keeps more of a silent session's prompt, which is read at every turn.
+  It also takes a newly stored prompt's blocks, seen once, before the prompts of sessions
+  that are over, seen often, and an announced prompt has no lease until its request ends.
+  vLLM's default, `lru`, has neither effect. So the preset sets no eviction policy. Give
+  `PREFILL_TIERING_EXTRA='{"eviction_policy":"arc"}'` when a large part of the sessions
+  sends no header, and leave the default when all of them announce.
 - What has been run on GPUs. First a check of the mechanism: with other prompts pushed
   through the prefill worker's host tier meanwhile, the next turn of a leased prompt loaded
   all of its blocks from the tier and the next turn of an unleased prompt none; without
@@ -422,7 +433,13 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   the preset was ahead of the best no-hint setup and of the best preset with pools in
   output, computed the smallest share of prompt tokens on prefill and had the shortest
   tail in time to first token. The same setup without the lease was the slowest of the
-  comparison, so the gain is the lease's. One model, short outputs and a few clients say
+  comparison, so the gain is the lease's. Two further trials on that setup, two runs of
+  each. With a large part of the sessions silent, the preset on `lru` fell below the best
+  no-hint setup and the silent sessions computed most of their prompts again; on `arc` it
+  stayed ahead of that setup, the silent sessions computed clearly less again and the
+  announcing sessions lost nothing, so the lease holds on an `arc` tier. With more host
+  memory, enough for the leases to fit, and every session announcing, the preset was
+  slower on `arc` than on `lru`. One model, short outputs and a few clients say
   little about another load. `bench/compare-policies.sh` (section 6) measures the presets
   on yours, each with its own memory split and with 32 client slots unless `CONCURRENCY`
   says otherwise; a no-hint baseline with its memory on the prefill worker, or a pool
