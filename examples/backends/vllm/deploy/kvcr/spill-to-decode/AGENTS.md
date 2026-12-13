@@ -11,7 +11,7 @@ so this file gives you everything in order. Read it to the end before running an
 
 This file covers the baseline and policies 1 and 2 (`bench/compare.sh`). The four KV hint
 policies that came after them (no hints, shortest-first queue, fetch, move + invalidate) and
-the three policies that use what an agent harness says have their own guide,
+the policies that use what an agent harness says have their own guide,
 [POLICIES.md](POLICIES.md), and their own script; sections 12 and 13 are the short version.
 
 ## 1. What this is
@@ -300,7 +300,7 @@ The launcher takes a policy by name, and the script uses the same presets:
 
 | Variable | Meaning |
 | --- | --- |
-| `POLICY` | `no-hints`, `no-hints-shortest-first-held`, `fetch` or `move-invalidate-early`: a preset in `policies/` that sets the launcher's variables. A variable given explicitly wins. Section 13 has three more presets. |
+| `POLICY` | `no-hints`, `no-hints-shortest-first-held`, `fetch` or `move-invalidate-early`: a preset in `policies/` that sets the launcher's variables. A variable given explicitly wins. Section 13 has four more presets. |
 | `MEM_PER_WORKER_GIB` | Host memory each worker may use for KV outside its GPU. Every policy gets the same; each preset divides it into host tier and KVCR pool as it needs. |
 | `LOCAL_PREFILL_TOKENS` | As for policy 2; every preset needs it. The script takes it from `POLICY2_LOCAL_PREFILL_TOKENS`. |
 | `QUEUE_ORDER`, `QUEUE_HOLD_FRAC` | The router's prefill queue: `arrival` (default) or `shortest-first`, and how much the router lets into the prefill engine before it holds requests back (default 60). `no-hints-shortest-first-held` fixes both. |
@@ -373,6 +373,13 @@ bash compare-policies.sh configs/policies-deepseek-v2-lite.env /models/deepseek-
 | `NEXT_TURN_HEADER` | The header with the next turn's size, if it is not `x-claude-code-next-input-tokens`. |
 | `REUSE_LIMIT_HEADER` | Set it to `x-claude-code-reuse-prefix-tokens` to have the harness presets read the reuse limit too: the blocks of a prompt beyond the limit are dropped once the request's own turn is over. |
 | `ARM_CLIENT_<preset>` | Exported, with `_` for `-` in the preset's name: options that make that policy's client a harness that is silent, coarse or wrong, such as `--hint-silent-sessions 0.5 --hint-seed 1` (POLICIES.md, section 3, lists them). |
+
+One preset more, `hold-on-announcement`, uses `x-dynamo-session-final` with no pool: the
+prefill worker's own host tier holds the prompt of a request that said `false` under a
+lease (`cpu.retain`, an action of vLLM's host tier), and the lease is released when the
+session says `true` or its announced turn has come. It takes the settings of `no-hints` and
+`ANNOUNCE_TTL_MS`, is named in `POLICIES` like a harness preset, and needs vLLM's retention
+leases, which vLLM 0.35.0 has (POLICIES.md, section 3, "Hold on announcement").
 
 What to check, beyond section 12:
 

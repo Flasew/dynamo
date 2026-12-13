@@ -23,7 +23,7 @@ KVCR_TELEMETRY=1 (run_arms.sh sets it). The workers count no invalidations, so t
 
 The harness column is there when a client spoke as an agent harness: what it said in request
 headers, from its summary, and what the plugin did with it, from the plugin's last
-`sessions` line.
+`sessions` line and, for a plugin that asks a host tier for leases, its last `leases` line.
 """
 import argparse
 import json
@@ -41,6 +41,7 @@ TRANSFERS = re.compile(
 )
 SUMMARY = re.compile(r"\bsummary=(.*?)(?: method=|$)")
 SESSIONS = re.compile(r"kvcr-peer-fetch sessions\b.*?\bsessions=(.*?)(?: method=|$)")
+LEASES = re.compile(r"kvcr-peer-fetch leases\b.*?\bleases=(.*?)(?: method=|$)")
 
 
 def load(path):
@@ -114,11 +115,17 @@ def plugin_log(arm, notes):
     sent = Counter()
     last = {}
     heard = None
+    leased = None
     for line in lines:
         match = SESSIONS.search(line)
         if match:
             # Running counters as well: the last line has the totals.
             heard = {key: int(value) for key, value in re.findall(r"([a-z_]+) (\d+)", match[1])}
+            continue
+        match = LEASES.search(line)
+        if match:
+            # The same for the leases a host tier was asked for.
+            leased = {key: int(value) for key, value in re.findall(r"([a-z_]+) (\d+)", match[1])}
             continue
         match = HINT.search(line)
         if match:
@@ -141,6 +148,8 @@ def plugin_log(arm, notes):
         if last and last.get(key, 0) != sent[f"{kind}_blocks"]:
             notes.append(f"{kind}: {sent[f'{kind}_blocks']} blocks in the plugin's log lines, "
                          f"{last.get(key, 0)} in its last counter line")
+    if leased is not None:
+        heard = dict(heard or {}, leases=leased)
     return sent, heard
 
 
@@ -168,7 +177,15 @@ def harness_said(arm, notes):
 
 
 def harness_heard(heard):
-    """What the plugin did with what a harness said, in words, from its `sessions` counters."""
+    """What the plugin did with what a harness said, in words, from its `sessions` counters
+    and its `leases` counters. A plugin has either or both."""
+    leases = heard.get("leases")
+    held = None
+    if leases is not None:
+        held = (f"{leases.get('asked', 0)} leases asked for ({leases.get('renewed', 0)} of them renewed one), "
+                f"{leases.get('released', 0)} released, {leases.get('lapsed', 0)} ended by their time")
+        if len(heard) == 1:
+            return held
     text = f"{heard.get('announced', 0)} prompts announced, {heard.get('ended_sessions', 0)} sessions ended"
     if "aimed_hop" in heard:
         text += (f"; next turn on prefill {heard['aimed_hop']}, on decode {heard['aimed_local']}, "
@@ -184,6 +201,8 @@ def harness_heard(heard):
                  "beyond a limit dropped")
         if heard.get("limit_overruns"):
             text += f", {heard['limit_overruns']} limits run past"
+    if held:
+        text += f"; {held}"
     return text
 
 
@@ -362,7 +381,8 @@ def main():
               "with). Every policy of a run is sent the same; \"the policy does not listen\" marks one whose plugin "
               "has no parameter for them. What the plugin did is from its own counters: prompts it kept for a "
               "next turn and sessions it ended, where the harness said the next turn would be prefilled, and the "
-              "blocks it sent ahead, dropped and marked because of what was said.")
+              "blocks it sent ahead, dropped and marked because of what was said; for a policy that has a host "
+              "tier hold announced prompts, the leases it asked for and released.")
     notes = [f"{row['name']}, run {row['run']} (`{row['arm']}`): {note}" for row in rows for note in row["notes"]]
     if notes:
         print()

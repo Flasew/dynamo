@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 This guide is for someone who was not part of the work. It says what four KV hint policies
 do, what each needs, how to run one, how to compare them on your hardware, and how to read
 the result. Section 3 adds three policies that build on the last of the four with what an
-agent harness says about a session.
+agent harness says about a session, and one that uses the same words with no KVCR pool.
 
 ## 1. The setting
 
@@ -51,7 +51,10 @@ turns, the ones that go to the prefill worker.
 Each preset is a short file in [policies/](policies/) that starts with the same description
 and lists every launcher setting it stands for. Three more presets are move + invalidate
 with what an agent harness says about a session: `harness-announce`,
-`harness-announce-next-turn-copy` and `harness-announce-next-turn-move` (section 3).
+`harness-announce-next-turn-copy` and `harness-announce-next-turn-move` (section 3). One
+more, `hold-on-announcement`, is the no-hint layout with what a harness says: the prefill
+worker's own host tier holds a session's prompt for the turn that is coming (section 3,
+"Hold on announcement").
 
 ### No hints (policy 2)
 
@@ -323,6 +326,69 @@ lives much longer than the gap holds its slots for turns that never come, when t
 announces such turns. So no single number fits every load: measure the gap between turns in
 your deployment, and set the value above it.
 
+### Hold on announcement
+
+The three presets above keep an announced prompt in KVCR pools, and a pool cannot pin a
+block. vLLM's own host tier can hold one: a request may carry `cpu.retain`, and the tier
+then puts what that request loaded from it and stored in it under a lease, and evicts
+leased blocks only when the others do not give the room. The preset `hold-on-announcement`
+uses that and nothing else. Its layout is the no-hint one: each worker keeps KV in its own
+host tier, there is no pool, and nothing is copied between workers.
+
+| Preset (`POLICY=`) | The harness sends | What the router does beyond no hints |
+| --- | --- | --- |
+| `hold-on-announcement` | `x-dynamo-session-final` | Puts `cpu.retain` on a request that said `false` when it assigns the request to the prefill worker: that worker's host tier holds the request's prompt under the session's lease. Sends `cpu.release` for the lease of a session that said `true`, or whose announced turn has come and announced no other. |
+
+| Parameter | Set by | What it does |
+| --- | --- | --- |
+| `host_lease` | `hold-on-announcement` | A request that said `false` carries `cpu.retain` at its prefill booking, with a lease name made from the session ID, the same on every request of the session. The host tier grants the lease when the request ends; a later request of the session that says `false` renews it, which keeps what it holds, adds what that request saw and starts its time anew. The lease is released at the decode booking of a request that says `true`, and at the decode booking of a request of the session that starts with the leased prompt and says nothing. The host tier takes an action from a request only, so a release rides on the next request assigned to that prefill worker, whatever its session, at most eight on one request, and never on a request of the session itself: the tier would apply it before that request has read its prompt. A request of the session that reaches the prefill worker before the release was sent, or that says `false`, takes the release back. A turn that its decode worker prefills itself cannot renew a lease: if it says `false` the lease stays as it is. |
+| `host_lease_ttl_ms` | `hold-on-announcement`, from `ANNOUNCE_TTL_MS` | How long the host tier keeps a lease after the request that last asked for it has ended; 300000 when unset, at most 3600000. It ends the lease of a session that is never heard of again, and of one whose release never reached the worker. |
+
+The two actions are vLLM's and not KVCR's. They travel in the request's KV hint like every
+other action, numbered by the router, and the worker hands the hint to its engine as it is:
+
+```json
+{"protocol_version": "0.1", "message_id": "<request id>", "actions": [
+  {"action_id": "a1", "action_type": "cpu.release", "action_version": "1.0",
+   "payload": {"lease_id": "kvcr-peer-fetch:<another session's id>"}},
+  {"action_id": "a2", "action_type": "cpu.retain", "action_version": "1.0",
+   "payload": {"lease_id": "kvcr-peer-fetch:<session id>", "ttl_s": 300.0}}
+]}
+```
+
+The host tier ends a released lease when the request enters the engine, and grants the
+request's own when the request ends. KVCR sees the same hint, refuses the two actions it
+does not know, with one warning, and runs a `kv.fetch` that is beside them. The preset sends
+no `kv.fetch` (`min_fetch_blocks` above any prompt), so that it differs from no hints by the
+lease alone; give `PEER_PARAMETERS` yourself to have both.
+
+- Depends on: vLLM whose host tier has retention leases
+  ([vllm-project/vllm#70151](https://github.com/vllm-project/vllm/pull/70151); vLLM 0.35.0
+  has them), with its eviction policy `lru` or `arc`. KVCR on both workers with no pool, as
+  for fetch: it gives a worker the control endpoint by which the router knows it. A prefill
+  worker that keeps what it computes in its host tier, which is the launcher's default.
+- Expected to help where the no-hint baseline loses a session's prefix between two of its
+  turns: other sessions' prompts pass through the prefill worker's host tier meanwhile and
+  push it out, oldest first. With the lease, the prompts that go first are those nobody
+  announced and those of sessions that are over. It needs no pool, no transfer and no KVCR
+  feature, and it does not depend on a request waiting in the router.
+- A lease is a preference and no ban. When everything else in the tier is leased or in
+  use, leased blocks are evicted too, in the eviction policy's own order. So it helps as
+  long as the prompts of the sessions that are waiting for a turn fit into the prefill
+  worker's host tier, and less and less beyond that.
+- The release matters as much as the lease. A harness that never says `true` leaves the
+  leases of finished sessions in place until they expire, and they then hold memory against
+  the sessions that are alive. `ANNOUNCE_TTL_MS` bounds that. It has to be longer than the
+  real gap between a session's turns, as for the other harness presets, and not much
+  longer.
+- A release needs a later request on the same prefill worker to carry it. On an idle
+  worker it waits, and the lease ends by its time.
+- The plugin does not use the next turn's size or the reuse limit here: a request that says
+  `false` has its whole prompt held, also when the next turn will stay on the decode
+  worker.
+- It comes from a simulation of the host tier's eviction and is covered by the plugin's
+  unit tests. It was not measured on GPUs.
+
 ### Limits
 
 - Tried with one prefill and one decode worker only, on the workload of section 6.
@@ -375,8 +441,8 @@ that you give explicitly always wins over the preset, and the launcher says so i
 
 | Setting | Read by | Meaning |
 | --- | --- | --- |
-| `POLICY` | launcher | The preset: `no-hints`, `no-hints-shortest-first-held`, `fetch`, `move-invalidate-early`, or one of the harness presets `harness-announce`, `harness-announce-next-turn-copy` and `harness-announce-next-turn-move`. Without it the launcher behaves as before and reads only its own settings ([README.md](README.md), section 4). |
-| `MEM_PER_WORKER_GIB` | all | Host memory each worker may use for KV outside its GPU, in GiB. The first three presets make all of it the worker's host tier. Move + invalidate and the harness presets split it into host tier and pool. |
+| `POLICY` | launcher | The preset: `no-hints`, `no-hints-shortest-first-held`, `fetch`, `move-invalidate-early`, one of the harness presets `harness-announce`, `harness-announce-next-turn-copy` and `harness-announce-next-turn-move`, or `hold-on-announcement`. Without it the launcher behaves as before and reads only its own settings ([README.md](README.md), section 4). |
+| `MEM_PER_WORKER_GIB` | all | Host memory each worker may use for KV outside its GPU, in GiB. The first three presets and `hold-on-announcement` make all of it the worker's host tier. Move + invalidate and the harness presets split it into host tier and pool. |
 | `LOCAL_PREFILL_TOKENS` | all | The threshold of section 1: about what a decode worker computes in half a second (prefill rate in tokens per second x 0.5). |
 | `QUEUE_ORDER` | all but `no-hints-shortest-first-held` | `arrival` (default): first come, first served; the launcher's `QUEUE_POLICY=fcfs`. `shortest-first`: fewest tokens to compute first; `QUEUE_POLICY=wspt`. |
 | `QUEUE_HOLD_FRAC` | all but `no-hints-shortest-first-held` | The hold fraction, default 60. The router gives a prefill worker new requests while the prompts in their prefill hop there are below this many times the engine's batched-token budget, and holds the rest. A lower value holds more: with 5, about one long prompt is inside the engine at a time. The order applies to held requests only. |
@@ -386,7 +452,7 @@ that you give explicitly always wins over the preset, and the launcher says so i
 | `WAITING_TTL_MS` | `move-invalidate-early` | How long a waiting request's prefix is kept for it. Default 600000 in arrival order, 60000 with a shortest-first queue. |
 | `LANDING_TIMEOUT_MS` | `move-invalidate-early` | Optional, for workers whose KV events reach the router late. How long a moved block counts as in the pool it went to before that pool has reported it, in milliseconds. Unset: the plugin's five seconds (section 2). |
 | `ROOM_COUNTS_DROPS` | `move-invalidate-early` | Optional, for the same case. 1: a prefix is sent into the slots the prefill pool is freeing without waiting for the event that reports the drop. Sets `LANDING_TIMEOUT_MS` to 30000 unless it is given, and stops when it is given lower (section 2). |
-| `ANNOUNCE_TTL_MS` | the harness presets | How long an announced prompt is kept for the session's next turn, in milliseconds. Default 300000. It has to follow the real gap between a session's turns (section 3). |
+| `ANNOUNCE_TTL_MS` | the harness presets, `hold-on-announcement` | How long an announced prompt is kept for the session's next turn, in milliseconds. Default 300000. It has to follow the real gap between a session's turns (section 3). With `hold-on-announcement` it is the time of a lease, at most 3600000. |
 | `NEXT_TURN_HEADER` | the two next-turn presets | The header with the next turn's size. Default `x-claude-code-next-input-tokens`. |
 | `REUSE_LIMIT_HEADER` | the harness presets | Optional. The header with the reuse limit, such as `x-claude-code-reuse-prefix-tokens`. Unset: no limit is read. |
 
@@ -408,7 +474,9 @@ What each preset sets:
 | `BLOCK_SIZE` | 256 | 256 | 256 | 256 |
 
 A harness preset sets what `move-invalidate-early` sets, and adds to `PEER_PARAMETERS` the
-plugin parameters of section 3.
+plugin parameters of section 3. `hold-on-announcement` sets what `no-hints` sets, with
+`SPILL_POLICY` `peer` and `PEER_PARAMETERS`
+`{"host_lease":true,"host_lease_ttl_ms":300000,"min_fetch_blocks":1000000}`.
 
 ## 5. Running one policy
 
@@ -455,6 +523,8 @@ curl -s http://127.0.0.1:8000/v1/models
 - A harness preset takes the same settings as move + invalidate, as in the command above
   with `POLICY=harness-announce-next-turn-move`, and optionally `ANNOUNCE_TTL_MS`,
   `NEXT_TURN_HEADER` and `REUSE_LIMIT_HEADER` (section 4).
+- `POLICY=hold-on-announcement` takes the settings of `no-hints`, and optionally
+  `ANNOUNCE_TTL_MS`.
 - `docker logs hints` begins with what the preset resolved to, one launcher setting per
   line. Three lines follow: the KVCR and the vLLM that the workers import, each with its
   commit where the installation records one, and the KV transport (section 8). That is the
@@ -514,7 +584,8 @@ What the script does:
 - **Policies.** `POLICIES` names the presets to run; the default is the four of section 2.
   To compare harness policies, name them, with the policies to read them against:
   `POLICIES="no-hints move-invalidate-early harness-announce-next-turn-copy
-  harness-announce-next-turn-move" bash compare-policies.sh ...`.
+  harness-announce-next-turn-move" bash compare-policies.sh ...`. `hold-on-announcement`
+  is named in the same way, and switches the clients' harness on like a harness preset.
 - **Harness hints.** When `POLICIES` names a harness preset, the replay client of every
   policy of the run speaks as an exact agent harness (section 3) and sends the headers the
   presets listen to. All policies then get the same requests, and a policy whose plugin does
@@ -581,7 +652,7 @@ One row per policy and run.
 | kv.fetch hints: sent; served | Hints the router attached, and how many of them were sent as insurance only (naming a copy the worker needs only if it drops its own). Served: hints whose request went on to copy blocks, and the blocks copied. |
 | kv.move actions: sent; served | Moves the router sent and the blocks they named. Served: blocks that arrived in the destination pool. |
 | kv.invalidate actions: sent; served | Invalidations sent and the blocks they named. Served: blocks the router saw dropped, from the workers' KV events (the messages a worker publishes when it stores or drops a block). `n/a` there is not a failure: the plugin counts confirmed moves and invalidations together, so the invalidations' share is printed only when everything it sent was confirmed. |
-| Harness hints: said; what the plugin did | Only in a run whose clients spoke as a harness. Said: how many requests said `false` and `true`, and how many sizes and limits were sent. What the plugin did, from its own counters: prompts announced and sessions ended, where the harness said the next turn would be prefilled, the blocks sent ahead for announced prompts and how many of them as moves, the blocks dropped for ended sessions, the blocks marked not to be stored, and the limits that cut a prompt. `the policy does not listen` marks a policy whose plugin has no parameter for them. |
+| Harness hints: said; what the plugin did | Only in a run whose clients spoke as a harness. Said: how many requests said `false` and `true`, and how many sizes and limits were sent. What the plugin did, from its own counters: prompts announced and sessions ended, where the harness said the next turn would be prefilled, the blocks sent ahead for announced prompts and how many of them as moves, the blocks dropped for ended sessions, the blocks marked not to be stored, and the limits that cut a prompt. For `hold-on-announcement`, from its `leases` counters: the leases asked for, how many of those renewed one, the leases released, and those that ended by their time. `the policy does not listen` marks a policy whose plugin has no parameter for them. |
 
 What to check:
 
@@ -600,6 +671,11 @@ What to check:
   blocks marked. **Requests said `false` and no prompt was announced** means the headers did
   not reach the plugin or its parameters do not listen. Its copies of announced prompts are
   `kv.prefetch` actions, which a note under the table counts.
+- Hold on announcement: no fetch, move or invalidation is sent. The leases asked for are
+  the requests that said `false` and took the prefill hop, and the leases released are
+  close to the sessions that ended. **Requests said `false` and no lease was asked for**
+  means the headers did not reach the plugin, or every such turn stayed on its decode
+  worker.
 - The lines under the table name anything unusual: blocks that expired unconfirmed, blocks a
   worker was asked for and no longer held, missing counters.
 - The two runs of a policy show the run-to-run spread. Two policies closer than that are
@@ -661,7 +737,7 @@ two runs differ.
 | --- | --- |
 | Dynamo | upstream `679f73f` plus the commits of this branch (router plugin `kvcr-peer-fetch` with its harness parameters, router changes for it, worker handler, launcher). |
 | KVCR | pull request [ai-dynamo/kvcr#196](https://github.com/ai-dynamo/kvcr/pull/196), developed at `3aefcfc6e72a07b7cc0b144ddb7bfdd6feecc0a6`, four commits on KVCR main `8839674` (0.3.0). Move + invalidate and the harness policies need it, together with the change that delivers inventory events on the framework's thread, which is being added to the pull request (section 2). The no-hint and fetch policies do not: main serves `kv.fetch`, and they were developed on main. |
-| vLLM | pull request [vllm-project/vllm#66154](https://github.com/vllm-project/vllm/pull/66154) at `f8f0dd1251` (bounded store admission), on vLLM main `631cab71e6`. Move + invalidate needs it; the other policies need no vLLM feature beyond the KVCR tier. No policy needs anything else of vLLM. The comparison has one need of its own, which is not a policy's: the table's served columns come from KVCR's counters (`KVCR_TELEMETRY=1`, which `run_arms.sh` sets for every arm), and with the counters on the workers' vLLM has to register the `kvcr_unserved_blocks` metric in its KVCR adapter. vLLM 0.35.0 registers it; the pull request's tree at `f8f0dd1251` does not. The need comes with the counters, which are off unless asked for (`KVCR_TELEMETRY`, [README.md](README.md), section 1). |
+| vLLM | pull request [vllm-project/vllm#66154](https://github.com/vllm-project/vllm/pull/66154) at `f8f0dd1251` (bounded store admission), on vLLM main `631cab71e6`. Move + invalidate needs it. Hold on announcement needs the host tier's retention leases ([vllm-project/vllm#70151](https://github.com/vllm-project/vllm/pull/70151)), which that tree and vLLM 0.35.0 have. The other policies need no vLLM feature beyond the KVCR tier, and no policy needs anything else of vLLM. The comparison has one need of its own, which is not a policy's: the table's served columns come from KVCR's counters (`KVCR_TELEMETRY=1`, which `run_arms.sh` sets for every arm), and with the counters on the workers' vLLM has to register the `kvcr_unserved_blocks` metric in its KVCR adapter. vLLM 0.35.0 registers it; the pull request's tree at `f8f0dd1251` does not. The need comes with the counters, which are off unless asked for (`KVCR_TELEMETRY`, [README.md](README.md), section 1). |
 | NIXL | 1.5.2, as in the `vllm/vllm-openai:v0.35.0` image the stack is built on. |
 
 ## 10. Files

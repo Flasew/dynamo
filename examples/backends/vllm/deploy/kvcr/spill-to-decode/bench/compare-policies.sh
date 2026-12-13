@@ -32,7 +32,8 @@
 # as  : "${NAME:=value}"  gives way to the command line (configs/local.env.example).
 #   POLICIES         the presets to run (default: no-hints no-hints-shortest-first-held fetch
 #                    move-invalidate-early). The harness presets are harness-announce,
-#                    harness-announce-next-turn-copy and harness-announce-next-turn-move.
+#                    harness-announce-next-turn-copy and harness-announce-next-turn-move,
+#                    and hold-on-announcement listens to a harness as well.
 #                    When one of them is named, the replay client of EVERY policy of the run
 #                    sends what an agent harness knows, in the headers that preset's plugin
 #                    listens to, so that all policies get the same requests; a policy whose
@@ -40,6 +41,7 @@
 #   ANNOUNCE_TTL_MS, NEXT_TURN_HEADER, REUSE_LIMIT_HEADER
 #                    for the harness presets; see ../policies/harness.sh. REUSE_LIMIT_HEADER
 #                    turns the reuse limit on in every harness preset of the run.
+#                    hold-on-announcement reads ANNOUNCE_TTL_MS only.
 #   ARM_CLIENT_<preset>
 #                    as in run_arms.sh, with the preset's name written with _ for -: options
 #                    that make that policy's client a harness that is silent, coarse or wrong.

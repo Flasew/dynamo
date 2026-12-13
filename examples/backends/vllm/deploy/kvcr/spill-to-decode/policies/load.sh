@@ -29,10 +29,11 @@
 #                         queue. The order applies to the held requests only, so a low value
 #                         (5) gives it more to act on.
 # The harness presets (harness-*.env) also read what policies/harness.sh describes:
-# ANNOUNCE_TTL_MS, NEXT_TURN_HEADER and REUSE_LIMIT_HEADER.
+# ANNOUNCE_TTL_MS, NEXT_TURN_HEADER and REUSE_LIMIT_HEADER. hold-on-announcement.env reads
+# ANNOUNCE_TTL_MS, and says what it means there.
 #
 # What the preset resolves to is printed on stderr, one launcher setting per line, and for a
-# harness preset the request headers its plugin listens to.
+# preset that listens to a harness the request headers its plugin listens to.
 
 policy_dir=$(dirname "${BASH_SOURCE[0]}")
 GIB=$((1024 * 1024 * 1024))
