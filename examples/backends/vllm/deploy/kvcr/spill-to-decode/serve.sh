@@ -158,7 +158,8 @@ if [[ -n ${LOCAL_PREFILL_TOKENS:-} ]]; then
         DYN_ROUTER_HOST_CACHE_HIT_WEIGHT=1.0
     )
     # The two settings of "policy":"isl_or_wait" (LOCAL_PREFILL_EXTRA), which the frontend
-    # reads from its environment.
+    # reads from its environment. configure.py has stopped by now if either is not a number
+    # the frontend takes, or is set without that policy: the frontend would only log it.
     if [[ -n ${LOCAL_DECODE_COST_FACTOR:-} ]]; then
         frontend_env+=("DYN_ROUTER_CONDITIONAL_DISAGG_DECODE_COST_FACTOR=$LOCAL_DECODE_COST_FACTOR")
     fi

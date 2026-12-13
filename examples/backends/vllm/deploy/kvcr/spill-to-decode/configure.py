@@ -9,7 +9,9 @@ The workers are "prefill", "decode" and, with PREFILL_WORKERS or DECODE_WORKERS 
 """
 
 import json
+import math
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -117,9 +119,47 @@ def worker_configs(index: int) -> tuple[dict, dict]:
     return transfer, events
 
 
+def local_prefill_policy() -> str | None:
+    """The conditional-disaggregation policy that LOCAL_PREFILL_EXTRA names, or None.
+
+    serve.sh hands LOCAL_PREFILL_EXTRA to the frontend as members of a JSON object, and the
+    frontend reads them with a JSON parser. They are read the same way here and not as text:
+    '"policy": "isl_or_wait"', with a space, names the same policy. LOCAL_DECODE_COST_FACTOR
+    and LOCAL_MAX_LARGE are checked here too. The frontend only logs a value it cannot take
+    and then serves with the defaults of both, and under another policy it reads neither.
+    """
+    name = None
+    if os.environ.get("LOCAL_PREFILL_TOKENS") and os.environ.get("LOCAL_PREFILL_EXTRA"):
+        try:
+            members = json.loads("{" + os.environ["LOCAL_PREFILL_EXTRA"] + "}")
+        except json.JSONDecodeError as error:
+            sys.exit(
+                "LOCAL_PREFILL_EXTRA must be members of a JSON object, such as "
+                f'"policy":"isl_or_wait": {error}'
+            )
+        name = members.get("policy")
+    factor = os.environ.get("LOCAL_DECODE_COST_FACTOR")
+    limit = os.environ.get("LOCAL_MAX_LARGE")
+    if (factor or limit) and name != "isl_or_wait":
+        sys.exit(
+            "LOCAL_DECODE_COST_FACTOR and LOCAL_MAX_LARGE need LOCAL_PREFILL_TOKENS and "
+            '"policy":"isl_or_wait" in LOCAL_PREFILL_EXTRA: nothing else reads them'
+        )
+    if factor and not (
+        re.fullmatch(r"[0-9]+(\.[0-9]+)?", factor) and 0 < float(factor) < math.inf
+    ):
+        sys.exit("LOCAL_DECODE_COST_FACTOR must be a positive number, such as 1.5")
+    if limit and not re.fullmatch(r"[0-9]{1,9}", limit):
+        sys.exit("LOCAL_MAX_LARGE must be a whole number, 0 or more")
+    return name
+
+
 def policy() -> dict:
     """The router policy: the plugin, where its hints are attached, and queueing."""
     host = os.environ["KVCR_HOST"]
+    # For every SPILL_POLICY: a setting of the router's local-or-hop rule that would not be
+    # read as it was meant stops the launcher here.
+    local_policy = local_prefill_policy()
     pools = {}
     for index, (name, role) in enumerate(workers()):
         control_port, events_port = ports(index)
@@ -164,7 +204,7 @@ def policy() -> dict:
             # The plugin cannot see the router's policy, so it is told to stop waiting for
             # such a request at its decode booking. Otherwise the parameter is not written:
             # a plugin without it refuses it.
-            if '"policy":"isl_or_wait"' in (os.environ.get("LOCAL_PREFILL_EXTRA") or ""):
+            if local_policy == "isl_or_wait":
                 parameters["forget_local_turns"] = True
         # Decode workers that act on hints carried by handed-off requests.
         if os.environ.get("DECODE_HOP_HINTS") == "1":
