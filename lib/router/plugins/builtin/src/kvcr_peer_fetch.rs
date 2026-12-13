@@ -3212,8 +3212,12 @@ impl State {
     fn slack(&self, config: &Config, worker: usize) -> i64 {
         // A count that the signed one cannot hold stops at its largest value.
         let signed = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
-        let taken = self.workers[worker].pool + self.promised(config, worker);
-        signed(config.workers[worker].pool_blocks) - signed(taken)
+        // The free slots are cut off at nothing first. A pool whose inventory shows more
+        // blocks than it has slots is full and no fuller: its stores were reported before
+        // the evictions that made their room. Only what it is promised puts it below zero.
+        let pool = &config.workers[worker];
+        let free = pool.pool_blocks.saturating_sub(self.workers[worker].pool);
+        signed(free) - signed(self.promised(config, worker))
     }
 
     /// The blocks on their way into a worker's pool, which its inventory does not show yet.
@@ -13632,6 +13636,38 @@ mod tests {
             assert!(state.slack(&config, P) >= i64::MAX - 4);
             assert_eq!(state.fillable(&config, P), pool_blocks - 4);
         }
+    }
+
+    #[test]
+    fn with_room_counts_drops_a_pool_that_only_looks_over_full_drops_nothing() {
+        // A prefill pool of ten whose inventory shows twelve blocks: KVCR made the room for
+        // two stores by evicting two blocks, and the stores were reported first. Nothing
+        // waits and nothing is on its way in. What a round sends, and the signed count.
+        let sent = |config: Config| {
+            let now = Instant::now();
+            let mut state = known(&config, 1, 8);
+            let others: Vec<u64> = (901..=912).collect();
+            state.store(P, &others, POOL, now);
+            assert_eq!(state.workers[P].pool, 12);
+            let slack = state.slack(&config, P);
+            let shared = Shared {
+                config,
+                state: Mutex::new(state),
+            };
+            let sent = shared.round(1, &mut |_, _| true);
+            let dropped = shared.state.lock().counters.invalidated_blocks;
+            (sent, dropped, slack)
+        };
+        // Without the switch the pool has no room, and nothing is dropped.
+        let (plain, dropped, _) = sent(moving(1, |config| config.prefetch_over_gpu = true));
+        assert!(plain.is_empty(), "{plain:?}");
+        assert_eq!(dropped, 0);
+        // With it the pool is as full as it can be and no fuller: it is short only by what
+        // it is promised, which is nothing, so it is not told to drop the two.
+        let (ahead_of_events, dropped, slack) = sent(ahead(1, |_| {}));
+        assert!(ahead_of_events.is_empty(), "{ahead_of_events:?}");
+        assert_eq!(dropped, 0);
+        assert_eq!(slack, 0);
     }
 
     // The host-tier lease (`host_lease`).
