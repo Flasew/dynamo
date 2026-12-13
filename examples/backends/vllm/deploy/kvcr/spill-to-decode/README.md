@@ -170,9 +170,12 @@ Known gaps:
 
 ## 4. Running it
 
-Build the Dynamo runtime bindings from this branch (the plugin is linked into them), install
-this branch's `ai-dynamo` Python package (it carries the handler change) and KVCR, then start
-one arm per fresh `RUN_DIR`:
+Build the Dynamo runtime bindings from this branch (the plugin is linked into them) and
+install this branch's `ai-dynamo` Python package and KVCR. The Python package carries the
+handler change and the frontend's list of conditional-disaggregation policies: the frontend
+checks a policy's name against that list before the router sees it, so with an older
+package it refuses `"policy":"isl_or_wait"` at start, whatever the bindings were built
+from. Then start one arm per fresh `RUN_DIR`:
 
 ```bash
 example=examples/backends/vllm/deploy/kvcr/spill-to-decode
