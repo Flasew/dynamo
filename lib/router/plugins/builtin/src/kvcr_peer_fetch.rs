@@ -259,10 +259,11 @@
 //!
 //! - `host_lease`: a request that carries `x-dynamo-session-final: false` and is booked on a
 //!   prefill worker also carries `cpu.retain`, which is an action of vLLM's host tier and
-//!   not of KVCR. When the request ends, the tier puts the blocks of the request's prompt
-//!   that it holds under a lease named after the session, and from then on it evicts a
-//!   leased block only when the others do not give the room. The lease names no block: the
-//!   tier takes what the request loaded from it and stored in it. Every such request of the
+//!   not of KVCR. When the request ends, the tier puts the blocks that the request loaded
+//!   from it and stored in it under a lease named after the session, and from then on it
+//!   evicts a leased block only when the others do not give the room. The lease names no
+//!   block, and a head of the prompt that the worker's GPU cache served, with the rest
+//!   loaded from the tier, is not among the blocks it takes. Every such request of the
 //!   session asks again under the same name, which keeps what the lease holds, adds what
 //!   the request saw and starts its time anew.
 //!
@@ -616,13 +617,15 @@ struct Config {
     forget_local_turns: bool,
     /// A request whose harness says that its session continues
     /// (`x-dynamo-session-final: false`) and that is booked on a prefill worker carries
-    /// `cpu.retain`: the worker's own host tier then holds the blocks of the request's
-    /// prompt under a lease named after the session, and evicts them only when nothing
-    /// else gives the room. The lease is released (`cpu.release`, on the next request
-    /// booked on that worker) once a request says that the session is over, or once a
-    /// request of the session that starts with the leased prompt has been booked on its
-    /// decode worker and announces no other turn. For a prefill worker that keeps what it
-    /// computes in its host tier, and a vLLM whose host tier takes the two actions.
+    /// `cpu.retain`: the worker's own host tier then holds the blocks that the request
+    /// loaded from it and stored in it under a lease named after the session, and evicts
+    /// them only when nothing else gives the room. A head of the prompt that the worker's
+    /// GPU cache served, with the rest loaded from the tier, is not among them. The lease
+    /// is released (`cpu.release`, on the next request booked on that worker) once a
+    /// request says that the session is over, or once a request of the session that starts
+    /// with the leased prompt has been booked on its decode worker and announces no other
+    /// turn. For a prefill worker that keeps what it computes in its host tier, and a vLLM
+    /// whose host tier takes the two actions.
     #[serde(default)]
     host_lease: bool,
     /// With `host_lease`: for how many milliseconds the host tier keeps a lease after the
