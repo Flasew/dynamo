@@ -99,8 +99,9 @@ soon, before the prefix is pushed out.
   much shorter at the 99th percentile and for the slowest request, lowered the output a
   little and made the 90th percentile longer, because the large request that was released
   holds the prefill worker while cheaper ones wait. With the preset `hold-on-announcement`
-  on the same setup it shortened the longest waits as much and did not lower the output
-  (section 3, "Hold on announcement"). The comparison of section 6 runs without it.
+  on the same setup it shortened the longest waits as much and did not lower the output;
+  with more client slots it lowered that preset's output too (section 3, "Hold on
+  announcement"). The comparison of section 6 runs without it.
 - With this queue a turn's prefix is usually still on the prefill worker's GPU when the turn
   runs, which leaves a hint policy less to fetch or move.
 
@@ -445,8 +446,15 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   slowest request came down to where the deadline had brought them for the preset with
   pools, far fewer requests had to be released overdue than there, the 90th percentile
   rose only a little, and the output did not fall: of the settings tried on that setup,
-  the preset with the deadline had the most output and a bounded tail. One model, short
-  outputs and a few clients say little about another load. `bench/compare-policies.sh` (section 6) measures the presets
+  the preset with the deadline had the most output and a bounded tail. Three more
+  trials changed one thing each. With more client slots, still fewer than sessions, the
+  preset still led the best no-hint setup, the preset with pools no longer did, and the
+  longest waits grew for every setup. The deadline then still bounded them, but it
+  lowered the preset's output clearly, and a longer deadline brought no more output
+  back: the price of the deadline grows with the number of requests in flight. And a
+  higher `LOCAL_PREFILL_TOKENS`, which helps the no-hint setup with short outputs,
+  brought the preset nothing. One model, short outputs and a few clients say little
+  about another load. `bench/compare-policies.sh` (section 6) measures the presets
   on yours, each with its own memory split and with 32 client slots unless `CONCURRENCY`
   says otherwise; a no-hint baseline with its memory on the prefill worker, or a pool
   preset with another split, needs `run_arms.sh` (section 6, "Memory"). The plugin's part
