@@ -366,7 +366,8 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   ([vllm-project/vllm#70151](https://github.com/vllm-project/vllm/pull/70151); vLLM 0.35.0
   has them), with its eviction policy `lru` or `arc`. KVCR on both workers with no pool, as
   for fetch: it gives a worker the control endpoint by which the router knows it. A prefill
-  worker that keeps what it computes in its host tier, which is the launcher's default.
+  worker that keeps what it computes in its host tier, which is the launcher's default; the
+  preset refuses `PREFILL_SELF_OFFLOAD=0`, with which the tier would have nothing to lease.
 - Expected to help where the no-hint baseline loses a session's prefix between two of its
   turns: other sessions' prompts pass through the prefill worker's host tier meanwhile and
   push it out, oldest first. With the lease, the prompts that go first are those nobody
