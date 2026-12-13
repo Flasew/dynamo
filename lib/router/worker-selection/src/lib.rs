@@ -34,9 +34,12 @@ mod shared_cache;
 mod trace;
 
 pub use conditional_disagg::{
+    CONDITIONAL_DISAGG_DECODE_COST_FACTOR_ENV, CONDITIONAL_DISAGG_MAX_LARGE_LOCAL_ENV,
     ConditionalDisaggConfig, ConditionalDisaggDecisionInput, ConditionalDisaggPolicy,
-    ConditionalDisaggPolicyKind, DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_RATIO_THRESHOLD,
-    DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_THRESHOLD, IslBoundingPolicy, IslOrLoadPolicy,
+    ConditionalDisaggPolicyKind, DEFAULT_CONDITIONAL_DISAGG_DECODE_COST_FACTOR,
+    DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_RATIO_THRESHOLD,
+    DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_THRESHOLD, DEFAULT_CONDITIONAL_DISAGG_MAX_LARGE_LOCAL,
+    IslBoundingPolicy, IslOrLoadPolicy, IslOrWaitPolicy, LargeLocalCompute, LargeLocalComputes,
     PrefillLoadPolicy, default_conditional_disagg_eff_isl_ratio_threshold,
     default_conditional_disagg_eff_isl_threshold, make_conditional_disagg_policy,
     policy_needs_prefill_worker_busy,

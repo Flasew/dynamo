@@ -25,6 +25,22 @@ pub const DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_THRESHOLD: usize = 2048;
 /// `eff_isl / prompt_tokens` stays under this fraction.
 pub const DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_RATIO_THRESHOLD: f64 = 0.7;
 
+/// Default for [`ConditionalDisaggConfig::decode_cost_factor`]: the decode worker computes a
+/// prompt token as fast as the prefill worker does.
+pub const DEFAULT_CONDITIONAL_DISAGG_DECODE_COST_FACTOR: f64 = 1.0;
+
+/// Default for [`ConditionalDisaggConfig::max_large_local`]: one large local compute per
+/// decode worker at a time.
+pub const DEFAULT_CONDITIONAL_DISAGG_MAX_LARGE_LOCAL: usize = 1;
+
+/// Environment variable that sets [`ConditionalDisaggConfig::decode_cost_factor`].
+pub const CONDITIONAL_DISAGG_DECODE_COST_FACTOR_ENV: &str =
+    "DYN_ROUTER_CONDITIONAL_DISAGG_DECODE_COST_FACTOR";
+
+/// Environment variable that sets [`ConditionalDisaggConfig::max_large_local`].
+pub const CONDITIONAL_DISAGG_MAX_LARGE_LOCAL_ENV: &str =
+    "DYN_ROUTER_CONDITIONAL_DISAGG_MAX_LARGE_LOCAL";
+
 /// Which conditional-disagg bypass policy to run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +52,9 @@ pub enum ConditionalDisaggPolicyKind {
     PrefillLoad,
     /// Bypass when either `isl_bounding` or `prefill_load` would bypass.
     IslOrLoad,
+    /// Bypass when `isl_bounding` would, or when the request would wait longer for the
+    /// prefill worker than the decode worker needs to compute it.
+    IslOrWait,
 }
 
 impl fmt::Display for ConditionalDisaggPolicyKind {
@@ -44,6 +63,7 @@ impl fmt::Display for ConditionalDisaggPolicyKind {
             Self::IslBounding => f.write_str("isl_bounding"),
             Self::PrefillLoad => f.write_str("prefill_load"),
             Self::IslOrLoad => f.write_str("isl_or_load"),
+            Self::IslOrWait => f.write_str("isl_or_wait"),
         }
     }
 }
@@ -56,8 +76,9 @@ impl FromStr for ConditionalDisaggPolicyKind {
             "isl_bounding" => Ok(Self::IslBounding),
             "prefill_load" => Ok(Self::PrefillLoad),
             "isl_or_load" => Ok(Self::IslOrLoad),
+            "isl_or_wait" => Ok(Self::IslOrWait),
             _ => Err(format!(
-                "unknown conditional_disagg_policy: {s:?}, expected 'isl_bounding', 'prefill_load', or 'isl_or_load'"
+                "unknown conditional_disagg_policy: {s:?}, expected 'isl_bounding', 'prefill_load', 'isl_or_load', or 'isl_or_wait'"
             )),
         }
     }
@@ -87,6 +108,45 @@ pub struct ConditionalDisaggConfig {
     pub prefill_busy_threshold: Option<f64>,
     /// Decode-busy fraction the gate reads; `None` disables it.
     pub decode_busy_threshold: Option<f64>,
+    /// `isl_or_wait`: how many times longer the decode worker takes to compute a prompt token
+    /// than the prefill worker. Above 1.0 when the decode worker's GPU is slower at prefill,
+    /// or shared with the output it is generating.
+    pub decode_cost_factor: f64,
+    /// `isl_or_wait`: how many computes at or above `eff_isl_threshold` one decode worker runs
+    /// at once. Zero leaves `isl_or_wait` deciding as `isl_bounding`.
+    pub max_large_local: usize,
+}
+
+impl ConditionalDisaggConfig {
+    /// Applies the two `isl_or_wait` settings the flat router configuration does not carry:
+    /// `get_env` looks up [`CONDITIONAL_DISAGG_DECODE_COST_FACTOR_ENV`] and
+    /// [`CONDITIONAL_DISAGG_MAX_LARGE_LOCAL_ENV`]. A value that does not parse, or a factor
+    /// that is not a positive finite number, is refused.
+    pub fn with_env_overrides(
+        mut self,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        if let Some(value) = get_env(CONDITIONAL_DISAGG_DECODE_COST_FACTOR_ENV) {
+            self.decode_cost_factor = value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|factor| factor.is_finite() && *factor > 0.0)
+                .ok_or_else(|| {
+                    format!(
+                        "{CONDITIONAL_DISAGG_DECODE_COST_FACTOR_ENV} must be a positive number, got {value:?}"
+                    )
+                })?;
+        }
+        if let Some(value) = get_env(CONDITIONAL_DISAGG_MAX_LARGE_LOCAL_ENV) {
+            self.max_large_local = value.trim().parse::<usize>().map_err(|_| {
+                format!(
+                    "{CONDITIONAL_DISAGG_MAX_LARGE_LOCAL_ENV} must be a whole number, got {value:?}"
+                )
+            })?;
+        }
+        Ok(self)
+    }
 }
 
 impl Default for ConditionalDisaggConfig {
@@ -98,6 +158,8 @@ impl Default for ConditionalDisaggConfig {
             eff_isl_ratio_threshold: default_conditional_disagg_eff_isl_ratio_threshold(),
             prefill_busy_threshold: None,
             decode_busy_threshold: None,
+            decode_cost_factor: DEFAULT_CONDITIONAL_DISAGG_DECODE_COST_FACTOR,
+            max_large_local: DEFAULT_CONDITIONAL_DISAGG_MAX_LARGE_LOCAL,
         }
     }
 }
@@ -121,6 +183,15 @@ pub struct ConditionalDisaggDecisionInput {
     /// over the decode-busy line. `None` means the gate is disabled or the
     /// signal is unavailable.
     pub decode_chosen_worker_busy: Option<bool>,
+
+    /// Tokens the prefill worker the router would pick computes before it reaches this
+    /// request: what is booked on it, and its share of what the router's prefill queue
+    /// releases first. `None` means the signal is unavailable.
+    pub prefill_wait_tokens: Option<usize>,
+
+    /// Tokens booked for local prefill on the chosen decode worker whose first token has
+    /// not come. `None` means the signal is unavailable.
+    pub decode_backlog_tokens: Option<usize>,
 }
 
 impl ConditionalDisaggDecisionInput {
@@ -130,7 +201,19 @@ impl ConditionalDisaggDecisionInput {
             decode_chosen_cached_tokens,
             prefill_chosen_worker_busy: None,
             decode_chosen_worker_busy: None,
+            prefill_wait_tokens: None,
+            decode_backlog_tokens: None,
         }
+    }
+
+    pub fn with_prefill_wait_tokens(mut self, tokens: Option<usize>) -> Self {
+        self.prefill_wait_tokens = tokens;
+        self
+    }
+
+    pub fn with_decode_backlog_tokens(mut self, tokens: Option<usize>) -> Self {
+        self.decode_backlog_tokens = tokens;
+        self
     }
 
     pub fn with_prefill_chosen_worker_busy(mut self, busy: Option<bool>) -> Self {
@@ -296,6 +379,90 @@ pub trait ConditionalDisaggPolicy: Send + Sync {
     fn needs_prefill_worker_busy(&self) -> bool {
         false
     }
+
+    /// True iff this policy consumes
+    /// [`ConditionalDisaggDecisionInput::prefill_wait_tokens`] and
+    /// [`ConditionalDisaggDecisionInput::decode_backlog_tokens`].
+    fn needs_prefill_wait(&self) -> bool {
+        false
+    }
+
+    /// For a request this policy lets skip remote prefill: how many large local computes
+    /// its decode worker may run at once, this one included, when it is one. `None` when
+    /// the bypass does not count against that limit. The host takes the place with
+    /// [`LargeLocalComputes::try_start`] and sends the request on the prefill hop when
+    /// there is none.
+    fn large_local_limit(&self, _input: ConditionalDisaggDecisionInput) -> Option<usize> {
+        None
+    }
+}
+
+/// How many large local computes each decode worker runs, for the limit `isl_or_wait` sets.
+/// A compute counts from the decision that started it until its guard is dropped, which the
+/// host does at the request's first output.
+#[derive(Debug, Default)]
+pub struct LargeLocalComputes {
+    running: Mutex<HashMap<(u64, u32), usize>>,
+}
+
+impl LargeLocalComputes {
+    /// The large local computes running on one rank of a worker.
+    pub fn running(&self, worker_id: u64, dp_rank: u32) -> usize {
+        let running = self
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        running.get(&(worker_id, dp_rank)).copied().unwrap_or(0)
+    }
+
+    /// Counts one more large local compute on the rank, unless `limit` already run there.
+    /// The compute is over when the returned guard is dropped.
+    pub fn try_start(
+        self: &Arc<Self>,
+        worker_id: u64,
+        dp_rank: u32,
+        limit: usize,
+    ) -> Option<LargeLocalCompute> {
+        let mut running = self
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = running.entry((worker_id, dp_rank)).or_insert(0);
+        if *count >= limit {
+            if *count == 0 {
+                running.remove(&(worker_id, dp_rank));
+            }
+            return None;
+        }
+        *count += 1;
+        Some(LargeLocalCompute {
+            computes: Arc::clone(self),
+            worker: (worker_id, dp_rank),
+        })
+    }
+}
+
+/// One running large local compute. Dropping it frees its place on the decode worker.
+#[derive(Debug)]
+pub struct LargeLocalCompute {
+    computes: Arc<LargeLocalComputes>,
+    worker: (u64, u32),
+}
+
+impl Drop for LargeLocalCompute {
+    fn drop(&mut self) {
+        let mut running = self
+            .computes
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = running.get_mut(&self.worker) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                running.remove(&self.worker);
+            }
+        }
+    }
 }
 
 /// Build the configured conditional-disagg policy. Returns a disabled policy
@@ -314,11 +481,106 @@ pub fn make_conditional_disagg_policy(
             Box::new(PrefillLoadPolicy::from_config(config))
         }
         ConditionalDisaggPolicyKind::IslOrLoad => Box::new(IslOrLoadPolicy::from_config(config)),
+        ConditionalDisaggPolicyKind::IslOrWait => Box::new(IslOrWaitPolicy::from_config(config)),
     }
 }
 
 pub fn policy_needs_prefill_worker_busy(config: Option<&ConditionalDisaggConfig>) -> bool {
     make_conditional_disagg_policy(config).needs_prefill_worker_busy()
+}
+
+/// Conditional-disagg policy that compares the two ways to serve a request by the time each
+/// takes, counted in tokens the prefill worker computes.
+///
+/// `isl_bounding` sends a request to its decode worker when computing its new input there
+/// costs less than the prefill hop's fixed cost, which `eff_isl_threshold` states in tokens.
+/// That holds for an idle prefill worker. This policy adds what the hop costs under load:
+/// a request goes to its decode worker when
+///
+/// ```text
+/// (net-new tokens + decode backlog) x decode_cost_factor
+///     < eff_isl_threshold + tokens booked on the prefill worker + tokens queued ahead
+/// ```
+///
+/// The left side is when the decode worker would be done with it, behind the local prefills
+/// it has already been given; the right side is when the prefill worker would start on it.
+/// With nothing booked or queued on the prefill worker and no backlog the rule is
+/// `isl_bounding` with `decode_cost_factor` applied. A request `isl_bounding` lets through is
+/// always let through, as before. One at or above `eff_isl_threshold` is a large local
+/// compute, of which a decode worker runs at most `max_large_local` at once.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IslOrWaitPolicy {
+    isl: IslBoundingPolicy,
+    decode_cost_factor: f64,
+    max_large_local: usize,
+}
+
+impl IslOrWaitPolicy {
+    pub fn new(isl: IslBoundingPolicy, decode_cost_factor: f64, max_large_local: usize) -> Self {
+        Self {
+            isl,
+            decode_cost_factor,
+            max_large_local,
+        }
+    }
+
+    pub fn from_config(config: &ConditionalDisaggConfig) -> Self {
+        Self {
+            isl: IslBoundingPolicy::from_config(config),
+            decode_cost_factor: config.decode_cost_factor,
+            max_large_local: config.max_large_local,
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            isl: IslBoundingPolicy::disabled(),
+            decode_cost_factor: DEFAULT_CONDITIONAL_DISAGG_DECODE_COST_FACTOR,
+            max_large_local: DEFAULT_CONDITIONAL_DISAGG_MAX_LARGE_LOCAL,
+        }
+    }
+
+    /// Whether the request would wait longer for the prefill worker than its decode worker
+    /// needs to compute it. Without both load signals the answer is no.
+    fn wait_exceeds_local_cost(&self, input: ConditionalDisaggDecisionInput) -> bool {
+        let (Some(wait), Some(backlog)) = (input.prefill_wait_tokens, input.decode_backlog_tokens)
+        else {
+            return false;
+        };
+        let local = input.net_new_tokens().saturating_add(backlog) as f64 * self.decode_cost_factor;
+        let hop = self.isl.eff_isl_threshold.saturating_add(wait) as f64;
+        local < hop
+    }
+}
+
+impl Default for IslOrWaitPolicy {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+#[async_trait]
+impl ConditionalDisaggPolicy for IslOrWaitPolicy {
+    fn is_enabled(&self) -> bool {
+        self.isl.is_enabled()
+    }
+
+    async fn should_bypass_remote_prefill(&self, input: ConditionalDisaggDecisionInput) -> bool {
+        if !self.isl.is_enabled() {
+            return false;
+        }
+        self.isl.should_bypass_remote_prefill(input).await
+            || (self.max_large_local > 0 && self.wait_exceeds_local_cost(input))
+    }
+
+    fn needs_prefill_wait(&self) -> bool {
+        self.isl.is_enabled() && self.max_large_local > 0
+    }
+
+    fn large_local_limit(&self, input: ConditionalDisaggDecisionInput) -> Option<usize> {
+        // `isl_bounding` lets nothing of this size through, so the wait rule did.
+        (input.net_new_tokens() >= self.isl.eff_isl_threshold).then_some(self.max_large_local)
+    }
 }
 
 /// v1 conditional-disagg policy. Bypasses to AGG when the request is both
@@ -733,5 +995,259 @@ mod tests {
         let policy = enabled_or_policy();
         assert!(policy.should_bypass_remote_prefill(small_input(None)).await);
         assert!(!policy.should_bypass_remote_prefill(large_input(None)).await);
+    }
+
+    /// `isl_or_wait` as the spill-to-decode launcher sets conditional disaggregation: a hop
+    /// worth 4,332 tokens of prefill and no ratio test.
+    fn wait_policy(decode_cost_factor: f64, max_large_local: usize) -> IslOrWaitPolicy {
+        IslOrWaitPolicy::new(
+            IslBoundingPolicy::new(true, 4332, 1.0),
+            decode_cost_factor,
+            max_large_local,
+        )
+    }
+
+    /// A request with `net_new` tokens to compute on its decode worker, of a 100,000-token
+    /// prompt, with `wait` tokens ahead of it on the prefill worker and `backlog` tokens of
+    /// local prefill already booked on the decode worker.
+    fn waiting_input(
+        net_new: usize,
+        wait: Option<usize>,
+        backlog: Option<usize>,
+    ) -> ConditionalDisaggDecisionInput {
+        input(100_000, 100_000 - net_new)
+            .with_prefill_wait_tokens(wait)
+            .with_decode_backlog_tokens(backlog)
+    }
+
+    #[tokio::test]
+    async fn isl_or_wait_with_an_idle_prefill_worker_decides_as_isl_bounding() {
+        let policy = wait_policy(1.0, 1);
+        let isl = IslBoundingPolicy::new(true, 4332, 1.0);
+        for net_new in [0, 1, 4331, 4332, 4333, 20_000, 100_000] {
+            let input = waiting_input(net_new, Some(0), Some(0));
+            assert_eq!(
+                policy.should_bypass_remote_prefill(input).await,
+                isl.should_bypass_remote_prefill(input).await,
+                "{net_new}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn isl_or_wait_serves_locally_what_would_wait_longer_than_it_costs() {
+        let policy = wait_policy(1.0, 1);
+        // 20,000 tokens to compute locally against a hop worth 4,332 and 15,667 tokens ahead:
+        // the prefill worker would start on it before the decode worker is done.
+        assert!(
+            !policy
+                .should_bypass_remote_prefill(waiting_input(20_000, Some(15_667), Some(0)))
+                .await
+        );
+        // One more token ahead and the decode worker is done first.
+        assert!(
+            policy
+                .should_bypass_remote_prefill(waiting_input(20_000, Some(15_669), Some(0)))
+                .await
+        );
+        // Equal times take the hop, as `isl_bounding` does at its threshold.
+        assert!(
+            !policy
+                .should_bypass_remote_prefill(waiting_input(20_000, Some(15_668), Some(0)))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn isl_or_wait_counts_the_decode_workers_backlog_and_its_slower_prefill() {
+        // 30,000 tokens ahead on the prefill worker: a 20,000-token compute goes local.
+        let ahead = Some(30_000);
+        assert!(
+            wait_policy(1.0, 1)
+                .should_bypass_remote_prefill(waiting_input(20_000, ahead, Some(0)))
+                .await
+        );
+        // Behind 14,332 tokens of local prefill the decode worker is done exactly when the
+        // prefill worker would start: the hop. One token less: local.
+        assert!(
+            !wait_policy(1.0, 1)
+                .should_bypass_remote_prefill(waiting_input(20_000, ahead, Some(14_332)))
+                .await
+        );
+        assert!(
+            wait_policy(1.0, 1)
+                .should_bypass_remote_prefill(waiting_input(20_000, ahead, Some(14_331)))
+                .await
+        );
+        // A decode worker that needs twice as long per token: 40,000 against 34,332.
+        assert!(
+            !wait_policy(2.0, 1)
+                .should_bypass_remote_prefill(waiting_input(20_000, ahead, Some(0)))
+                .await
+        );
+        assert!(
+            wait_policy(1.5, 1)
+                .should_bypass_remote_prefill(waiting_input(20_000, ahead, Some(0)))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn isl_or_wait_keeps_small_turns_local_whatever_the_load() {
+        let policy = wait_policy(3.0, 1);
+        // Under the threshold `isl_bounding` decides, with no load signal, with none ahead
+        // and behind any backlog.
+        for (wait, backlog) in [(None, None), (Some(0), Some(0)), (Some(0), Some(1_000_000))] {
+            assert!(
+                policy
+                    .should_bypass_remote_prefill(waiting_input(4331, wait, backlog))
+                    .await
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn isl_or_wait_without_a_load_signal_falls_back_to_isl_bounding() {
+        let policy = wait_policy(1.0, 1);
+        for (wait, backlog) in [(None, None), (Some(1_000_000), None), (None, Some(0))] {
+            assert!(
+                !policy
+                    .should_bypass_remote_prefill(waiting_input(20_000, wait, backlog))
+                    .await
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn isl_or_wait_is_off_when_disabled_and_isl_bounding_at_a_limit_of_zero() {
+        let busy = waiting_input(20_000, Some(1_000_000), Some(0));
+        let disabled = IslOrWaitPolicy::disabled();
+        assert!(!disabled.is_enabled());
+        assert!(!disabled.needs_prefill_wait());
+        assert!(!disabled.should_bypass_remote_prefill(busy).await);
+        assert!(
+            !disabled
+                .should_bypass_remote_prefill(waiting_input(1, Some(0), Some(0)))
+                .await
+        );
+
+        let none_large = wait_policy(1.0, 0);
+        assert!(none_large.is_enabled());
+        // Nothing to probe the prefill worker for.
+        assert!(!none_large.needs_prefill_wait());
+        assert!(!none_large.should_bypass_remote_prefill(busy).await);
+        assert!(
+            none_large
+                .should_bypass_remote_prefill(waiting_input(4331, Some(0), Some(0)))
+                .await
+        );
+    }
+
+    #[test]
+    fn isl_or_wait_asks_for_the_wait_and_limits_only_large_computes() {
+        let policy = wait_policy(1.0, 2);
+        assert!(policy.needs_prefill_wait());
+        assert!(!policy.needs_prefill_worker_busy());
+        assert_eq!(
+            policy.large_local_limit(waiting_input(4331, Some(0), Some(0))),
+            None
+        );
+        assert_eq!(
+            policy.large_local_limit(waiting_input(4332, Some(0), Some(0))),
+            Some(2)
+        );
+        // The other policies count nothing against the limit and ask for no wait.
+        let isl = IslBoundingPolicy::new(true, 4332, 1.0);
+        assert!(!isl.needs_prefill_wait());
+        assert_eq!(
+            isl.large_local_limit(waiting_input(100, Some(0), Some(0))),
+            None
+        );
+        assert!(!enabled_or_policy().needs_prefill_wait());
+    }
+
+    #[test]
+    fn isl_or_wait_is_built_from_its_name_and_the_two_settings() {
+        assert_eq!(
+            "isl_or_wait".parse::<ConditionalDisaggPolicyKind>(),
+            Ok(ConditionalDisaggPolicyKind::IslOrWait)
+        );
+        assert_eq!(
+            ConditionalDisaggPolicyKind::IslOrWait.to_string(),
+            "isl_or_wait"
+        );
+        let defaults = ConditionalDisaggConfig::default();
+        assert_eq!(defaults.policy, ConditionalDisaggPolicyKind::IslBounding);
+        assert_eq!(defaults.decode_cost_factor, 1.0);
+        assert_eq!(defaults.max_large_local, 1);
+
+        let config = ConditionalDisaggConfig {
+            enabled: true,
+            policy: ConditionalDisaggPolicyKind::IslOrWait,
+            eff_isl_threshold: 4332,
+            eff_isl_ratio_threshold: 1.0,
+            ..ConditionalDisaggConfig::default()
+        }
+        .with_env_overrides(|name| match name {
+            CONDITIONAL_DISAGG_DECODE_COST_FACTOR_ENV => Some("1.5".to_string()),
+            CONDITIONAL_DISAGG_MAX_LARGE_LOCAL_ENV => Some(" 2 ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.decode_cost_factor, 1.5);
+        assert_eq!(config.max_large_local, 2);
+        let policy = make_conditional_disagg_policy(Some(&config));
+        assert!(policy.is_enabled());
+        assert!(policy.needs_prefill_wait());
+        assert_eq!(
+            policy.large_local_limit(waiting_input(20_000, Some(0), Some(0))),
+            Some(2)
+        );
+
+        // Unset variables leave the defaults; a value that cannot be meant is refused.
+        let unset = ConditionalDisaggConfig::default()
+            .with_env_overrides(|_| None)
+            .unwrap();
+        assert_eq!(unset, ConditionalDisaggConfig::default());
+        for (name, value) in [
+            (CONDITIONAL_DISAGG_DECODE_COST_FACTOR_ENV, "0"),
+            (CONDITIONAL_DISAGG_DECODE_COST_FACTOR_ENV, "-1"),
+            (CONDITIONAL_DISAGG_DECODE_COST_FACTOR_ENV, "nan"),
+            (CONDITIONAL_DISAGG_DECODE_COST_FACTOR_ENV, "fast"),
+            (CONDITIONAL_DISAGG_MAX_LARGE_LOCAL_ENV, "-1"),
+            (CONDITIONAL_DISAGG_MAX_LARGE_LOCAL_ENV, "1.5"),
+        ] {
+            let error = ConditionalDisaggConfig::default()
+                .with_env_overrides(|asked| (asked == name).then(|| value.to_string()))
+                .unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+    }
+
+    #[test]
+    fn large_local_computes_are_limited_per_decode_worker_until_their_guard_drops() {
+        let computes = Arc::new(LargeLocalComputes::default());
+        let first = computes.try_start(7, 0, 2).unwrap();
+        let second = computes.try_start(7, 0, 2).unwrap();
+        assert_eq!(computes.running(7, 0), 2);
+        // The worker is at its limit; another worker, and another rank of it, are not.
+        assert!(computes.try_start(7, 0, 2).is_none());
+        let elsewhere = computes.try_start(8, 0, 1).unwrap();
+        let other_rank = computes.try_start(7, 1, 1).unwrap();
+        assert_eq!(computes.running(8, 0), 1);
+        assert_eq!(computes.running(7, 1), 1);
+        assert!(computes.try_start(8, 0, 1).is_none());
+
+        // A finished compute frees its place.
+        drop(first);
+        assert_eq!(computes.running(7, 0), 1);
+        let third = computes.try_start(7, 0, 2).unwrap();
+        assert!(computes.try_start(7, 0, 2).is_none());
+        drop((second, third, elsewhere, other_rank));
+        assert_eq!(computes.running(7, 0), 0);
+        assert_eq!(computes.running(8, 0), 0);
+        // A limit of zero admits nothing and leaves nothing behind.
+        assert!(computes.try_start(9, 0, 0).is_none());
+        assert!(computes.running.lock().unwrap().is_empty());
     }
 }

@@ -344,6 +344,9 @@ pub(crate) struct RoutePlanSignals {
     pub(crate) cached_tokens: usize,
     pub(crate) potential_decode_blocks: u64,
     pub(crate) total_kv_blocks: Option<u64>,
+    /// Prompt tokens booked on the worker whose prefill has not completed. `None` when the
+    /// selection carried no load.
+    pub(crate) active_prefill_tokens: Option<usize>,
 }
 
 impl RoutePreview {

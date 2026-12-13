@@ -3,7 +3,9 @@
 
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_scheduler::host::PrefillLoadEstimator;
-use dynamo_worker_selection::host::{ConditionalDisaggConfig, make_conditional_disagg_policy};
+use dynamo_worker_selection::host::{
+    ConditionalDisaggConfig, ConditionalDisaggPolicyKind, make_conditional_disagg_policy,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -54,6 +56,31 @@ struct PrefillAdvertisement {
     /// keyed on. The decode set's value would index this pool at the wrong
     /// granularity if the two ever differ.
     kv_cache_block_size: u32,
+}
+
+/// Applies the two `isl_or_wait` settings, which the flat router configuration does not
+/// carry, from the process environment. A value it refuses is logged and leaves the default
+/// in place, so the frontend still starts; the settings in force are logged for that policy.
+fn conditional_disagg_env_overrides(config: ConditionalDisaggConfig) -> ConditionalDisaggConfig {
+    let config = match config
+        .clone()
+        .with_env_overrides(|name| std::env::var(name).ok())
+    {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::error!(%error, "ignoring the conditional_disagg isl_or_wait settings");
+            config
+        }
+    };
+    if config.enabled && config.policy == ConditionalDisaggPolicyKind::IslOrWait {
+        tracing::info!(
+            eff_isl_threshold = config.eff_isl_threshold,
+            decode_cost_factor = config.decode_cost_factor,
+            max_large_local = config.max_large_local,
+            "conditional_disagg isl_or_wait: a request is prefilled on its decode worker when it would wait longer for the prefill worker than that takes"
+        );
+    }
+    config
 }
 
 fn requires_encoder_result(card: &ModelDeploymentCard) -> bool {
@@ -185,6 +212,7 @@ impl PrefillRouter {
             conditional_disagg_policy: make_conditional_disagg_policy(None),
             conditional_disagg_prefill_busy_threshold: None,
             conditional_disagg_decode_busy_threshold: None,
+            large_local_computes: Arc::default(),
             prefill_load_estimator: None,
             model_name: String::new(), // Not used for disabled router
             namespace: String::new(),  // Not used for disabled router
@@ -215,12 +243,12 @@ impl PrefillRouter {
     ) -> Arc<Self> {
         let cancel_token = parent_token.child_token();
         let (target_tx, target_rx) = watch::channel(None);
-        let conditional_disagg_policy = make_conditional_disagg_policy(
-            kv_router_config
-                .as_ref()
-                .map(ConditionalDisaggConfig::from)
-                .as_ref(),
-        );
+        let conditional_disagg_config = kv_router_config
+            .as_ref()
+            .map(ConditionalDisaggConfig::from)
+            .map(conditional_disagg_env_overrides);
+        let conditional_disagg_policy =
+            make_conditional_disagg_policy(conditional_disagg_config.as_ref());
         let conditional_disagg_prefill_busy_threshold = kv_router_config.as_ref().and_then(|c| {
             c.conditional_disagg_prefill_busy_threshold
                 .or(c.router_queue_threshold)
@@ -245,6 +273,7 @@ impl PrefillRouter {
             conditional_disagg_policy,
             conditional_disagg_prefill_busy_threshold,
             conditional_disagg_decode_busy_threshold,
+            large_local_computes: Arc::default(),
             prefill_load_estimator,
             model_name,
             namespace,

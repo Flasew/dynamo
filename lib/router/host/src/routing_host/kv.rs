@@ -198,6 +198,9 @@ impl RoutingHost {
             cached_tokens: selection.cached_tokens,
             potential_decode_blocks: selection.potential_decode_blocks,
             total_kv_blocks,
+            active_prefill_tokens: selection
+                .selected_worker_load
+                .map(|load| load.active_prefill_tokens),
         }
     }
 
@@ -366,6 +369,36 @@ impl RoutingHost {
         request: &SingleIn<PreprocessedRequest>,
         threshold: f64,
     ) -> Result<bool, Error> {
+        match self.probe_prefill_worker(request).await? {
+            SelectionOutcome::Routed(selection) => selection
+                .selected_worker_load
+                .map(|load| load.prefill_load_exceeds(threshold))
+                .ok_or_else(|| anyhow::anyhow!("advisory prefill selection returned no load")),
+            SelectionOutcome::QueueRejected(_) => Ok(true),
+        }
+    }
+
+    /// Tokens the prefill worker the router would pick for `request` computes before it
+    /// reaches the request: what is booked on it and what the router queue releases first.
+    /// `None` when the queue would refuse the request, which leaves no wait to compare.
+    pub(crate) async fn prefill_wait_tokens(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+    ) -> Result<Option<usize>, Error> {
+        match self.probe_prefill_worker(request).await? {
+            SelectionOutcome::Routed(selection) => selection
+                .selected_worker_load
+                .map(|load| Some(load.prefill_wait_tokens()))
+                .ok_or_else(|| anyhow::anyhow!("advisory prefill selection returned no load")),
+            SelectionOutcome::QueueRejected(_) => Ok(None),
+        }
+    }
+
+    /// Selects a prefill worker for `request` without admitting it.
+    async fn probe_prefill_worker(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+    ) -> Result<SelectionOutcome, Error> {
         // A local budget is sound here and only here: the probe is pinned to
         // `RequestPhase::Prefill`, which never selects `DispatchWhenStopped`, so
         // nothing it runs can arm or spend a budget.
@@ -387,13 +420,7 @@ impl RoutingHost {
                 )
             })
             .await?;
-        match outcome {
-            SelectionOutcome::Routed(selection) => selection
-                .selected_worker_load
-                .map(|load| load.prefill_load_exceeds(threshold))
-                .ok_or_else(|| anyhow::anyhow!("advisory prefill selection returned no load")),
-            SelectionOutcome::QueueRejected(_) => Ok(true),
-        }
+        Ok(outcome)
     }
 
     /// Move a plan's booking into a [`RequestGuard`] and record the routing

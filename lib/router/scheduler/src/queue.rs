@@ -5387,6 +5387,82 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn advisory_selection_counts_the_queued_tokens_ahead_of_the_probe() {
+        // (queue order, workers, tokens ahead of a 32-token probe, the same with 20 of the
+        // probe's tokens credited as fetched)
+        for (queue_policy, workers, ahead, ahead_credited) in [
+            // Shortest-first releases only the 16-token request before a 32-token one, and
+            // nothing before a 12-token one.
+            (RouterQueuePolicy::Wspt, 1, 16, 0),
+            // The other orders release everything that already waits.
+            (RouterQueuePolicy::Fcfs, 1, 64, 64),
+            (RouterQueuePolicy::Edf, 1, 64, 64),
+            // Two workers share the queue.
+            (RouterQueuePolicy::Wspt, 2, 8, 0),
+            (RouterQueuePolicy::Fcfs, 2, 32, 32),
+        ] {
+            let profile = policy_profile(
+                None,
+                vec![PolicyClassConfig {
+                    queue_policy,
+                    busy_thresholds: BusyThresholds::default()
+                        .with_prefill_busy_threshold_frac(Some(0.0)),
+                    ..class("standard", 1)
+                }],
+            );
+            let (queue, _slots) = make_queue_with_profile(workers, 16, 64, profile);
+            let probe = |request_id: &str| {
+                let queue = Arc::clone(&queue);
+                let (request, _response_rx) = make_request(request_id, 32);
+                async move {
+                    queue
+                        .select_without_admission(request)
+                        .await
+                        .unwrap()
+                        .selected_worker_load
+                }
+            };
+            // Nothing is booked and nothing waits.
+            let idle = probe("probe-idle").await;
+            assert_eq!(idle.queued_tokens_ahead, 0, "{queue_policy} {workers}");
+            assert_eq!(idle.prefill_wait_tokens(), 0, "{queue_policy} {workers}");
+
+            // Every worker runs one request; two more wait.
+            for worker in 0..workers {
+                let (active, active_rx) = make_request(&format!("active-{worker}"), 64);
+                queue.enqueue(active).await;
+                active_rx.await.unwrap().unwrap();
+            }
+            let (long, _long_rx) = make_request("long", 48);
+            queue.enqueue(long).await;
+            let (short, _short_rx) = make_request("short", 16);
+            queue.enqueue(short).await;
+            assert_eq!(queue.pending_count(), 2);
+
+            let busy = probe("probe-busy").await;
+            assert_eq!(busy.active_prefill_tokens, 64, "{queue_policy} {workers}");
+            assert_eq!(busy.queued_tokens_ahead, ahead, "{queue_policy} {workers}");
+            assert_eq!(
+                busy.prefill_wait_tokens(),
+                64 + ahead,
+                "{queue_policy} {workers}"
+            );
+
+            // A probe that will fetch part of its prefix is costed as the queue would cost it.
+            let credited_id = format!("probe-credited-{queue_policy}-{workers}");
+            dynamo_worker_selection::host::credit_queue(&credited_id, 20);
+            let credited = probe(&credited_id).await;
+            dynamo_worker_selection::host::take_booking_credit(&credited_id);
+            assert_eq!(
+                credited.queued_tokens_ahead, ahead_credited,
+                "{queue_policy} {workers}"
+            );
+            // The probes booked nothing and queued nothing.
+            assert_eq!(queue.pending_count(), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn wspt_class_budget_neither_reorders_nor_expires_queued_requests() {
         let profile = policy_profile(
             None,

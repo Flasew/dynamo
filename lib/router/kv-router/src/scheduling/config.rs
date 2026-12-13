@@ -1289,6 +1289,9 @@ impl From<&KvRouterConfig> for ConditionalDisaggConfig {
             eff_isl_ratio_threshold: config.conditional_disagg_eff_isl_ratio_threshold,
             prefill_busy_threshold: config.conditional_disagg_prefill_busy_threshold,
             decode_busy_threshold: config.conditional_disagg_decode_busy_threshold,
+            // The flat configuration does not carry the two `isl_or_wait` settings: the
+            // host reads them from the environment where it builds the policy.
+            ..Self::default()
         }
     }
 }

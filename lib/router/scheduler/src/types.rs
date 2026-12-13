@@ -281,9 +281,22 @@ pub struct AdvisoryWorkerLoad {
     pub active_prefill_tokens: usize,
     pub prefill_token_capacity: usize,
     pub total_kv_blocks: Option<usize>,
+    /// The selected worker's share of the uncached tokens that wait in the router queue and
+    /// leave it before the probing request would: every queued request, or in a
+    /// shortest-first class those that compute no more than it. Only an advisory selection
+    /// counts it; an admitted one has left the queue and reads zero.
+    pub queued_tokens_ahead: usize,
 }
 
 impl AdvisoryWorkerLoad {
+    /// Tokens the selected worker computes before it reaches a request that arrives now:
+    /// what is booked on it and what the router queue releases first. An estimate, in the
+    /// queue's own cost: a cheaper request that arrives later still goes first.
+    pub fn prefill_wait_tokens(&self) -> usize {
+        self.active_prefill_tokens
+            .saturating_add(self.queued_tokens_ahead)
+    }
+
     pub fn prefill_load_exceeds(&self, threshold: f64) -> bool {
         self.active_prefill_tokens as f64 > threshold * self.prefill_token_capacity as f64
     }

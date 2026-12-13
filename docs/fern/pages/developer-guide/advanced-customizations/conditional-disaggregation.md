@@ -61,7 +61,7 @@ The config fields map to these policy settings:
 
 | Config Field | Default | Use |
 | --- | --- | --- |
-| `policy` | `isl_bounding` | Selects the policy: `isl_bounding`, `prefill_load`, or `isl_or_load`. |
+| `policy` | `isl_bounding` | Selects the policy: `isl_bounding`, `prefill_load`, `isl_or_load`, or `isl_or_wait`. |
 | `eff_isl_threshold` | `2048` | For `isl_bounding` and the ISL condition within `isl_or_load`, require effective ISL to be below this many tokens. |
 | `eff_isl_ratio_threshold` | `0.7` | For `isl_bounding` and the ISL condition within `isl_or_load`, require the `effective ISL : raw ISL` ratio to be below this value. Must be in `[0.0, 1.0]`; `1.0` switches the ratio test off, so a request with no cached prefix qualifies when it is under `eff_isl_threshold`. |
 | `prefill_busy_threshold` | Unset | Sets the prefill busy threshold for `prefill_load` and `isl_or_load`. When unset, those policies inherit `--router-queue-threshold` if it is set. |
@@ -74,3 +74,21 @@ The available policies are:
 | `isl_bounding` | Effective ISL is below `eff_isl_threshold` AND the effective/raw ISL ratio is below `eff_isl_ratio_threshold`. |
 | `prefill_load` | The selected prefill worker is above the configured prefill busy threshold. |
 | `isl_or_load` | Either the `isl_bounding` condition OR the `prefill_load` condition is true. |
+| `isl_or_wait` | Either the `isl_bounding` condition is true OR the request would wait longer for the prefill worker than its decode worker needs to compute it: `(effective ISL + decode backlog) x decode cost factor < eff_isl_threshold + prefill backlog`, at most a set number of such computes at once per decode worker. |
+
+`isl_or_wait` reads `eff_isl_threshold` as the fixed cost of the prefill hop, in tokens the
+prefill worker computes in that time, which is what `isl_bounding` compares a request against
+when the prefill worker is idle. It adds what the hop costs under load. The prefill backlog is
+the prompt tokens booked on the prefill worker the router would pick plus its share of the
+uncached tokens that wait in the router queue and leave it before this request would: all of
+them, or under a `wspt` class those of the requests that compute no more than it. The decode
+backlog is the prompt tokens booked for local prefill on the selected decode worker whose
+first token has not come. A request below `eff_isl_threshold` is decided by `isl_bounding`
+alone. One at or above it is a large local compute and holds one of its decode worker's
+places until its first output; when they are all taken the request takes the prefill hop.
+Two settings are read from the frontend's environment:
+
+| Environment Variable | Default | Use |
+| --- | --- | --- |
+| `DYN_ROUTER_CONDITIONAL_DISAGG_DECODE_COST_FACTOR` | `1.0` | How many times longer the decode worker takes to compute a prompt token than the prefill worker. A positive number. |
+| `DYN_ROUTER_CONDITIONAL_DISAGG_MAX_LARGE_LOCAL` | `1` | How many local computes at or above `eff_isl_threshold` one decode worker runs at once. `0` leaves `isl_or_wait` deciding as `isl_bounding`. |

@@ -84,6 +84,8 @@ CONDITIONAL_DISAGG_POLICY_CHOICES: tuple[str, ...] = (
     "isl_bounding",
     "prefill_load",
     "isl_or_load",
+    # Reads no busy threshold: it compares the prefill worker's backlog in tokens.
+    "isl_or_wait",
 )
 LOAD_AWARE_CONDITIONAL_DISAGG_POLICIES: frozenset[str] = frozenset(
     {"prefill_load", "isl_or_load"}

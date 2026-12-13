@@ -145,7 +145,11 @@ hop_hints=('' "${DECODE_HOP_HINTS:-0}")
 # would have to compute number fewer than LOCAL_PREFILL_TOKENS. The router counts what the
 # decode worker holds on its GPU and, at full weight, in its vLLM host tier.
 # LOCAL_PREFILL_EXTRA adds fields to the router's conditional-disaggregation settings, such as
-# '"policy":"isl_or_load","prefill_busy_threshold":0.5' (no spaces).
+# '"policy":"isl_or_load","prefill_busy_threshold":0.5' (no spaces). With '"policy":"isl_or_wait"'
+# a larger turn is also prefilled on its decode worker when it would wait longer for the
+# prefill worker than that takes; LOCAL_DECODE_COST_FACTOR (default 1.0) says how many times
+# longer the decode worker takes per token, and LOCAL_MAX_LARGE (default 1) how many such
+# computes one decode worker runs at once.
 frontend_env=()
 if [[ -n ${LOCAL_PREFILL_TOKENS:-} ]]; then
     frontend_env=(
@@ -153,6 +157,14 @@ if [[ -n ${LOCAL_PREFILL_TOKENS:-} ]]; then
         "DYN_ROUTER_CONDITIONAL_DISAGG_CONFIG={\"eff_isl_threshold\":$LOCAL_PREFILL_TOKENS,\"eff_isl_ratio_threshold\":1.0${LOCAL_PREFILL_EXTRA:+,$LOCAL_PREFILL_EXTRA}}"
         DYN_ROUTER_HOST_CACHE_HIT_WEIGHT=1.0
     )
+    # The two settings of "policy":"isl_or_wait" (LOCAL_PREFILL_EXTRA), which the frontend
+    # reads from its environment.
+    if [[ -n ${LOCAL_DECODE_COST_FACTOR:-} ]]; then
+        frontend_env+=("DYN_ROUTER_CONDITIONAL_DISAGG_DECODE_COST_FACTOR=$LOCAL_DECODE_COST_FACTOR")
+    fi
+    if [[ -n ${LOCAL_MAX_LARGE:-} ]]; then
+        frontend_env+=("DYN_ROUTER_CONDITIONAL_DISAGG_MAX_LARGE_LOCAL=$LOCAL_MAX_LARGE")
+    fi
 fi
 
 title="KVCR prefill and decode (TP$TP_SIZE, $SPILL_POLICY)"

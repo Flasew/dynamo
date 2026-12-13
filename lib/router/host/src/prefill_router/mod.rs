@@ -21,7 +21,9 @@ use dynamo_runtime::{
     protocols::{EndpointId, annotated::Annotated},
 };
 use dynamo_scheduler::host::{PrefillLoadEstimator, RouterConfigOverride, RoutingConstraints};
-use dynamo_worker_selection::host::ConditionalDisaggPolicy;
+use dynamo_worker_selection::host::{
+    ConditionalDisaggPolicy, LargeLocalCompute, LargeLocalComputes,
+};
 use futures::{StreamExt, stream};
 
 use crate::{
@@ -295,6 +297,8 @@ pub struct PrefillRouter {
     conditional_disagg_prefill_busy_threshold: Option<f64>,
     /// Dedicated decode-busy guard threshold. `None` means disabled.
     conditional_disagg_decode_busy_threshold: Option<f64>,
+    /// The large local computes each decode worker runs, for the policy's limit on them.
+    large_local_computes: Arc<LargeLocalComputes>,
     prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     /// Model name (used for logging / lifecycle messages).
     model_name: String,
@@ -426,6 +430,21 @@ fn with_bypass_marker(
     Ok(ResponseStream::new(Box::pin(merged), ctx))
 }
 
+/// Frees a large local compute's place on its decode worker at the request's first
+/// output, when the compute is over, or when the stream is dropped before one came.
+fn release_at_first_output(
+    response_stream: ManyOut<Annotated<LLMEngineOutput>>,
+    large_local: Option<LargeLocalCompute>,
+) -> ManyOut<Annotated<LLMEngineOutput>> {
+    let Some(large_local) = large_local else {
+        return response_stream;
+    };
+    let ctx = response_stream.context();
+    let mut large_local = Some(large_local);
+    let released = response_stream.inspect(move |_| drop(large_local.take()));
+    ResponseStream::new(Box::pin(released), ctx)
+}
+
 impl Drop for PrefillRouter {
     fn drop(&mut self) {
         tracing::debug!("Dropping PrefillRouter, cancelling background activation task");
@@ -520,6 +539,8 @@ impl
                         .expect("conditional plan requires a decode RoutingHost");
                     let tracker = conditional_request.tracker.clone();
                     let encoder_binding = decision.encoder_binding;
+                    // Dropped with this call when the dispatch fails.
+                    let large_local = decision.large_local;
                     let response_stream = decode_host
                         .dispatch_kv_plan_with_validation(
                             conditional_request,
@@ -535,6 +556,7 @@ impl
                             },
                         )
                         .await?;
+                    let response_stream = release_at_first_output(response_stream, large_local);
                     return with_bypass_marker(response_stream, client_requested_bypass_marker);
                 }
                 Ok(None) => {

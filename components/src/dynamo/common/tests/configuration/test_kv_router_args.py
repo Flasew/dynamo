@@ -604,6 +604,33 @@ def test_conditional_disagg_config_cli_lowers_to_router_kwargs() -> None:
     assert kwargs["conditional_disagg_decode_busy_threshold"] == 0.9
 
 
+def test_conditional_disagg_isl_or_wait_needs_no_busy_threshold() -> None:
+    parser = argparse.ArgumentParser()
+    FrontendArgGroup().add_arguments(parser)
+
+    config = FrontendConfig.from_cli_args(
+        parser.parse_args(
+            [
+                "--router-mode",
+                "kv",
+                "--router-conditional-disagg",
+                "--router-conditional-disagg-config",
+                '{"policy":"isl_or_wait","eff_isl_threshold":4332,'
+                '"eff_isl_ratio_threshold":1.0}',
+            ]
+        )
+    )
+    config.validate()
+    kwargs = config.kv_router_kwargs()
+
+    assert kwargs["conditional_disagg_enabled"] is True
+    assert kwargs["conditional_disagg_policy"] == "isl_or_wait"
+    assert kwargs["conditional_disagg_eff_isl_threshold"] == 4332
+    # The policy compares token backlogs, so neither busy threshold is asked for.
+    assert kwargs["conditional_disagg_prefill_busy_threshold"] is None
+    assert kwargs["conditional_disagg_decode_busy_threshold"] is None
+
+
 def test_conditional_disagg_requires_router_kv_events() -> None:
     parser = argparse.ArgumentParser()
     FrontendArgGroup().add_arguments(parser)

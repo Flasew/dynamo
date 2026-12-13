@@ -24,7 +24,8 @@ pub use crate::request::CallerHints;
 
 pub use crate::conditional_disagg::{
     ConditionalDisaggConfig, ConditionalDisaggDecisionInput, ConditionalDisaggPolicyKind,
-    credit_booking, credit_queue, peek_credit, peer_cached_tokens, take_booking_credit,
+    LargeLocalCompute, LargeLocalComputes, credit_booking, credit_queue, peek_credit,
+    peer_cached_tokens, take_booking_credit,
 };
 pub use crate::error::WorkerSelectionPolicyError;
 pub use crate::hosted::{HostedSelectionRequest, HostedWorkerPicker};

@@ -219,6 +219,8 @@ impl<
                             total_kv_blocks: capacity
                                 .total_kv_blocks()
                                 .map(|blocks| blocks as usize),
+                            // Counted for an advisory selection alone.
+                            queued_tokens_ahead: 0,
                         };
                         SelectedWorkerForRequest {
                             selection,
@@ -241,11 +243,43 @@ impl<
         self.with_projected_loads(request, decay_now, None, |actor, request, _| {
             let selected =
                 actor.select_worker_for_request(request, false, None, eligibility_refresh)?;
+            let mut selected_worker_load = selected.selected_worker_load;
+            selected_worker_load.queued_tokens_ahead =
+                actor.queued_tokens_ahead(request, selected.selection.cached_tokens);
             Ok(AdvisorySchedulingResponse {
-                selected_worker_load: selected.selected_worker_load,
+                selected_worker_load,
                 response: selected.into_response(request),
             })
         })
+    }
+
+    /// One worker's share of the uncached tokens that wait in the queue and leave it before
+    /// a request like `request` would, of which the worker selected for it caches
+    /// `cached_tokens`: every queued request of a class that does not order by cost, and in
+    /// a shortest-first class those that compute no more than it.
+    fn queued_tokens_ahead(&self, request: &SchedulingRequest, cached_tokens: usize) -> usize {
+        if self.pending.pending_count() == 0 {
+            return 0;
+        }
+        // As the queue itself costs a request that will fetch part of its prefix.
+        let cached_tokens = request
+            .mode
+            .request_id()
+            .and_then(dynamo_worker_selection::host::peek_credit)
+            .map_or(cached_tokens, |credited| credited.max(cached_tokens));
+        let cost = QueueSnapshot::new(request.isl_tokens, cached_tokens).scheduling_cost_tokens;
+        let ahead = self
+            .pending
+            .entries()
+            .filter(|entry| {
+                self.profile.class(entry.class_index()).queue_policy
+                    != dynamo_admission::RouterQueuePolicy::Wspt
+                    || entry.snapshot().scheduling_cost_tokens <= cost
+            })
+            .fold(0usize, |ahead, entry| {
+                ahead.saturating_add(entry.snapshot().scheduling_cost_tokens)
+            });
+        ahead / self.workers_with_configs.borrow().len().max(1)
     }
 
     /// Run the full scheduling pipeline for a single request of the context's class:

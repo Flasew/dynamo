@@ -8,8 +8,8 @@ use anyhow::Result;
 use dynamo_runtime::pipeline::SingleIn;
 use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
 use dynamo_worker_selection::host::{
-    ConditionalDisaggDecisionInput, credit_booking, credit_queue, peer_cached_tokens,
-    take_booking_credit,
+    ConditionalDisaggDecisionInput, LargeLocalCompute, credit_booking, credit_queue,
+    peer_cached_tokens, take_booking_credit,
 };
 
 use super::PrefillRouter;
@@ -26,6 +26,9 @@ pub(super) struct ConditionalDisaggDecodeDecision {
     pub overlap_tokens: usize,
     pub net_new_tokens: usize,
     pub(super) encoder_binding: Option<Arc<super::PrefillBinding>>,
+    /// The decode worker's place for a large local compute, when this is one. Held until
+    /// the request's first output.
+    pub(super) large_local: Option<LargeLocalCompute>,
 }
 
 impl PrefillRouter {
@@ -165,6 +168,28 @@ impl PrefillRouter {
             );
             input = input.with_prefill_chosen_worker_busy(busy);
         }
+        if self.conditional_disagg_policy.needs_prefill_wait() {
+            // The probe is costed as the prefill queue would cost the request, so it counts
+            // what that queue releases before it.
+            if peer_credit.prefill_cached_tokens > 0 {
+                credit_queue(request_id, peer_credit.prefill_cached_tokens);
+            }
+            let wait = match self.peek_prefill_wait_tokens(request).await {
+                Ok(wait) => wait,
+                Err(error) if is_cancelled(&error) => return Err(error),
+                Err(error) => {
+                    tracing::debug!(
+                        request_id,
+                        %error,
+                        "Conditional disagg prefill-wait probe failed; treating the wait as unavailable"
+                    );
+                    None
+                }
+            };
+            input = input
+                .with_prefill_wait_tokens(wait)
+                .with_decode_backlog_tokens(signals.active_prefill_tokens);
+        }
         let net_new_tokens = input.net_new_tokens();
         let overlap_tokens =
             (signals.overlap_blocks as usize) * (decode_host.kv_router().block_size() as usize);
@@ -182,10 +207,25 @@ impl PrefillRouter {
         };
         input = input.with_decode_chosen_worker_busy(decode_busy);
 
-        let bypass =
+        let mut bypass =
             decode_gate_allows_bypass(policy_says_bypass, decode_gate_configured, decode_busy);
+        // A large local compute takes one of its decode worker's places, and the prefill
+        // hop when they are all taken.
+        let mut large_local = None;
+        let mut large_local_refused = false;
+        if bypass && let Some(limit) = self.conditional_disagg_policy.large_local_limit(input) {
+            large_local = self.large_local_computes.try_start(
+                signals.worker.worker_id,
+                signals.worker.dp_rank,
+                limit,
+            );
+            large_local_refused = large_local.is_none();
+            bypass = !large_local_refused;
+        }
         let decode_gate_decision = if !policy_says_bypass {
             "bypass_declined_by_policy"
+        } else if large_local_refused {
+            "bypass_denied_large_local_limit"
         } else if !decode_gate_configured {
             "bypass_allowed_decode_gate_disabled"
         } else if decode_busy.is_none() {
@@ -225,6 +265,7 @@ impl PrefillRouter {
                 overlap_tokens,
                 net_new_tokens,
                 encoder_binding,
+                large_local,
             }));
         }
 
@@ -234,6 +275,16 @@ impl PrefillRouter {
             credit_queue(request_id, peer_credit.prefill_cached_tokens);
         }
         Ok(None)
+    }
+
+    async fn peek_prefill_wait_tokens(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+    ) -> Result<Option<usize>> {
+        let Some(binding) = self.binding() else {
+            return Ok(None);
+        };
+        binding.router.prefill_wait_tokens(request).await
     }
 
     async fn peek_prefill_chosen_worker_busy(
@@ -275,6 +326,8 @@ fn log_conditional_disagg_decision(
         net_new_tokens,
         overlap_tokens,
         prefill_chosen_worker_busy = ?input.prefill_chosen_worker_busy,
+        prefill_wait_tokens = ?input.prefill_wait_tokens,
+        decode_backlog_tokens = ?input.decode_backlog_tokens,
         decode_chosen_worker_busy = ?decode_busy,
         cached_tokens = signals.cached_tokens,
         potential_decode_blocks = signals.potential_decode_blocks,

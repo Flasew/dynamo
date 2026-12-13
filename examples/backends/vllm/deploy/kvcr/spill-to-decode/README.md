@@ -207,7 +207,9 @@ RUN_DIR="$PWD/run-spill" SPILL_POLICY=spill bash "$example/serve.sh"    # or rea
 | `KVCR_TELEMETRY` | 0 | See section 1. |
 | `SPILL_PARAMETERS` | unset | JSON merged into the plugin's parameters. |
 | `LOCAL_PREFILL_TOKENS` | unset | Section 6. Prefill a request on its decode worker when that worker would compute fewer tokens than this. |
-| `LOCAL_PREFILL_EXTRA` | unset | More fields for the router's conditional-disaggregation settings, as `"key":value` pairs without spaces. |
+| `LOCAL_PREFILL_EXTRA` | unset | More fields for the router's conditional-disaggregation settings, as `"key":value` pairs without spaces. `"policy":"isl_or_wait"` also prefills a larger turn on its decode worker when it would wait longer for the prefill worker than that takes: `(new tokens + tokens of local prefill already booked on the decode worker) x LOCAL_DECODE_COST_FACTOR < LOCAL_PREFILL_TOKENS + tokens booked on the prefill worker + tokens queued ahead of it`. |
+| `LOCAL_DECODE_COST_FACTOR` | 1.0 | With `"policy":"isl_or_wait"`: how many times longer the decode worker takes to compute a prompt token than the prefill worker. |
+| `LOCAL_MAX_LARGE` | 1 | With `"policy":"isl_or_wait"`: how many local computes of `LOCAL_PREFILL_TOKENS` or more one decode worker runs at once. The others take the prefill hop. |
 | `EXTRA_VLLM_ARGS` | unset | Extra `dynamo.vllm` arguments for both workers, such as `--trust-remote-code`. |
 
 The frontend logs one `kvcr-decode-spill hints` line per booking that carries an action and one
