@@ -400,8 +400,8 @@ scheduling credit, and is counted in
 when the router checks it is dropped uncounted. The router wakes at the earliest
 due time across the class queues, so a request expires on time even when no
 request arrives and no capacity frees. Without `controlled_delay`, the budget only orders the class.
-`fcfs` and `wspt` classes neither order by the budget nor expire on it, unless a `wspt` class
-sets `overdue_first`. In
+`fcfs` and `wspt` classes neither order by the budget nor expire on it; a `wspt` class that
+sets `overdue_first` orders by it once it has run out and still expires nothing. In
 every class, a classifier's explicit deadline expires a waiting request,
 including one waiting behind an `edf` head whose class due time only orders
 it. The budget bounds waiting for router admission only: it does not limit an

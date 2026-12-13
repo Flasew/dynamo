@@ -87,7 +87,9 @@ backlog is the prompt tokens booked for local prefill on the selected decode wor
 first token has not come. A request below `eff_isl_threshold` is decided by `isl_bounding`
 alone, its ratio test included, whatever the load. One at or above it is a large local
 compute and holds one of its decode worker's places until its first output; when they are
-all taken the request takes the prefill hop.
+all taken the request takes the prefill hop. `isl_or_wait` counts prompt tokens only. It does
+not see what a decode worker is generating, so with long outputs a local prefill costs more
+than the rule counts. It is experimental and has not been measured on GPUs.
 Two settings are read from the frontend's environment:
 
 | Environment Variable | Default | Use |

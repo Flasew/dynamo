@@ -375,11 +375,12 @@ bash compare-policies.sh configs/policies-deepseek-v2-lite.env /models/deepseek-
 | `ARM_CLIENT_<preset>` | Exported, with `_` for `-` in the preset's name: options that make that policy's client a harness that is silent, coarse or wrong, such as `--hint-silent-sessions 0.5 --hint-seed 1` (POLICIES.md, section 3, lists them). |
 
 One preset more, `hold-on-announcement`, uses `x-dynamo-session-final` with no pool: the
-prefill worker's own host tier holds the prompt of a request that said `false` under a
-lease (`cpu.retain`, an action of vLLM's host tier), and the lease is released when the
-session says `true` or its announced turn has come. It takes the settings of `no-hints` and
-`ANNOUNCE_TTL_MS`, is named in `POLICIES` like a harness preset, and needs vLLM's retention
-leases, which vLLM 0.35.0 has (POLICIES.md, section 3, "Hold on announcement").
+prefill worker's own host tier holds what a request that said `false` loaded from it and
+stored in it under a lease (`cpu.retain`, an action of vLLM's host tier), and the lease is
+released when the session says `true` or its announced turn has come. It takes the settings
+of `no-hints` and `ANNOUNCE_TTL_MS`, is named in `POLICIES` like a harness preset, and needs
+vLLM's retention leases, which vLLM 0.35.0 has (POLICIES.md, section 3,
+"Hold on announcement").
 
 What to check, beyond section 12:
 
@@ -393,9 +394,10 @@ What to check, beyond section 12:
   and the queue order with the numbers: what an announcement is worth depends on how long a
   session's next turn takes to arrive.
 - A harness preset gives both workers the same memory, so its two pools come out about
-  equal. Where the two workers' KV memory is one budget, the harness presets do better with
-  a decode pool sized for the prompts in transit and the rest in the prefill pool, which
-  `compare-policies.sh` cannot do (POLICIES.md, section 4, "Sizing the two pools"). Report
-  the pools the numbers were measured with; the table's `Host memory per worker` column
-  shows them.
+  equal. Where the two workers' KV memory is one budget, the harness presets did better on
+  the three models tried with a decode pool sized for the prompts in transit and the rest
+  in the prefill pool, which `compare-policies.sh` cannot do (POLICIES.md, section 4,
+  "Sizing the two pools"). Report the pools the numbers were measured with:
+  `bench/policy_table.py`, run on the arms' result directories, shows them in its
+  `Host memory per worker` column.
 - A harness policy needs what move + invalidate needs, listed in section 12.

@@ -94,11 +94,12 @@ soon, before the prefix is pushed out.
 - A deadline shortens the longest waits, at a cost in output. With the launcher's
   `QUEUE_DEADLINE_MS` ([README.md](README.md), section 4), a request in a shortest-first
   queue that has waited that long is released next, whatever it has to compute. It is off
-  by default and no preset sets it. Tried with one model and short outputs, without hints
-  and with a pool preset, it made the time to first token much shorter at the 99th
-  percentile and for the slowest request, lowered the output a little and made the 90th
-  percentile longer, because the large request that was released holds the prefill worker
-  while cheaper ones wait. The comparison of section 6 runs without it.
+  by default and no preset sets it. Tried with one model, short outputs, a few client slots
+  and one deadline, without hints and with a pool preset, it made the time to first token
+  much shorter at the 99th percentile and for the slowest request, lowered the output a
+  little and made the 90th percentile longer, because the large request that was released
+  holds the prefill worker while cheaper ones wait. The comparison of section 6 runs
+  without it.
 - With this queue a turn's prefix is usually still on the prefill worker's GPU when the turn
   runs, which leaves a hint policy less to fetch or move.
 
@@ -171,7 +172,7 @@ memory.
 - With the shortest-first queue held in the router the prefix is usually still on the
   prefill worker's GPU, so the pool is filled and hardly read.
 - It plans from the KV events of both workers and assumes that they are prompt. Two
-  settings are for workers whose events reach the router late. Both are off by default.
+  settings are for workers whose events reach the router late. Both are unset by default.
   - `LANDING_TIMEOUT_MS` (the plugin's `landing_timeout_ms`): how long a moved block counts
     as in the pool it went to before that pool has reported it. The default is five
     seconds. When the prefill worker's store events are later than that, the plugin counts
@@ -195,7 +196,7 @@ memory.
   not asked it to: what KVCR evicted because the pool was sent too much). Both settings
   come from a simulation of late events and are covered by the plugin's unit tests. They
   were not measured on GPUs. They are insurance: in the simulation they change nothing
-  while the events are as prompt as in the setups tried so far, so leave them off unless
+  while the events are as prompt as in the setups tried so far, so leave them unset unless
   your workers' events are late.
 
 These expectations follow from how each policy works. They were tried with one prefill and
@@ -207,13 +208,15 @@ what to look for, not what you will measure; section 6 is how to measure it on y
 An agent harness is the program that runs an agent's loop and sends its requests. It knows
 things about a session that the router cannot see: whether another request will follow,
 whether the stream is over, how large the next turn will be, and how much of this prompt
-will be sent again. The router sees a request only when it arrives. With the three policies of
+will be sent again. The router sees a request only when it arrives. With the policies of
 this section the harness says what it knows, in request headers, and the router's plugin
-uses it to decide what the KVCR pools keep, copy, move and drop.
+uses it to decide what the KVCR pools keep, copy, move and drop or, in one of them, what
+the prefill worker's own host tier holds.
 
-All three are the move + invalidate policy with more plugin parameters. They need what it
-needs (section 2) and nothing more, every parameter is off unless a preset asks for it, and a
-request that carries no hint is treated as by move + invalidate.
+The first three are the move + invalidate policy with more plugin parameters. They need
+what it needs (section 2) and nothing more, every parameter is off unless a preset asks for
+it, and a request that carries no hint is treated as by move + invalidate. The fourth,
+under "Hold on announcement" below, uses no pool and has its own needs.
 
 ### What a harness sends
 
@@ -348,7 +351,7 @@ host tier, there is no pool, and nothing is copied between workers.
 
 | Preset (`POLICY=`) | The harness sends | What the router does beyond no hints |
 | --- | --- | --- |
-| `hold-on-announcement` | `x-dynamo-session-final` | Puts `cpu.retain` on a request that said `false` when it assigns the request to the prefill worker: that worker's host tier holds the request's prompt under the session's lease. Sends `cpu.release` for the lease of a session that said `true`, or whose announced turn has come and announced no other. |
+| `hold-on-announcement` | `x-dynamo-session-final` | Puts `cpu.retain` on a request that said `false` when it assigns the request to the prefill worker: when the request ends, that worker's host tier puts what the request loaded from it and stored in it under the session's lease. Sends `cpu.release` for the lease of a session that said `true`, or whose announced turn has come and announced no other. |
 
 | Parameter | Set by | What it does |
 | --- | --- | --- |
@@ -395,8 +398,10 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   was seen in a check on GPUs and reproduced with vLLM's own host-tier code. So the hold
   helps while the announced prompts of the sessions that are waiting for a turn fit into
   the prefill worker's host tier. Beyond that the newest announcements are the ones lost.
-  A shorter `ANNOUNCE_TTL_MS` and a harness that says `true` when a session ends keep
-  leases from filling the tier.
+  A harness that says `true` when a session ends, and an `ANNOUNCE_TTL_MS` that is not much
+  longer than the gap between turns, keep the leases of sessions that are over from adding
+  to what the tier has to hold. They do not help when the announced prompts of the live
+  sessions alone exceed the tier. This follows from the mechanism and was not measured.
 - The release matters as much as the lease. A harness that never says `true` leaves the
   leases of finished sessions in place until they expire, and they then hold memory against
   the sessions that are alive. `ANNOUNCE_TTL_MS` bounds that. It has to be longer than the
@@ -405,8 +410,8 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
 - A release needs a later request on the same prefill worker to carry it. On an idle
   worker it waits, and the lease ends by its time.
 - The plugin does not use the next turn's size or the reuse limit here: a request that says
-  `false` has its whole prompt held, also when the next turn will stay on the decode
-  worker.
+  `false` and takes the prefill hop asks for the lease over everything it loaded and
+  stored, also when the next turn will stay on the decode worker.
 - What has been run on GPUs. First a check of the mechanism: with other prompts pushed
   through the prefill worker's host tier meanwhile, the next turn of a leased prompt loaded
   all of its blocks from the tier and the next turn of an unleased prompt none; without
@@ -418,8 +423,11 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   output, computed the smallest share of prompt tokens on prefill and had the shortest
   tail in time to first token. The same setup without the lease was the slowest of the
   comparison, so the gain is the lease's. One model, short outputs and a few clients say
-  little about another load: `bench/compare-policies.sh` (section 6) gives the figures for
-  yours. The plugin's part is covered by its unit tests.
+  little about another load. `bench/compare-policies.sh` (section 6) measures the presets
+  on yours, each with its own memory split and with 32 client slots unless `CONCURRENCY`
+  says otherwise; a no-hint baseline with its memory on the prefill worker, or a pool
+  preset with another split, needs `run_arms.sh` (section 6, "Memory"). The plugin's part
+  is covered by its unit tests.
 
 ### Limits
 
@@ -518,18 +526,21 @@ announced prompt to the prefill worker's pool without waiting for the session's 
 request, so the decode worker's pool is needed only for prompts on their way there. Size it
 for the prompts in transit: about one largest prompt with a few client slots, and more with
 many requests open at once, where a pool of one prompt was too small. Give the rest to the
-prefill pool. Tried on three models, the harness presets did clearly better with such a
-split than with a larger decode pool. It assumes that the decode worker's GPU holds the
-prompts it decodes from (section 3, "Limits"). With `move-invalidate-early` by itself a
-prefix stays in the decode pool until the session's next request waits in the router, so
-there the prompts in transit include those of the sessions between two turns.
+prefill pool. Tried on three models, each with one prefill and one decode worker on one
+host, the harness presets did clearly better with such a split than with a larger decode
+pool. In one setup with several decode workers and long outputs the smaller decode pool
+changed nothing. Other layouts and loads were not tried. The split assumes that the decode
+worker's GPU holds the prompts it decodes from (section 3, "Limits"). With
+`move-invalidate-early` by itself a prefix stays in the decode pool until the session's
+next request waits in the router, so there the prompts in transit include those of the
+sessions between two turns.
 
 To set a split, give `PREFILL_SLOTS` and `DECODE_SLOTS` yourself, in blocks: one slot holds
 one block, and a prompt of N tokens is N / `BLOCK_SIZE` blocks. Give `PREFILL_HOST_BYTES`
 and `DECODE_HOST_BYTES` too if the host tiers should change. What you give wins over the
-preset. The launcher does not check the sum against `MEM_PER_WORKER_GIB`: keeping to the
-budget is yours. `compare-policies.sh` runs every preset with the preset's own split
-(section 6, "Memory").
+preset. The launcher checks none of the four against `MEM_PER_WORKER_GIB`: keeping the two
+workers' host tiers and pools together within the budget is yours. `compare-policies.sh`
+runs every preset with the preset's own split (section 6, "Memory").
 
 ## 5. Running one policy
 
