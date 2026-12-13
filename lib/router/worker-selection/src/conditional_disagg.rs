@@ -495,7 +495,8 @@ pub fn policy_needs_prefill_worker_busy(config: Option<&ConditionalDisaggConfig>
 /// `isl_bounding` sends a request to its decode worker when computing its new input there
 /// costs less than the prefill hop's fixed cost, which `eff_isl_threshold` states in tokens.
 /// That holds for an idle prefill worker. This policy adds what the hop costs under load:
-/// a request goes to its decode worker when
+/// a request of `eff_isl_threshold` net-new tokens or more also goes to its decode worker
+/// when
 ///
 /// ```text
 /// (net-new tokens + decode backlog) x decode_cost_factor
@@ -504,10 +505,10 @@ pub fn policy_needs_prefill_worker_busy(config: Option<&ConditionalDisaggConfig>
 ///
 /// The left side is when the decode worker would be done with it, behind the local prefills
 /// it has already been given; the right side is when the prefill worker would start on it.
-/// With nothing booked or queued on the prefill worker and no backlog the rule is
-/// `isl_bounding` with `decode_cost_factor` applied. A request `isl_bounding` lets through is
-/// always let through, as before. One at or above `eff_isl_threshold` is a large local
-/// compute, of which a decode worker runs at most `max_large_local` at once.
+/// Below `eff_isl_threshold` `isl_bounding` decides alone, its ratio test included: a request
+/// it lets through is always let through, and one it holds back there takes the hop whatever
+/// the load. One at or above `eff_isl_threshold` is a large local compute, of which a decode
+/// worker runs at most `max_large_local` at once.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IslOrWaitPolicy {
     isl: IslBoundingPolicy,
@@ -569,8 +570,12 @@ impl ConditionalDisaggPolicy for IslOrWaitPolicy {
         if !self.isl.is_enabled() {
             return false;
         }
+        // The wait is compared only for a request that `isl_bounding` holds back for its
+        // size. Below the threshold its ratio test stands, as with an idle prefill worker.
         self.isl.should_bypass_remote_prefill(input).await
-            || (self.max_large_local > 0 && self.wait_exceeds_local_cost(input))
+            || (self.max_large_local > 0
+                && input.net_new_tokens() >= self.isl.eff_isl_threshold
+                && self.wait_exceeds_local_cost(input))
     }
 
     fn needs_prefill_wait(&self) -> bool {
@@ -1104,6 +1109,39 @@ mod tests {
                     .await
             );
         }
+    }
+
+    /// Below the threshold `isl_bounding` decides alone, its ratio test included: the wait
+    /// rule is for the turns that `isl_bounding` sends to the prefill worker for their size.
+    #[tokio::test]
+    async fn isl_or_wait_below_the_threshold_keeps_the_ratio_test_of_isl_bounding() {
+        // The router's default thresholds: a hop worth 2,048 tokens and a ratio of 0.7.
+        let isl = IslBoundingPolicy::new(true, 2048, 0.7);
+        let policy = IslOrWaitPolicy::new(isl, 1.0, 1);
+        let loaded = |input: ConditionalDisaggDecisionInput, wait, backlog| {
+            input
+                .with_prefill_wait_tokens(wait)
+                .with_decode_backlog_tokens(backlog)
+        };
+        // A 2,000-token prompt of which nothing is cached is under the threshold, and
+        // `isl_bounding` sends it to the prefill worker because all of it is new. So does
+        // this policy, with an idle prefill worker, with a loaded one and with no signal.
+        for (wait, backlog) in [(Some(0), Some(0)), (Some(1_000_000), Some(0)), (None, None)] {
+            let cold = loaded(input(2000, 0), wait, backlog);
+            assert!(!isl.should_bypass_remote_prefill(cold).await);
+            assert!(!policy.should_bypass_remote_prefill(cold).await, "{wait:?}");
+            // It is no large compute, so no limit would have counted it.
+            assert_eq!(policy.large_local_limit(cold), None);
+        }
+        // The same prompt with most of it cached passes the ratio test under both.
+        let warm = loaded(input(2000, 1500), Some(0), Some(0));
+        assert!(isl.should_bypass_remote_prefill(warm).await);
+        assert!(policy.should_bypass_remote_prefill(warm).await);
+        // At the threshold and above the wait decides, whatever the ratio.
+        let large = loaded(input(20_000, 0), Some(30_000), Some(0));
+        assert!(!isl.should_bypass_remote_prefill(large).await);
+        assert!(policy.should_bypass_remote_prefill(large).await);
+        assert_eq!(policy.large_local_limit(large), Some(1));
     }
 
     #[tokio::test]

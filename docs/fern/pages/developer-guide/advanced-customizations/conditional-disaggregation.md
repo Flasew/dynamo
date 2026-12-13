@@ -74,7 +74,7 @@ The available policies are:
 | `isl_bounding` | Effective ISL is below `eff_isl_threshold` AND the effective/raw ISL ratio is below `eff_isl_ratio_threshold`. |
 | `prefill_load` | The selected prefill worker is above the configured prefill busy threshold. |
 | `isl_or_load` | Either the `isl_bounding` condition OR the `prefill_load` condition is true. |
-| `isl_or_wait` | Either the `isl_bounding` condition is true OR the request would wait longer for the prefill worker than its decode worker needs to compute it: `(effective ISL + decode backlog) x decode cost factor < eff_isl_threshold + prefill backlog`, at most a set number of such computes at once per decode worker. |
+| `isl_or_wait` | Either the `isl_bounding` condition is true OR the effective ISL is at or above `eff_isl_threshold` and the request would wait longer for the prefill worker than its decode worker needs to compute it: `(effective ISL + decode backlog) x decode cost factor < eff_isl_threshold + prefill backlog`, at most a set number of such computes at once per decode worker. |
 
 `isl_or_wait` reads `eff_isl_threshold` as the fixed cost of the prefill hop, in tokens the
 prefill worker computes in that time, which is what `isl_bounding` compares a request against
@@ -84,8 +84,9 @@ uncached tokens that wait in the router queue and leave it before this request w
 them, or under a `wspt` class those of the requests that compute no more than it. The decode
 backlog is the prompt tokens booked for local prefill on the selected decode worker whose
 first token has not come. A request below `eff_isl_threshold` is decided by `isl_bounding`
-alone. One at or above it is a large local compute and holds one of its decode worker's
-places until its first output; when they are all taken the request takes the prefill hop.
+alone, its ratio test included, whatever the load. One at or above it is a large local
+compute and holds one of its decode worker's places until its first output; when they are
+all taken the request takes the prefill hop.
 Two settings are read from the frontend's environment:
 
 | Environment Variable | Default | Use |
