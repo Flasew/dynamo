@@ -268,6 +268,15 @@ impl<
             let decay_now = Instant::now();
             // An expired head is rejected here rather than dispatched.
             self.expire_due_classes(decay_now);
+            // A request that outwaited its class budget in a shortest-first class with
+            // `overdue_first` goes ahead of its class from here on.
+            let promoted = self.pending.promote_overdue(decay_now);
+            if promoted > 0 {
+                tracing::info!(
+                    promoted,
+                    "requests past their class budget go ahead of their class"
+                );
+            }
             // Load is read after the previous admission booked, so this one sees that
             // reservation. Frees and peer bookings from other tasks can land between
             // two reads, as they can right after the gate.

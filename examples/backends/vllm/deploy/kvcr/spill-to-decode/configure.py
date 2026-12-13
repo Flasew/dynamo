@@ -196,19 +196,30 @@ def policy() -> dict:
             }
         }
     queue_frac = os.environ.get("PREFILL_QUEUE_FRAC")
+    deadline_ms = os.environ.get("QUEUE_DEADLINE_MS")
+    if deadline_ms:
+        if not queue_frac or os.environ.get("QUEUE_POLICY") != "wspt":
+            sys.exit("QUEUE_DEADLINE_MS needs PREFILL_QUEUE_FRAC and QUEUE_POLICY=wspt")
+        if not deadline_ms.isdigit() or int(deadline_ms) == 0:
+            sys.exit("QUEUE_DEADLINE_MS must be a positive number of milliseconds")
     if queue_frac:
         # Hold requests in the router rather than inside the prefill engine, so a
         # request is booked, and its hint written, just before it runs.
         # QUEUE_POLICY orders that queue: fcfs (default), or wspt, which serves the request with
         # the fewest tokens to compute first.
-        config["policy_classes"] = [
-            {
-                "name": "standard",
-                "queue_policy": os.environ.get("QUEUE_POLICY") or "fcfs",
-                "quantum": 1,
-                "prefill_busy_threshold_frac": float(queue_frac),
-            }
-        ]
+        policy_class = {
+            "name": "standard",
+            "queue_policy": os.environ.get("QUEUE_POLICY") or "fcfs",
+            "quantum": 1,
+            "prefill_busy_threshold_frac": float(queue_frac),
+        }
+        # QUEUE_DEADLINE_MS, with wspt: a request that has waited this long since it reached
+        # the router is released next, whatever it costs. The two keys are written only when
+        # it is set: a router without them refuses a policy file that names them.
+        if deadline_ms:
+            policy_class["slo_ttft_ms"] = int(deadline_ms)
+            policy_class["overdue_first"] = True
+        config["policy_classes"] = [policy_class]
     return config
 
 

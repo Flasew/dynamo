@@ -91,7 +91,9 @@ rejects a request that is still waiting when its due time passes, and an explici
 a waiting request in every class; see [Policy-Class Queues](#policy-class-queues).
 `fcfs` orders by adjusted arrival time (`priority_jump - arrival_offset`) and optimizes tail TTFT.
 `wspt` orders by `(1 + priority_jump) / scheduling_cost_tokens` and optimizes average TTFT, where
-`scheduling_cost_tokens = max(1, raw_isl_tokens - cached_tokens)`. The CLI accepts `fcfs`, its
+`scheduling_cost_tokens = max(1, raw_isl_tokens - cached_tokens)`. A `wspt` class with
+`overdue_first: true` releases a request that has outwaited its `slo_ttft_ms` budget before the
+rest of the class; see [Policy-Class Queues](#policy-class-queues). The CLI accepts `fcfs`, its
 default, and `wspt`; policy-class YAML accepts `edf`, `fcfs`, and `wspt`.
 
 For `fcfs` and `wspt`, the complete pending-queue key is
@@ -398,11 +400,24 @@ scheduling credit, and is counted in
 when the router checks it is dropped uncounted. The router wakes at the earliest
 due time across the class queues, so a request expires on time even when no
 request arrives and no capacity frees. Without `controlled_delay`, the budget only orders the class.
-`fcfs` and `wspt` classes neither order by the budget nor expire on it. In
+`fcfs` and `wspt` classes neither order by the budget nor expire on it, unless a `wspt` class
+sets `overdue_first`. In
 every class, a classifier's explicit deadline expires a waiting request,
 including one waiting behind an `edf` head whose class due time only orders
 it. The budget bounds waiting for router admission only: it does not limit an
 admitted request or predict its TTFT.
+
+`overdue_first` is an optional boolean, `false` by default, and only a `wspt`
+class that sets `slo_ttft_ms` may set it to `true`; any other class with `true`
+is rejected at startup. Shortest-first lets the request with the most uncached
+tokens wait for as long as cheaper requests keep arriving. With
+`overdue_first`, a request that is still waiting when its budget runs out
+(router ingress plus `slo_ttft_ms`) is released ahead of every request of its
+class whose budget has not run out, whatever it costs, the longest overdue
+first; requests within budget keep the `wspt` order behind it. Strict priority
+still comes first, nothing is rejected, and the request waits for capacity like
+any other, so the budget bounds how long the order holds a request back, not
+its TTFT. Older frontends reject a policy YAML that contains the key.
 
 > [!NOTE]
 > Older frontends without `controlled_delay` support reject a policy YAML that contains the key,

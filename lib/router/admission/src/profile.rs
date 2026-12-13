@@ -77,6 +77,12 @@ pub struct PolicyClassConfig {
     /// when later, else router ingress plus `slo_ttft_ms`. Off by default, when the class
     /// budget only orders the class. Explicit deadlines expire either way.
     pub controlled_delay: bool,
+    /// Shortest-first (`wspt`) classes only: a request still waiting when its class budget
+    /// (`slo_ttft_ms`, counted from router ingress) runs out is released ahead of every
+    /// request whose budget has not, oldest budget first, whatever it costs. Off by default,
+    /// when a `wspt` class never orders by the budget and its largest request can wait for as
+    /// long as cheaper ones keep arriving.
+    pub overdue_first: bool,
     /// The limits this class waits on.
     pub busy_thresholds: BusyThresholds,
     pub request_queue_limit_per_worker: Option<usize>,
@@ -94,6 +100,14 @@ impl PolicyClassConfig {
     /// due time of its lane.
     pub fn expires_class_budget(&self) -> bool {
         self.controlled_delay && self.queue_policy == RouterQueuePolicy::Edf
+    }
+
+    /// Whether a queue moves this class's requests ahead of the class when their budget runs
+    /// out: `overdue_first` in a `wspt` class that sets a budget.
+    pub fn promotes_overdue(&self) -> bool {
+        self.overdue_first
+            && self.queue_policy == RouterQueuePolicy::Wspt
+            && self.slo_ttft_ms.is_some()
     }
 
     /// Any zero per-worker limit means `queue_rejection` rejects every queued
@@ -185,6 +199,7 @@ impl PolicyProfile {
             quantum: 1,
             slo_ttft_ms: None,
             controlled_delay: false,
+            overdue_first: false,
             busy_thresholds: BusyThresholds::default()
                 .with_prefill_busy_threshold_frac(router_queue_threshold),
             request_queue_limit_per_worker: None,
@@ -241,6 +256,7 @@ mod tests {
             quantum: 1,
             slo_ttft_ms: None,
             controlled_delay: false,
+            overdue_first: false,
             busy_thresholds: BusyThresholds::default(),
             request_queue_limit_per_worker: None,
             raw_isl_token_queue_limit_per_worker: None,
@@ -304,5 +320,29 @@ mod tests {
         assert!(budgeted.expires_class_budget());
         budgeted.queue_policy = RouterQueuePolicy::Fcfs;
         assert!(!budgeted.expires_class_budget());
+    }
+
+    #[test]
+    fn overdue_requests_go_first_only_in_a_budgeted_wspt_class_that_asks() {
+        let mut class = class("shortest-first");
+        class.queue_policy = RouterQueuePolicy::Wspt;
+        class.slo_ttft_ms = NonZeroU32::new(30_000);
+        // The budget alone changes nothing in a shortest-first class.
+        assert!(!class.promotes_overdue());
+        class.overdue_first = true;
+        assert!(class.promotes_overdue());
+        // Without a budget there is no time at which a request is overdue.
+        class.slo_ttft_ms = None;
+        assert!(!class.promotes_overdue());
+        class.slo_ttft_ms = NonZeroU32::new(30_000);
+        // The other orders keep their own rules.
+        for policy in [
+            RouterQueuePolicy::Edf,
+            RouterQueuePolicy::Fcfs,
+            RouterQueuePolicy::Lcfs,
+        ] {
+            class.queue_policy = policy;
+            assert!(!class.promotes_overdue());
+        }
     }
 }

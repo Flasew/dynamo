@@ -247,7 +247,8 @@ pub struct QueueMetadata {
     /// Router ingress plus the class's `slo_ttft_ms`, from
     /// [`PolicyClassConfig::slo_ttft_due_at`]. Only an EDF class orders by it, and only for a
     /// request without `due_at`; it expires only in a class that enables controlled delay, in
-    /// a queue built by [`PolicyQueue::with_class_budget_expiry`].
+    /// a queue built by [`PolicyQueue::with_class_budget_expiry`]. A WSPT class with
+    /// `overdue_first` orders by it once it has passed: see [`PolicyQueue::promote_overdue`].
     pub class_due_at: Option<Instant>,
     /// Seconds from the queue's arrival origin to router ingress. FCFS and LCFS order by it.
     pub arrival_offset_secs: f64,
@@ -347,8 +348,11 @@ struct QueuePriority {
     strict_priority: u32,
     /// `DueKey::low` of the ordering due time. Bit 31 (`EXPIRES`) marks an explicit deadline in
     /// its class's `due_entries`; a class with head expiry indexes none, because its lane roots
-    /// carry every due time that expires. The flag never orders. The key's words are stored flat
-    /// so the priority stays 24 bytes and an entry stays within one cache line.
+    /// carry every due time that expires. The flag never orders. Bit 30 (`WAITING`) marks a
+    /// class due time that does not order yet, indexed in its class's `waiting_due`: the entry
+    /// orders as one without a due time until [`PolicyQueue::promote_overdue`] clears the bit.
+    /// The key's words are stored flat so the priority stays 24 bytes and an entry stays
+    /// within one cache line.
     due_low: u32,
     /// `DueKey::high` of the ordering due time.
     due_high: u64,
@@ -358,10 +362,25 @@ struct QueuePriority {
 impl QueuePriority {
     #[inline]
     fn due(self) -> DueKey {
+        // Set in an absent due time and in one that waits: both order after every due time.
+        if self.due_low & WAITING != 0 {
+            return DueKey::NONE;
+        }
         DueKey {
             high: self.due_high,
             low: self.due_low & !EXPIRES,
         }
+    }
+
+    /// The class due time the entry waits on, while that time has not put it ahead of its
+    /// class.
+    #[inline]
+    fn waiting_due(self) -> Option<DueKey> {
+        // An absent due time has the bit set too, and every bit of its seconds.
+        (self.due_low & WAITING != 0 && self.due_high != DueKey::NONE.high).then_some(DueKey {
+            high: self.due_high,
+            low: self.due_low & !(EXPIRES | WAITING),
+        })
     }
 
     #[inline]
@@ -372,6 +391,10 @@ impl QueuePriority {
 
 /// Marks an explicit deadline in `QueuePriority::due_low`.
 const EXPIRES: u32 = 1 << 31;
+
+/// Marks a class due time that does not order yet in `QueuePriority::due_low`. Nanoseconds
+/// stay below it, and [`DueKey::NONE`] has it set.
+const WAITING: u32 = 1 << 30;
 
 /// A due time's offset from the queue's fixed origin: `high` holds the whole seconds and `low`
 /// the nanoseconds after them, so `(high, low)` orders exactly as the due times do. A due time
@@ -415,6 +438,10 @@ impl DueKey {
 // to the policy score unchanged. An EDF class zeroes strict priority and the
 // policy score and also keys a request without a deadline by its class due
 // time, so it orders by due time alone, absent last, then enqueue sequence.
+// A WSPT class with `overdue_first` reuses this order for the requests that
+// outwaited their class budget: once `promote_overdue` puts a class due time
+// in force the request precedes every request still within budget, oldest
+// budget first, and the score orders only the rest.
 #[inline]
 fn cmp_queue_order(
     lhs_priority: QueuePriority,
@@ -586,6 +613,9 @@ struct PolicyClassQueue<T> {
     /// which runs on every worker free, never visits them. Empty without a gate, and every
     /// lookup checks that first: a router without a gate pays nothing for it.
     gate_held: FxHashSet<LaneId>,
+    /// The class due times that do not order yet, earliest first, with their entries' enqueue
+    /// sequences: a WSPT class with `overdue_first`. Empty in every other class.
+    waiting_due: BTreeSet<(DueKey, u64)>,
 }
 
 impl<T> PolicyClassQueue<T> {
@@ -1160,6 +1190,33 @@ impl<T> PolicyClassQueue<T> {
         entry
     }
 
+    /// Puts the class due time of the entries with these enqueue sequences in force. Each heap
+    /// that holds one is rebuilt around the new order, and the lane indexes read their roots
+    /// again when a lane's order changed. A blocked lane keeps its reason, as it does when an
+    /// arrival becomes its root.
+    fn promote(&mut self, overdue: &FxHashSet<u64>) {
+        let promote_in = |heap: &mut BinaryHeap<PolicyQueueEntry<T>>| {
+            let waits = |entry: &PolicyQueueEntry<T>| overdue.contains(&entry.enqueue_seq);
+            if !heap.iter().any(waits) {
+                return false;
+            }
+            let mut entries = std::mem::take(heap).into_vec();
+            for entry in entries.iter_mut().filter(|entry| waits(entry)) {
+                entry.priority.due_low &= !WAITING;
+            }
+            *heap = BinaryHeap::from(entries);
+            true
+        };
+        promote_in(&mut self.pending);
+        let mut lane_changed = false;
+        for ready in self.ready_by_lane.values_mut() {
+            lane_changed |= promote_in(ready);
+        }
+        if lane_changed {
+            self.rebuild_lane_heads();
+        }
+    }
+
     /// Rebuilds the lane indexes after entries left from anywhere in the class: emptied lanes
     /// are forgotten and every remaining lane's head is read again.
     fn rebuild_lane_heads(&mut self) {
@@ -1232,6 +1289,9 @@ pub struct PolicyQueue<T> {
     /// time, and [`Self::next_expiry`] reads none. It is never cleared, so no removal path
     /// has to maintain it.
     expiry_queued: bool,
+    /// Whether an entry that waits on its class due time was ever queued. Until one is,
+    /// [`Self::promote_overdue`] reads no class. Never cleared, as `expiry_queued`.
+    waiting_queued: bool,
     /// Origin of every due-time key, fixed at construction: an EDF class due time can stay
     /// queued past its due time, so keys taken at different times must share one origin.
     deadline_origin: Instant,
@@ -1281,6 +1341,7 @@ impl<T> PolicyQueue<T> {
                     due_entries: BTreeSet::new(),
                     expiring_roots: BTreeSet::new(),
                     gate_held: FxHashSet::default(),
+                    waiting_due: BTreeSet::new(),
                 })
                 .collect(),
             round_cursor: 0,
@@ -1288,6 +1349,7 @@ impl<T> PolicyQueue<T> {
             next_enqueue_seq: 0,
             pending_count: 0,
             expiry_queued: false,
+            waiting_queued: false,
             deadline_origin: Instant::now(),
             candidates: vec![None; class_count],
             credit_before: Vec::with_capacity(class_count),
@@ -1487,12 +1549,26 @@ impl<T> PolicyQueue<T> {
         if expires || (class.head_expiry && due != DueKey::NONE) {
             self.expiry_queued = true;
         }
+        // A WSPT class that puts overdue requests first keeps the class due time on the entry
+        // without ordering by it, until `promote_overdue` finds it passed. An explicit deadline
+        // already orders the entry first.
+        let waiting_due = class_due_at
+            .filter(|_| due_at.is_none() && class.config.promotes_overdue())
+            .map(|class_due_at| DueKey::new(deadline_origin, class_due_at));
+        let (due_low, due_high) = match waiting_due {
+            Some(waiting) => {
+                class.waiting_due.insert((waiting, enqueue_seq));
+                self.waiting_queued = true;
+                (waiting.low | WAITING, waiting.high)
+            }
+            None => (due.low | if expires { EXPIRES } else { 0 }, due.high),
+        };
         let entry = PolicyQueueEntry {
             class_index,
             priority: QueuePriority {
                 strict_priority,
-                due_low: due.low | if expires { EXPIRES } else { 0 },
-                due_high: due.high,
+                due_low,
+                due_high,
                 policy_score: OrderedFloat(queue_policy_score(
                     queue_policy,
                     snapshot,
@@ -1509,6 +1585,44 @@ impl<T> PolicyQueue<T> {
         class.push_ready(lane, entry);
         self.pending_count += 1;
         Ok(())
+    }
+
+    /// Moves the requests whose class budget ran out by `now` ahead of the rest of their
+    /// class, in every WSPT class with `overdue_first`, and returns how many it moved. From
+    /// then on such a request orders as one with a deadline at the time its budget ran out:
+    /// the request that has been overdue longest is released next, whatever it costs, and
+    /// the requests still within budget keep the shortest-first order behind it. Strict
+    /// priority still comes first, and an explicit deadline orders among the overdue requests
+    /// by its own time. Nothing expires here.
+    ///
+    /// Call right before draining with `pop_next` or `extract_next`. A host that never calls
+    /// it keeps plain shortest-first, as offline replay does.
+    pub fn promote_overdue(&mut self, now: Instant) -> usize {
+        if !self.waiting_queued {
+            return 0;
+        }
+        let now_key = DueKey::new(self.deadline_origin, now);
+        let mut promoted = 0;
+        for class in &mut self.classes {
+            // Nearly every call ends here: nothing waits in the class, or nothing is overdue.
+            if class
+                .waiting_due
+                .first()
+                .is_none_or(|&(due, _)| due > now_key)
+            {
+                continue;
+            }
+            let mut overdue = FxHashSet::default();
+            while let Some(&(due, enqueue_seq)) = class.waiting_due.first()
+                && due <= now_key
+            {
+                class.waiting_due.pop_first();
+                overdue.insert(enqueue_seq);
+            }
+            promoted += overdue.len();
+            class.promote(&overdue);
+        }
+        promoted
     }
 
     /// Removes and returns the class's entries whose payload `predicate` selects, and whether
@@ -1597,6 +1711,7 @@ impl<T> PolicyQueue<T> {
             subtract_stats(&class.stats.0, entry.snapshot());
             self.pending_count -= 1;
             remove_due_time(&mut class.due_entries, entry);
+            remove_waiting_due(&mut class.waiting_due, entry);
         }
         if class.ready_is_empty() {
             class.deficit = 0;
@@ -1794,6 +1909,7 @@ impl<T> PolicyQueue<T> {
         subtract_stats(&class.stats.0, entry.snapshot());
         self.pending_count -= 1;
         remove_due_time(&mut class.due_entries, &entry);
+        remove_waiting_due(&mut class.waiting_due, &entry);
         if class.ready_is_empty() {
             class.deficit = 0;
         }
@@ -1826,6 +1942,14 @@ fn take_from_heap<T>(
 fn remove_due_time<T>(due_entries: &mut BTreeSet<(DueKey, u64)>, entry: &PolicyQueueEntry<T>) {
     if let Some(due) = entry.expiry_key() {
         let removed = due_entries.remove(&(due, entry.enqueue_seq));
+        debug_assert!(removed);
+    }
+}
+
+/// Forgets the class due time an entry waited on, when it left before that time came.
+fn remove_waiting_due<T>(waiting_due: &mut BTreeSet<(DueKey, u64)>, entry: &PolicyQueueEntry<T>) {
+    if let Some(due) = entry.priority.waiting_due() {
+        let removed = waiting_due.remove(&(due, entry.enqueue_seq));
         debug_assert!(removed);
     }
 }
@@ -1922,6 +2046,11 @@ impl<T> PolicyQueue<T> {
         self.classes[class_index].due_entries.len()
     }
 
+    /// How many entries of the class wait on a class due time that does not order yet.
+    pub fn waiting_due_count(&self, class_index: usize) -> usize {
+        self.classes[class_index].waiting_due.len()
+    }
+
     /// How many lane roots of the class its head-expiry index holds.
     pub fn expiring_root_count(&self, class_index: usize) -> usize {
         self.classes[class_index].expiring_roots.len()
@@ -1970,8 +2099,8 @@ impl<T> PolicyQueue<T> {
     }
 
     /// Every index and published total holds exactly what the queued entries imply: each
-    /// explicit deadline of a class without head expiry, and each finite lane root of a class
-    /// with it.
+    /// explicit deadline of a class without head expiry, each finite lane root of a class
+    /// with it, and each class due time that waits to order its entry.
     pub fn assert_indexes_match_entries(&self) {
         let mut queued = 0;
         for class in &self.classes {
@@ -1996,6 +2125,16 @@ impl<T> PolicyQueue<T> {
                 .collect::<BTreeSet<_>>();
             assert_eq!(roots, class.expiring_roots);
             assert!(self.expiry_queued || (roots.is_empty() && indexed.is_empty()));
+            let waiting = entries
+                .iter()
+                .filter_map(|entry| {
+                    let due = entry.priority.waiting_due()?;
+                    Some((due, entry.enqueue_seq))
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(waiting, class.waiting_due);
+            assert!(self.waiting_queued || waiting.is_empty());
+            assert!(class.config.promotes_overdue() || waiting.is_empty());
         }
         assert_eq!(self.pending_count(), queued);
     }
@@ -2013,6 +2152,39 @@ mod tests {
         assert_eq!(std::mem::size_of::<QueuePriority>(), 24);
         assert!(std::mem::size_of::<PolicyQueueEntry<()>>() <= 64);
         assert!(std::mem::size_of::<LaneHead>() <= 64);
+    }
+
+    #[test]
+    fn a_waiting_due_time_orders_as_absent_until_it_is_put_in_force() {
+        let key = DueKey {
+            high: 30,
+            low: 999_999_999,
+        };
+        let priority = |due_low, due_high| QueuePriority {
+            strict_priority: 0,
+            due_low,
+            due_high,
+            policy_score: OrderedFloat(0.0),
+        };
+        // The largest nanosecond count leaves both flag bits free.
+        assert_eq!(key.low & (EXPIRES | WAITING), 0);
+        let waiting = priority(key.low | WAITING, key.high);
+        assert_eq!(waiting.due(), DueKey::NONE);
+        assert_eq!(waiting.waiting_due(), Some(key));
+        assert!(!waiting.expires());
+        // Clearing the bit is all a promotion does to the entry.
+        let in_force = priority(waiting.due_low & !WAITING, waiting.due_high);
+        assert_eq!(in_force.due(), key);
+        assert_eq!(in_force.waiting_due(), None);
+        assert!(!in_force.expires());
+        // An absent due time and an explicit deadline wait on nothing.
+        let absent = priority(DueKey::NONE.low, DueKey::NONE.high);
+        assert_eq!(absent.due(), DueKey::NONE);
+        assert_eq!(absent.waiting_due(), None);
+        let explicit = priority(key.low | EXPIRES, key.high);
+        assert_eq!(explicit.due(), key);
+        assert_eq!(explicit.waiting_due(), None);
+        assert!(explicit.expires());
     }
 
     #[test]

@@ -1409,6 +1409,7 @@ mod tests {
             quantum,
             slo_ttft_ms: None,
             controlled_delay: false,
+            overdue_first: false,
             busy_thresholds: BusyThresholds::default(),
             request_queue_limit_per_worker: None,
             raw_isl_token_queue_limit_per_worker: None,
@@ -5456,6 +5457,72 @@ mod tests {
         let stats = queue.class_queue_stats(0).unwrap();
         assert_eq!(stats.received_total, 4);
         assert_eq!(stats.rejected_due_time_passed_total, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wspt_class_with_overdue_first_admits_the_request_past_its_budget_next() {
+        let profile = policy_profile(
+            None,
+            vec![PolicyClassConfig {
+                queue_policy: RouterQueuePolicy::Wspt,
+                slo_ttft_ms: NonZeroU32::new(30_000),
+                overdue_first: true,
+                busy_thresholds: BusyThresholds::default()
+                    .with_prefill_busy_threshold_frac(Some(0.0)),
+                ..class("standard", 1)
+            }],
+        );
+        let (queue, slots) = make_queue_with_profile(1, 16, 64, profile);
+        let release = |request_id: &str| {
+            slots
+                .mark_prefill_completed(&request_id.to_string(), decay_now())
+                .unwrap();
+            slots.free(&request_id.to_string(), decay_now()).unwrap();
+        };
+        let (active, active_rx) = make_request("active", 64);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+
+        // The long request's budget runs from its ingress, now.
+        let (long, mut long_rx) = make_request("long", 64);
+        queue.enqueue(long).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (short, mut short_rx) = make_request("short", 16);
+        queue.enqueue(short).await;
+
+        // Within every budget the class is shortest-first: the later, shorter request goes.
+        release("active");
+        queue.update().await;
+        short_rx.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            long_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // Another short request arrives, and the long one outwaits its 30 s.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (later, mut later_rx) = make_request("later", 16);
+        queue.enqueue(later).await;
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert_eq!(queue.pending_count(), 2);
+
+        // The next free slot is the overdue request's, whatever it costs.
+        release("short");
+        queue.update().await;
+        long_rx.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            later_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        release("long");
+        queue.update().await;
+        later_rx.try_recv().unwrap().unwrap();
+        assert_eq!(queue.pending_count(), 0);
+        // The budget ordered the class and expired nothing.
+        let stats = queue.class_queue_stats(0).unwrap();
+        assert_eq!(stats.received_total, 4);
+        assert_eq!(stats.rejected_due_time_passed_total, 0);
     }
 
     #[tokio::test(start_paused = true)]

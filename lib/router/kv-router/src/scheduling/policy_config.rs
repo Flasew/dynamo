@@ -303,6 +303,8 @@ struct RawPolicyClassConfig {
     slo_ttft_ms: Option<u32>,
     #[serde(default)]
     controlled_delay: bool,
+    #[serde(default)]
+    overdue_first: bool,
     prefill_busy_threshold: Option<usize>,
     prefill_busy_threshold_frac: Option<f64>,
     decode_busy_threshold_frac: Option<f64>,
@@ -362,6 +364,18 @@ fn resolve_policy_class(
             raw.name
         )));
     }
+    if raw.overdue_first && raw.queue_policy != RouterQueuePolicy::Wspt {
+        return Err(RouterPolicyConfigError::Validation(format!(
+            "{location} policy class {:?} overdue_first requires queue_policy wspt",
+            raw.name
+        )));
+    }
+    if raw.overdue_first && raw.slo_ttft_ms.is_none() {
+        return Err(RouterPolicyConfigError::Validation(format!(
+            "{location} policy class {:?} overdue_first requires slo_ttft_ms",
+            raw.name
+        )));
+    }
     for (field, value) in [
         (
             "prefill_busy_threshold_frac",
@@ -398,6 +412,7 @@ fn resolve_policy_class(
         quantum: raw.quantum,
         slo_ttft_ms,
         controlled_delay: raw.controlled_delay,
+        overdue_first: raw.overdue_first,
         busy_thresholds: BusyThresholds::default()
             .with_prefill_busy_threshold(raw.prefill_busy_threshold)
             .with_prefill_busy_threshold_frac(raw.prefill_busy_threshold_frac)
@@ -1028,6 +1043,83 @@ models:
                 "{queue_policy:?} {controlled_delay}"
             );
         }
+    }
+
+    #[test]
+    fn overdue_first_is_a_per_class_wspt_opt_in_that_needs_a_budget() {
+        let config = RouterPolicyConfig::from_yaml(
+            r#"
+default_policy_class: omitted
+policy_classes:
+  - name: enabled
+    queue_policy: wspt
+    quantum: 1
+    slo_ttft_ms: 30000
+    overdue_first: true
+  - name: omitted
+    queue_policy: wspt
+    quantum: 1
+    slo_ttft_ms: 30000
+  - name: disabled
+    quantum: 1
+    overdue_first: false
+"#,
+        )
+        .unwrap();
+        let promotes = config
+            .resolve_profile(None, None, RouterQueuePolicy::Fcfs)
+            .classes()
+            .iter()
+            .map(|class| (class.name.clone(), class.promotes_overdue()))
+            .collect::<Vec<_>>();
+        // Each class opts in alone; omitted is off, and any order may say false.
+        assert_eq!(
+            promotes,
+            [
+                ("enabled".to_string(), true),
+                ("omitted".to_string(), false),
+                ("disabled".to_string(), false),
+            ]
+        );
+        // Without a configured profile, the synthetic class is off.
+        assert!(
+            !PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Wspt)
+                .default_class()
+                .overdue_first
+        );
+
+        // The setting is a YAML boolean, only shortest-first has a request it can starve, and
+        // without a budget no request is ever overdue.
+        let class = |setting: &str| {
+            RouterPolicyConfig::from_yaml(&format!(
+                "policy_classes:\n  - name: c\n    quantum: 1\n{setting}"
+            ))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        };
+        for setting in [
+            "    overdue_first: \"true\"\n",
+            "    overdue_first: 1\n",
+            "    overdue_first: null\n",
+        ] {
+            assert!(class(setting).is_err(), "{setting}");
+        }
+        for policy in ["edf", "fcfs"] {
+            let error = class(&format!(
+                "    queue_policy: {policy}\n    slo_ttft_ms: 30000\n    overdue_first: true\n"
+            ))
+            .unwrap_err();
+            assert!(
+                error.contains("root policy class \"c\" overdue_first requires queue_policy wspt"),
+                "{error}"
+            );
+        }
+        let error = class("    queue_policy: wspt\n    overdue_first: true\n").unwrap_err();
+        assert!(
+            error.contains("root policy class \"c\" overdue_first requires slo_ttft_ms"),
+            "{error}"
+        );
+        class("    queue_policy: wspt\n    slo_ttft_ms: 30000\n    overdue_first: true\n").unwrap();
     }
 
     #[test]

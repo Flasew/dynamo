@@ -994,6 +994,295 @@ fn fcfs_and_wspt_do_not_order_by_class_due_times() {
     );
 }
 
+/// A shortest-first class whose requests go first once they have waited 30 s.
+fn overdue_first_profile() -> PolicyProfile {
+    profile(
+        r#"
+policy_classes:
+  - name: shortest
+    queue_policy: wspt
+    quantum: 1000000
+    slo_ttft_ms: 30000
+    overdue_first: true
+"#,
+    )
+}
+
+#[test]
+fn wspt_with_overdue_first_releases_the_request_past_its_budget_whatever_it_costs() {
+    let mut queue = PolicyQueue::new(&overdue_first_profile());
+    assert!(queue.class_config(0).promotes_overdue());
+    let origin = queue.deadline_origin();
+    let at = |secs| Some(origin + std::time::Duration::from_secs(secs));
+    // Each request's class due time is its router ingress plus the 30 s budget.
+    for (payload, cost, class_due_at) in [
+        ("large", 50_000, at(30)),
+        ("small-a", 100, at(35)),
+        ("small-b", 200, at(40)),
+    ] {
+        push(&mut queue, timed(cost, None, class_due_at), payload);
+    }
+    // The budgets wait in their own index: none orders or expires yet.
+    assert_eq!(queue.waiting_due_count(0), 3);
+    assert_eq!(queue.due_entry_count(0), 0);
+    assert_eq!(queue.next_expiry(), None);
+    queue.assert_indexes_match_entries();
+
+    // One second before the first budget runs out the class is plain shortest-first.
+    assert_eq!(
+        queue.promote_overdue(origin + std::time::Duration::from_secs(29)),
+        0
+    );
+    assert_eq!(
+        queue.pop_next(|_, _, _| true).unwrap().into_payload(),
+        "small-a"
+    );
+    assert_eq!(queue.waiting_due_count(0), 2);
+
+    // At its budget the large request goes ahead of the cheaper one that still has time.
+    assert_eq!(
+        queue.promote_overdue(origin + std::time::Duration::from_secs(30)),
+        1
+    );
+    assert_eq!(queue.waiting_due_count(0), 1);
+    queue.assert_indexes_match_entries();
+    // A second call finds nothing new.
+    assert_eq!(
+        queue.promote_overdue(origin + std::time::Duration::from_secs(30)),
+        0
+    );
+    assert_eq!(
+        drain_payloads(&mut queue, |_, _, _| true),
+        ["large", "small-b"]
+    );
+    assert_eq!(queue.waiting_due_count(0), 0);
+    // Nothing expired: the budget only orders.
+    assert_eq!(queue.next_expiry(), None);
+    queue.assert_indexes_match_entries();
+}
+
+#[test]
+fn overdue_requests_leave_oldest_budget_first_and_the_rest_stay_shortest_first() {
+    let mut queue = PolicyQueue::new(&overdue_first_profile());
+    let origin = queue.deadline_origin();
+    let at = |secs| Some(origin + std::time::Duration::from_secs(secs));
+    for (payload, cost, due_at, class_due_at, strict_priority) in [
+        ("overdue-old-costly", 300, None, at(10), 0),
+        ("overdue-young-cheap", 200, None, at(20), 0),
+        ("in-budget-costly", 100, None, at(30), 0),
+        ("in-budget-cheap", 1, None, at(100), 0),
+        // An explicit deadline orders by its own time, and is not held back for a budget.
+        ("explicit", 400, at(15), at(5), 0),
+        // A strict tier is served first whether or not anything below it is overdue.
+        ("strict", 500, None, at(100), 1),
+    ] {
+        assert!(
+            queue
+                .enqueue_with_due_at(
+                    timed(cost, due_at, class_due_at),
+                    1,
+                    0.0,
+                    strict_priority,
+                    QueueLane::Shared,
+                    payload,
+                )
+                .is_ok()
+        );
+    }
+    // The explicit deadline is indexed as a deadline, the five budgets as waiting.
+    assert_eq!(queue.due_entry_count(0), 1);
+    assert_eq!(queue.waiting_due_count(0), 5);
+
+    assert_eq!(
+        queue.promote_overdue(origin + std::time::Duration::from_secs(25)),
+        2
+    );
+    queue.assert_indexes_match_entries();
+    assert_eq!(
+        drain_payloads(&mut queue, |_, _, _| true),
+        [
+            "strict",
+            "overdue-old-costly",
+            "explicit",
+            "overdue-young-cheap",
+            "in-budget-cheap",
+            "in-budget-costly",
+        ]
+    );
+    queue.assert_indexes_match_entries();
+}
+
+#[test]
+fn a_wspt_class_without_overdue_first_never_orders_by_its_budget() {
+    let mut queue = PolicyQueue::new(&profile(
+        "policy_classes:\n  - name: c\n    queue_policy: wspt\n    quantum: 100\n    slo_ttft_ms: 30000\n",
+    ));
+    assert!(!queue.class_config(0).promotes_overdue());
+    let origin = queue.deadline_origin();
+    let at = |secs| Some(origin + std::time::Duration::from_secs(secs));
+    push(&mut queue, timed(50, None, at(30)), "large");
+    push(&mut queue, timed(1, None, at(60)), "small");
+    assert_eq!(queue.waiting_due_count(0), 0);
+    // Long past both budgets nothing moves.
+    assert_eq!(
+        queue.promote_overdue(origin + std::time::Duration::from_secs(600)),
+        0
+    );
+    assert_eq!(
+        drain_payloads(&mut queue, |_, _, _| true),
+        ["small", "large"]
+    );
+}
+
+#[test]
+fn a_waiting_budget_is_forgotten_when_its_request_leaves_first() {
+    let mut queue = PolicyQueue::new(&overdue_first_profile());
+    let origin = queue.deadline_origin();
+    let at = |secs| Some(origin + std::time::Duration::from_secs(secs));
+    for (payload, cost, class_due_at) in [
+        ("dispatched", 1, at(10)),
+        ("cancelled", 2, at(20)),
+        ("retained-out", 3, at(30)),
+        ("stays", 4, at(40)),
+    ] {
+        push(&mut queue, timed(cost, None, class_due_at), payload);
+    }
+    assert_eq!(queue.waiting_due_count(0), 4);
+
+    // Dispatched within budget.
+    assert_eq!(
+        queue.pop_next(|_, _, _| true).unwrap().into_payload(),
+        "dispatched"
+    );
+    assert_eq!(queue.waiting_due_count(0), 3);
+    // Taken out of the middle of the heap.
+    let (taken, _) = queue.take_if_in_class(0, |payload| *payload == "cancelled");
+    assert_eq!(taken.len(), 1);
+    assert_eq!(queue.waiting_due_count(0), 2);
+    queue.retain(|payload| *payload != "retained-out");
+    assert_eq!(queue.waiting_due_count(0), 1);
+    queue.assert_indexes_match_entries();
+
+    // The budgets of the requests that left promote nothing.
+    assert_eq!(
+        queue.promote_overdue(origin + std::time::Duration::from_secs(35)),
+        0
+    );
+    assert_eq!(
+        queue.promote_overdue(origin + std::time::Duration::from_secs(40)),
+        1
+    );
+    assert_eq!(drain_payloads(&mut queue, |_, _, _| true), ["stays"]);
+    queue.assert_indexes_match_entries();
+}
+
+#[test]
+fn an_overdue_request_becomes_the_head_of_its_lane_and_of_its_class() {
+    let mut queue = PolicyQueue::new(&overdue_first_profile());
+    let origin = queue.deadline_origin();
+    let at = |secs| Some(origin + std::time::Duration::from_secs(secs));
+    // Lane 1 holds a cheap request ahead of a costly one whose budget runs out first.
+    push_to(
+        &mut queue,
+        timed(1, None, at(100)),
+        lane_of(1),
+        "lane1-cheap",
+    );
+    push_to(
+        &mut queue,
+        timed(1000, None, at(10)),
+        lane_of(1),
+        "lane1-costly-old",
+    );
+    push_to(
+        &mut queue,
+        timed(10, None, at(100)),
+        lane_of(2),
+        "lane2-mid",
+    );
+    push(&mut queue, timed(5, None, at(100)), "shared-cheap");
+    queue.assert_indexes_match_entries();
+
+    assert_eq!(
+        queue.promote_overdue(origin + std::time::Duration::from_secs(20)),
+        1
+    );
+    queue.assert_indexes_match_entries();
+    // Two lanes, none blocked, no fallback head, one candidate head per lane.
+    assert_eq!(queue.class_lane_counts(0), [2, 0, 0, 2]);
+    assert_eq!(
+        drain_payloads(&mut queue, |_, _, _| true),
+        [
+            "lane1-costly-old",
+            "lane1-cheap",
+            "shared-cheap",
+            "lane2-mid"
+        ]
+    );
+    queue.assert_indexes_match_entries();
+}
+
+#[test]
+fn an_overdue_request_in_a_blocked_lane_waits_for_the_lane() {
+    let mut queue = PolicyQueue::new(&overdue_first_profile());
+    let origin = queue.deadline_origin();
+    let at = |secs| Some(origin + std::time::Duration::from_secs(secs));
+    push_to(
+        &mut queue,
+        timed(1, None, at(100)),
+        lane_of(1),
+        "lane1-cheap",
+    );
+    push_to(
+        &mut queue,
+        timed(1000, None, at(10)),
+        lane_of(1),
+        "lane1-costly-old",
+    );
+    push_to(
+        &mut queue,
+        timed(10, None, at(100)),
+        lane_of(2),
+        "lane2-mid",
+    );
+    // Lane 1 has no capacity: its head blocks and lane 2 is served.
+    let lane1_full = |_: usize, _: &PolicyClassConfig, payload: &&'static str| {
+        if payload.starts_with("lane1") {
+            LaneCheck::Blocked(BlockReason::Capacity)
+        } else {
+            LaneCheck::Dispatch
+        }
+    };
+    assert_eq!(
+        queue.pop_next(lane1_full).unwrap().into_payload(),
+        "lane2-mid"
+    );
+    assert_eq!(
+        queue.class_lane_block_reason(0, lane_of(1)),
+        Some(BlockReason::Capacity)
+    );
+
+    // The promotion reorders the blocked lane and leaves it blocked.
+    assert_eq!(
+        queue.promote_overdue(origin + std::time::Duration::from_secs(20)),
+        1
+    );
+    queue.assert_indexes_match_entries();
+    assert_eq!(
+        queue.class_lane_block_reason(0, lane_of(1)),
+        Some(BlockReason::Capacity)
+    );
+    assert!(queue.pop_next(lane1_full).is_none());
+
+    // Once the lane has room again its overdue request leaves first.
+    queue.recheck_blocked_lanes(RecheckScope::Capacity);
+    assert_eq!(
+        drain_payloads(&mut queue, |_, _, _| true),
+        ["lane1-costly-old", "lane1-cheap"]
+    );
+    queue.assert_indexes_match_entries();
+}
+
 /// An EDF class that enables controlled delay. A queue built with `PolicyQueue::new` still
 /// expires only its explicit deadlines.
 fn controlled_delay_profile() -> PolicyProfile {
