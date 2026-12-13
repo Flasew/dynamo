@@ -98,8 +98,9 @@ soon, before the prefix is pushed out.
   and one deadline, without hints and with a pool preset, it made the time to first token
   much shorter at the 99th percentile and for the slowest request, lowered the output a
   little and made the 90th percentile longer, because the large request that was released
-  holds the prefill worker while cheaper ones wait. The comparison of section 6 runs
-  without it.
+  holds the prefill worker while cheaper ones wait. With the preset `hold-on-announcement`
+  on the same setup it shortened the longest waits as much and did not lower the output
+  (section 3, "Hold on announcement"). The comparison of section 6 runs without it.
 - With this queue a turn's prefix is usually still on the prefill worker's GPU when the turn
   runs, which leaves a hint policy less to fetch or move.
 
@@ -439,8 +440,13 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   stayed ahead of that setup, the silent sessions computed clearly less again and the
   announcing sessions lost nothing, so the lease holds on an `arc` tier. With more host
   memory, enough for the leases to fit, and every session announcing, the preset was
-  slower on `arc` than on `lru`. One model, short outputs and a few clients say
-  little about another load. `bench/compare-policies.sh` (section 6) measures the presets
+  slower on `arc` than on `lru`. One more trial gave the preset the deadline of the
+  shortest-first queue (`QUEUE_DEADLINE_MS`, section 2). The 99th percentile and the
+  slowest request came down to where the deadline had brought them for the preset with
+  pools, far fewer requests had to be released overdue than there, the 90th percentile
+  rose only a little, and the output did not fall: of the settings tried on that setup,
+  the preset with the deadline had the most output and a bounded tail. One model, short
+  outputs and a few clients say little about another load. `bench/compare-policies.sh` (section 6) measures the presets
   on yours, each with its own memory split and with 32 client slots unless `CONCURRENCY`
   says otherwise; a no-hint baseline with its memory on the prefill worker, or a pool
   preset with another split, needs `run_arms.sh` (section 6, "Memory"). The plugin's part
