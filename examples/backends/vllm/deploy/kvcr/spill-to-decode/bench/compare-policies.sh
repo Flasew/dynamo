@@ -53,7 +53,8 @@
 #                    the router's prefill queue for the three policies that do not fix it:
 #                    arrival (default) or shortest-first, and the hold fraction (default 60)
 #   FETCH_LAYOUT     prefill-keeps-copy (default) or one-copy; see ../policies/fetch.env
-#   WAITING_TTL_MS   see ../policies/move-invalidate-early.env
+#   WAITING_TTL_MS, LANDING_TIMEOUT_MS, ROOM_COUNTS_DROPS
+#                    see ../policies/move-invalidate-early.env
 #   GPUS             the GPUs to use, such as 0,1,2,3. Default: every GPU on which no process
 #                    holds memory, as nvidia-smi reports it (0 to 7 if it cannot be asked).
 #                    A policy takes 2 x TP_SIZE of them: its prefill worker's, then its
@@ -133,6 +134,7 @@ for policy in "${policies[@]}"; do
         PREFILL_HOST_TIER_GIB="${PREFILL_HOST_TIER_GIB:-}" DECODE_HOST_TIER_GIB="${DECODE_HOST_TIER_GIB:-}" \
         QUEUE_ORDER="${QUEUE_ORDER:-}" QUEUE_HOLD_FRAC="${QUEUE_HOLD_FRAC:-}" \
         FETCH_LAYOUT="${FETCH_LAYOUT:-}" WAITING_TTL_MS="${WAITING_TTL_MS:-}" \
+        LANDING_TIMEOUT_MS="${LANDING_TIMEOUT_MS:-}" ROOM_COUNTS_DROPS="${ROOM_COUNTS_DROPS:-}" \
         ANNOUNCE_TTL_MS="${ANNOUNCE_TTL_MS:-}" NEXT_TURN_HEADER="${NEXT_TURN_HEADER:-}" \
         REUSE_LIMIT_HEADER="${REUSE_LIMIT_HEADER:-}" \
         bash -c 'set -eu; source "$0"; echo "$policy_title"
@@ -217,8 +219,12 @@ done
 export PREFILL_HOST_BYTES=$((MEM_PER_WORKER_GIB * gib)) DECODE_HOST_BYTES=$((MEM_PER_WORKER_GIB * gib))
 export PREFILL_SLOTS=0 DECODE_SLOTS=0
 # Nothing a preset decides may reach an arm from the settings file or from a leftover in the
-# caller's shell: run_arms.sh passes these on to every arm when they are set.
-unset PREFILL_QUEUE_FRAC QUEUE_POLICY LOCAL_PREFILL_TOKENS LOCAL_PREFILL_EXTRA PEER_PARAMETERS \
+# caller's shell: run_arms.sh passes these on to every arm when they are set. The queue and
+# the local-or-hop rule are each policy's own, so a queue deadline and the settings of
+# "policy":"isl_or_wait" are not compared here either: an arm in arrival order, or without
+# that policy, would stop on them at start.
+unset PREFILL_QUEUE_FRAC QUEUE_POLICY QUEUE_DEADLINE_MS LOCAL_PREFILL_TOKENS LOCAL_PREFILL_EXTRA \
+    LOCAL_DECODE_COST_FACTOR LOCAL_MAX_LARGE PEER_PARAMETERS \
     PREFILL_SELF_OFFLOAD DECODE_SELF_OFFLOAD DECODE_HOP_HINTS PREFILL_TIERING_EXTRA DECODE_TIERING_EXTRA \
     PREFILL_WORKERS DECODE_WORKERS
 
