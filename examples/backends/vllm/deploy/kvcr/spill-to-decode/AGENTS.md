@@ -392,4 +392,10 @@ What to check, beyond section 12:
 - Report what the clients sent (the script prints it), `ANNOUNCE_TTL_MS`, the client slots
   and the queue order with the numbers: what an announcement is worth depends on how long a
   session's next turn takes to arrive.
+- A harness preset gives both workers the same memory, so its two pools come out about
+  equal. Where the two workers' KV memory is one budget, the harness presets do better with
+  a decode pool sized for the prompts in transit and the rest in the prefill pool, which
+  `compare-policies.sh` cannot do (POLICIES.md, section 4, "Sizing the two pools"). Report
+  the pools the numbers were measured with; the table's `Host memory per worker` column
+  shows them.
 - A harness policy needs what move + invalidate needs, listed in section 12.

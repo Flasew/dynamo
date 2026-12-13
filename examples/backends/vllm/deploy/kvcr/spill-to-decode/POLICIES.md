@@ -91,6 +91,14 @@ soon, before the prefix is pushed out.
 - The price is who waits. A typical request gets its first token much sooner, and the
   requests with the most to compute wait much longer than in arrival order. Do not use it
   where the order of service or the longest wait matters.
+- A deadline shortens the longest waits, at a cost in output. With the launcher's
+  `QUEUE_DEADLINE_MS` ([README.md](README.md), section 4), a request in a shortest-first
+  queue that has waited that long is released next, whatever it has to compute. It is off
+  by default and no preset sets it. Tried with one model and short outputs, without hints
+  and with a pool preset, it made the time to first token much shorter at the 99th
+  percentile and for the slowest request, lowered the output a little and made the 90th
+  percentile longer, because the large request that was released holds the prefill worker
+  while cheaper ones wait. The comparison of section 6 runs without it.
 - With this queue a turn's prefix is usually still on the prefill worker's GPU when the turn
   runs, which leaves a hint policy less to fetch or move.
 
@@ -186,7 +194,9 @@ memory.
   report), and `prefill_unasked_drops` (blocks the prefill pool dropped that the plugin had
   not asked it to: what KVCR evicted because the pool was sent too much). Both settings
   come from a simulation of late events and are covered by the plugin's unit tests. They
-  were not measured on GPUs.
+  were not measured on GPUs. They are insurance: in the simulation they change nothing
+  while the events are as prompt as in the setups tried so far, so leave them off unless
+  your workers' events are late.
 
 These expectations follow from how each policy works. They were tried with one prefill and
 one decode worker only, on a workload chosen to stress the prefill hop (section 6). They say
@@ -281,7 +291,8 @@ measure.
   announced prompt holds its slots until it is used or expires, and never displaces another
   one: with a prefill pool much smaller than the prompts of the live sessions, most
   announced prompts find no room there and stay in the decode pool, where they are evicted
-  as before.
+  as before. Section 4, "Sizing the two pools", says how to divide the memory between the
+  two pools.
 - **Stream over** (`true`). KVCR cannot tell a finished session's blocks from a live one's
   and evicts by arrival time. Dropping finished sessions first is expected to help when the
   pools are full and sessions end during the load. It does nothing while the pools have
@@ -374,9 +385,18 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   announced and those of sessions that are over. It needs no pool, no transfer and no KVCR
   feature, and it does not depend on a request waiting in the router.
 - A lease is a preference and no ban. When everything else in the tier is leased or in
-  use, leased blocks are evicted too, in the eviction policy's own order. So it helps as
-  long as the prompts of the sessions that are waiting for a turn fit into the prefill
-  worker's host tier, and less and less beyond that.
+  use, leased blocks are evicted too, in the eviction policy's own order. Who loses then
+  follows from how the tier stores a prompt: one step of the engine at a time, each store
+  protecting only the blocks of its own step, and none of the request's blocks under a
+  lease until the request ends. So when leased blocks fill the tier, a newly announced
+  prompt takes the room for its first step from the oldest lease and the room for every
+  later step from its own earlier blocks. Its next turn finds the head of the prompt gone,
+  loads nothing and computes the prompt again, while the older leases mostly survive. This
+  was seen in a check on GPUs and reproduced with vLLM's own host-tier code. So the hold
+  helps while the announced prompts of the sessions that are waiting for a turn fit into
+  the prefill worker's host tier. Beyond that the newest announcements are the ones lost.
+  A shorter `ANNOUNCE_TTL_MS` and a harness that says `true` when a session ends keep
+  leases from filling the tier.
 - The release matters as much as the lease. A harness that never says `true` leaves the
   leases of finished sessions in place until they expire, and they then hold memory against
   the sessions that are alive. `ANNOUNCE_TTL_MS` bounds that. It has to be longer than the
@@ -387,8 +407,19 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
 - The plugin does not use the next turn's size or the reuse limit here: a request that says
   `false` has its whole prompt held, also when the next turn will stay on the decode
   worker.
-- It comes from a simulation of the host tier's eviction and is covered by the plugin's
-  unit tests. It was not measured on GPUs.
+- What has been run on GPUs. First a check of the mechanism: with other prompts pushed
+  through the prefill worker's host tier meanwhile, the next turn of a leased prompt loaded
+  all of its blocks from the tier and the next turn of an unleased prompt none; without
+  the lease the first loaded none either; and a release gave the room to a later prompt.
+  Then one comparison, two runs of each setup at equal host memory: DeepSeek-V2-Lite with
+  one prefill and one decode worker on the workload of section 6, with outputs capped at
+  16 tokens, a few client slots (fewer than sessions) and a shortest-first queue. There
+  the preset was ahead of the best no-hint setup and of the best preset with pools in
+  output, computed the smallest share of prompt tokens on prefill and had the shortest
+  tail in time to first token. The same setup without the lease was the slowest of the
+  comparison, so the gain is the lease's. One model, short outputs and a few clients say
+  little about another load: `bench/compare-policies.sh` (section 6) gives the figures for
+  yours. The plugin's part is covered by its unit tests.
 
 ### Limits
 
@@ -478,6 +509,27 @@ A harness preset sets what `move-invalidate-early` sets, and adds to `PEER_PARAM
 plugin parameters of section 3. `hold-on-announcement` sets what `no-hints` sets, with
 `SPILL_POLICY` `peer` and `PEER_PARAMETERS`
 `{"host_lease":true,"host_lease_ttl_ms":300000,"min_fetch_blocks":1000000}`.
+
+**Sizing the two pools.** A preset with pools gives each worker `MEM_PER_WORKER_GIB` and
+makes what the worker's host tier leaves of it the worker's pool, so the two pools come out
+about equal. Where the KV memory of both workers is one budget, as with a prefill and a
+decode worker on one host, that is not the best split for the harness presets. They send an
+announced prompt to the prefill worker's pool without waiting for the session's next
+request, so the decode worker's pool is needed only for prompts on their way there. Size it
+for the prompts in transit: about one largest prompt with a few client slots, and more with
+many requests open at once, where a pool of one prompt was too small. Give the rest to the
+prefill pool. Tried on three models, the harness presets did clearly better with such a
+split than with a larger decode pool. It assumes that the decode worker's GPU holds the
+prompts it decodes from (section 3, "Limits"). With `move-invalidate-early` by itself a
+prefix stays in the decode pool until the session's next request waits in the router, so
+there the prompts in transit include those of the sessions between two turns.
+
+To set a split, give `PREFILL_SLOTS` and `DECODE_SLOTS` yourself, in blocks: one slot holds
+one block, and a prompt of N tokens is N / `BLOCK_SIZE` blocks. Give `PREFILL_HOST_BYTES`
+and `DECODE_HOST_BYTES` too if the host tiers should change. What you give wins over the
+preset. The launcher does not check the sum against `MEM_PER_WORKER_GIB`: keeping to the
+budget is yours. `compare-policies.sh` runs every preset with the preset's own split
+(section 6, "Memory").
 
 ## 5. Running one policy
 
@@ -601,8 +653,10 @@ What the script does:
 - **Memory.** Every policy gets `MEM_PER_WORKER_GIB` on each worker and divides it as its
   preset says. `MEM_PER_WORKER_GIB=32 bash compare-policies.sh ...` overrides the file.
   Side by side, the four policies take eight times that much host memory. The script cannot
-  place a no-hint policy's memory on the prefill worker (section 3, "Limits"); for that
-  baseline start `run_arms.sh` yourself.
+  place a no-hint policy's memory on the prefill worker (section 3, "Limits"), and it
+  cannot divide a harness preset's memory between the two pools in another way than the
+  preset does (section 4, "Sizing the two pools"); for either start `run_arms.sh`
+  yourself.
 - **Queue.** `no-hints-shortest-first-held` has its own queue. The other policies get
   `QUEUE_ORDER` and `QUEUE_HOLD_FRAC` (default: arrival order, 60). With
   `QUEUE_ORDER=shortest-first` a waiting request's prefix is kept for 60000 ms by
