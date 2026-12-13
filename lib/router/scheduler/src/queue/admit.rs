@@ -245,7 +245,7 @@ impl<
                 actor.select_worker_for_request(request, false, None, eligibility_refresh)?;
             let mut selected_worker_load = selected.selected_worker_load;
             selected_worker_load.queued_tokens_ahead =
-                actor.queued_tokens_ahead(request, selected.selection.cached_tokens);
+                actor.queued_tokens_ahead(request, selected.selection.cached_tokens, decay_now);
             Ok(AdvisorySchedulingResponse {
                 selected_worker_load,
                 response: selected.into_response(request),
@@ -256,8 +256,14 @@ impl<
     /// One worker's share of the uncached tokens that wait in the queue and leave it before
     /// a request like `request` would, of which the worker selected for it caches
     /// `cached_tokens`: every queued request of a class that does not order by cost, and in
-    /// a shortest-first class those that compute no more than it.
-    fn queued_tokens_ahead(&self, request: &SchedulingRequest, cached_tokens: usize) -> usize {
+    /// a shortest-first class those that compute no more than it and, with `overdue_first`,
+    /// those whose class budget has run out by `now`.
+    fn queued_tokens_ahead(
+        &self,
+        request: &SchedulingRequest,
+        cached_tokens: usize,
+        now: Instant,
+    ) -> usize {
         if self.pending.pending_count() == 0 {
             return 0;
         }
@@ -275,6 +281,9 @@ impl<
                 self.profile.class(entry.class_index()).queue_policy
                     != dynamo_admission::RouterQueuePolicy::Wspt
                     || entry.snapshot().scheduling_cost_tokens <= cost
+                    // Past its budget in a class with `overdue_first`: released first,
+                    // whatever it costs.
+                    || self.pending.goes_ahead_of_its_class(entry, now)
             })
             .fold(0usize, |ahead, entry| {
                 ahead.saturating_add(entry.snapshot().scheduling_cost_tokens)

@@ -283,8 +283,9 @@ pub struct AdvisoryWorkerLoad {
     pub total_kv_blocks: Option<usize>,
     /// The selected worker's share of the uncached tokens that wait in the router queue and
     /// leave it before the probing request would: every queued request, or in a
-    /// shortest-first class those that compute no more than it. Only an advisory selection
-    /// counts it; an admitted one has left the queue and reads zero.
+    /// shortest-first class those that compute no more than it and, with `overdue_first`,
+    /// those past their class budget. Only an advisory selection counts it; an admitted one
+    /// has left the queue and reads zero.
     pub queued_tokens_ahead: usize,
 }
 

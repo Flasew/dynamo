@@ -81,7 +81,8 @@ prefill worker computes in that time, which is what `isl_bounding` compares a re
 when the prefill worker is idle. It adds what the hop costs under load. The prefill backlog is
 the prompt tokens booked on the prefill worker the router would pick plus its share of the
 uncached tokens that wait in the router queue and leave it before this request would: all of
-them, or under a `wspt` class those of the requests that compute no more than it. The decode
+them, or under a `wspt` class those of the requests that compute no more than it and, with
+`overdue_first`, of those that have outwaited their budget. The decode
 backlog is the prompt tokens booked for local prefill on the selected decode worker whose
 first token has not come. A request below `eff_isl_threshold` is decided by `isl_bounding`
 alone, its ratio test included, whatever the load. One at or above it is a large local

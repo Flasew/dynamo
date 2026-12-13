@@ -1625,6 +1625,21 @@ impl<T> PolicyQueue<T> {
         promoted
     }
 
+    /// Whether a WSPT class with `overdue_first` releases `entry` ahead of the requests it
+    /// orders by cost: the entry's class budget has run out by `now`, whether or not
+    /// [`Self::promote_overdue`] has put that due time in force yet. An explicit deadline
+    /// counts as well, since such a class orders it among the overdue requests. Always
+    /// false in any other class.
+    pub fn goes_ahead_of_its_class(&self, entry: &PolicyQueueEntry<T>, now: Instant) -> bool {
+        if !self.classes[entry.class_index].config.promotes_overdue() {
+            return false;
+        }
+        match entry.priority.waiting_due() {
+            Some(due) => due <= DueKey::new(self.deadline_origin, now),
+            None => entry.priority.due() != DueKey::NONE,
+        }
+    }
+
     /// Removes and returns the class's entries whose payload `predicate` selects, and whether
     /// one of them was the root of the shared heap or of a lane.
     pub fn take_if_in_class(

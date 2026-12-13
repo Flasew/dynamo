@@ -5602,6 +5602,81 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn advisory_selection_counts_a_request_past_its_budget_ahead_of_a_cheaper_probe() {
+        // (overdue_first, tokens ahead of a 32-token probe once the 48-token request has
+        // outwaited its budget)
+        for (overdue_first, ahead_when_overdue) in [(true, 48), (false, 0)] {
+            let profile = policy_profile(
+                None,
+                vec![PolicyClassConfig {
+                    queue_policy: RouterQueuePolicy::Wspt,
+                    slo_ttft_ms: NonZeroU32::new(30_000),
+                    overdue_first,
+                    busy_thresholds: BusyThresholds::default()
+                        .with_prefill_busy_threshold_frac(Some(0.0)),
+                    ..class("standard", 1)
+                }],
+            );
+            let (queue, slots) = make_queue_with_profile(1, 16, 64, profile);
+            let ahead_of_probe = |request_id: &str| {
+                let queue = Arc::clone(&queue);
+                let (request, _response_rx) = make_request(request_id, 32);
+                async move {
+                    queue
+                        .select_without_admission(request)
+                        .await
+                        .unwrap()
+                        .selected_worker_load
+                        .queued_tokens_ahead
+                }
+            };
+            let (active, active_rx) = make_request("active", 64);
+            queue.enqueue(active).await;
+            active_rx.await.unwrap().unwrap();
+            let (long, mut long_rx) = make_request("long", 48);
+            queue.enqueue(long).await;
+
+            // Within its budget the 48-token request leaves after a 32-token one.
+            tokio::time::advance(Duration::from_secs(29)).await;
+            assert_eq!(ahead_of_probe("probe-early").await, 0, "{overdue_first}");
+
+            // Past its budget it is released first whatever it costs, so it is ahead: as
+            // soon as its time has passed, and after a drain has put it ahead of its class.
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert_eq!(
+                ahead_of_probe("probe-late").await,
+                ahead_when_overdue,
+                "{overdue_first}"
+            );
+            queue.update().await;
+            assert_eq!(queue.pending_count(), 1);
+            assert_eq!(
+                ahead_of_probe("probe-later").await,
+                ahead_when_overdue,
+                "{overdue_first}"
+            );
+
+            // What happens to such a request: with `overdue_first` the long one goes first.
+            let (short, mut short_rx) = make_request("short", 32);
+            queue.enqueue(short).await;
+            slots
+                .mark_prefill_completed(&"active".to_string(), decay_now())
+                .unwrap();
+            slots.free(&"active".to_string(), decay_now()).unwrap();
+            queue.update().await;
+            let (first, mut second) = match overdue_first {
+                true => (long_rx.try_recv(), short_rx),
+                false => (short_rx.try_recv(), long_rx),
+            };
+            first.unwrap().unwrap();
+            assert!(matches!(
+                second.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn class_due_time_counts_from_original_ingress_for_the_final_class() {
         let profile = policy_profile(
             Some("slow"),
