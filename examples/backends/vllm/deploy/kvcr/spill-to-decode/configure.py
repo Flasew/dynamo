@@ -159,6 +159,13 @@ def policy() -> dict:
             # The router's own threshold, so the plugin can tell which requests will take the
             # prefill hop.
             parameters["local_prefill_tokens"] = env_int("LOCAL_PREFILL_TOKENS")
+            # With "policy":"isl_or_wait" in LOCAL_PREFILL_EXTRA the router also prefills a
+            # turn of that size or more on its decode worker when the prefill worker is busy.
+            # The plugin cannot see the router's policy, so it is told to stop waiting for
+            # such a request at its decode booking. Otherwise the parameter is not written:
+            # a plugin without it refuses it.
+            if '"policy":"isl_or_wait"' in (os.environ.get("LOCAL_PREFILL_EXTRA") or ""):
+                parameters["forget_local_turns"] = True
         # Decode workers that act on hints carried by handed-off requests.
         if os.environ.get("DECODE_HOP_HINTS") == "1":
             parameters["hop_carriers"] = True

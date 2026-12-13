@@ -245,6 +245,14 @@
 //!   as the slot is being freed, so a slot that a late store event leaves looking free is
 //!   filled at once, and with the shorter time it does worse than the plugin without it.
 //!
+//! `forget_local_turns` is for a router whose conditional disaggregation can prefill a turn of
+//! `local_prefill_tokens` or more on its decode worker, as its policy `isl_or_wait` does when
+//! the prefill worker is busy. The plugin notes such a request as waiting for its prefill hop
+//! and cannot see that it will not take it. With the switch, a decode booking that no prefill
+//! booking came before ends the wait, and the request's prefix is no longer kept or sent for.
+//! It is off unless asked for, and without it the plugin decides as it did before: the prefix
+//! is kept until `waiting_ttl_ms` is over.
+//!
 //! The plugin follows every worker's vLLM KV-event stream, because the router's index keeps
 //! no engine hashes and drops KVCR-owned blocks. Events are also its only evidence that a move
 //! or a prefetch finished.
@@ -535,6 +543,14 @@ struct Config {
     /// the drops. Needs `landing_timeout_ms` of at least `transfer_timeout_ms`.
     #[serde(default)]
     room_counts_drops: bool,
+    /// With `local_prefill_tokens`: stop waiting for a request that the plugin expected on
+    /// the prefill hop when the router books it on its decode worker with no prefill booking
+    /// before. For a router whose conditional disaggregation can prefill a turn of
+    /// `local_prefill_tokens` or more on its decode worker, as its policy `isl_or_wait` does:
+    /// the plugin cannot see the policy. Without it such a request's prefix is kept, and with
+    /// `prefetch` sent for, until `waiting_ttl_ms` is over.
+    #[serde(default)]
+    forget_local_turns: bool,
 }
 
 fn default_drop_grace_ms() -> u64 {
@@ -828,6 +844,11 @@ impl Config {
                     self.transfer_timeout_ms
                 ));
             }
+        }
+        // Only a plugin that knows the router's threshold notes a request as waiting for its
+        // prefill hop, so without the threshold the switch would do nothing.
+        if self.forget_local_turns && self.local_prefill_tokens.is_none() {
+            return Err("forget_local_turns needs local_prefill_tokens".into());
         }
         if self.direct {
             if self.direct_tick_ms == 0 {
@@ -4137,7 +4158,18 @@ impl Shared {
                         sender.unpark();
                     }
                 }
-                Role::Decode => handoff = state.hop_finished(request_id),
+                Role::Decode => {
+                    handoff = state.hop_finished(request_id);
+                    if !handoff && config.forget_local_turns {
+                        // A request this plugin expected on the prefill hop that the router
+                        // prefills on its decode worker instead, as conditional
+                        // disaggregation's `isl_or_wait` does under load: it waits for no
+                        // prefill worker, so its prefix is not kept or sent for.
+                        state
+                            .waiting
+                            .retain(|waiting| waiting.request_id != request_id);
+                    }
+                }
             }
             if !handoff {
                 state.counters.bookings += 1;
@@ -5563,6 +5595,75 @@ mod tests {
         assert_eq!(credit.decode_tokens, 12);
         // 24 - 20 = 4 tokens to compute is under the threshold of 8: no prefill hop expected.
         assert!(state.waiting.is_empty());
+    }
+
+    #[test]
+    fn with_forget_local_turns_a_waiting_request_prefilled_on_its_decode_worker_waits_no_longer() {
+        let now = Instant::now();
+        let prompt = prompt(1, 6);
+        // Three of six blocks cached: 12 new tokens, over the threshold of 8, so the plugin
+        // expects the prefill hop and keeps the request's blocks for it.
+        let expected_on_the_hop = |forget: bool| {
+            let mut config = pooled(1);
+            config.forget_local_turns = forget;
+            config.validate().unwrap();
+            let mut state = known(&config, 1, 6);
+            state.workers[D].router_id = Some(71);
+            state.store(D, &blocks(1, 0..3), POOL, now);
+            state.credit(&config, &query("large", 71, &prompt, 0), now);
+            assert_eq!(state.waiting.len(), 1);
+            assert_eq!(state.needed().len(), 6);
+            Shared {
+                config,
+                state: Mutex::new(state),
+            }
+        };
+        // The router prefills it on the decode worker after all: a decode booking with no
+        // prefill booking before it. Without the switch the plugin goes on waiting for it
+        // and keeps its prefix, as it did before the switch.
+        let shared = expected_on_the_hop(false);
+        shared.booked(Some("tcp://d0:1"), 71, "large", prompt.clone(), None);
+        {
+            let state = shared.state.lock();
+            assert_eq!(state.waiting.len(), 1);
+            assert_eq!(state.needed().len(), 6);
+        }
+        // With it nothing waits for a prefill worker any more.
+        let shared = expected_on_the_hop(true);
+        shared.booked(Some("tcp://d0:1"), 71, "large", prompt.clone(), None);
+        {
+            let state = shared.state.lock();
+            assert!(state.waiting.is_empty());
+            assert!(state.needed().is_empty());
+        }
+        // Off unless asked for, a switch, and read only by a plugin that knows the router's
+        // threshold and so notes which requests will take the hop.
+        assert!(!pooled(1).forget_local_turns);
+        assert!(check(|v| v["forget_local_turns"] = 1.into()).is_err());
+        assert_eq!(
+            check(|v| v["forget_local_turns"] = true.into()),
+            Err("forget_local_turns needs local_prefill_tokens".to_string())
+        );
+        assert!(
+            check(|v| {
+                v["local_prefill_tokens"] = 8.into();
+                v["forget_local_turns"] = true.into();
+            })
+            .is_ok()
+        );
+
+        // A request that takes the hop is untouched: its prefill booking ends the wait and
+        // its decode booking is the hand-off.
+        shared
+            .state
+            .lock()
+            .credit(&shared.config, &query("hop", 71, &prompt, 0), now);
+        assert_eq!(shared.state.lock().waiting.len(), 1);
+        shared.booked(Some("tcp://p:1"), 1, "hop", prompt.clone(), None);
+        assert!(shared.state.lock().waiting.is_empty());
+        assert_eq!(shared.state.lock().hops.len(), 1);
+        shared.booked(Some("tcp://d0:1"), 71, "hop", prompt, None);
+        assert!(shared.state.lock().hops.is_empty());
     }
 
     #[test]
