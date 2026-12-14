@@ -319,6 +319,28 @@
 //! `cpu.release`. It needs no pool, and no other parameter. KVCR sees the same hint, refuses
 //! the two actions it does not know and still runs a `kv.fetch` beside them.
 //!
+//! Two parameters more are for a prefill worker whose host tier is smaller than the prompts
+//! it is asked to hold. Both are off unless asked for, and without `host_lease_room` the
+//! plugin decides as it did before them.
+//!
+//! - `host_lease_room`: `"worth"` or `"book"`. A lease makes no room. A tier that is asked
+//!   to hold more blocks than it has evicts leased blocks as well, and a prompt that it
+//!   was asked to hold is then computed again by its next turn. With the parameter the
+//!   plugin counts, for each prefill worker, the distinct blocks of the prompts that it
+//!   has asked leases for there, and a request that says `false` carries `cpu.retain` only
+//!   if its prompt fits the tier beside them. Two prompts have a block in common only as
+//!   far as they are the same from their first block on. A request whose prompt does not
+//!   fit is booked like one that announced nothing: it carries no `cpu.retain`, and no
+//!   lease is remembered for it, at its prefill booking or at its decode booking. The
+//!   word names the rule by which leases give way to one another.
+//! - `host_blocks`: the blocks that a prefill worker's host tier holds, which the worker
+//!   logs when it starts. One figure for all prefill workers, or a worker's own in its
+//!   entry of `workers`, which then counts for that worker. Unset or 0, the size is
+//!   learned: the most blocks that the worker's events have shown in the tier, once the
+//!   tier has dropped a block, and only if the worker's event stream was followed from its
+//!   first batch. Until then, and after a batch was missed, the size is unknown, and every
+//!   request asks as it does without the rule.
+//!
 //! The plugin follows every worker's vLLM KV-event stream, because the router's index keeps
 //! no engine hashes and drops KVCR-owned blocks. Events are also its only evidence that a move
 //! or a prefetch finished.
@@ -331,7 +353,9 @@
 //! `host_lease` a `lease` line says each lease that is asked for, a `lease-release` line each
 //! release that is sent, and a `leases` line every 30 s what became of them all.
 //! With `host_lease_ttl_auto` that line ends with each prefill worker's lease time and the
-//! number of gaps it rests on.
+//! number of gaps it rests on. With `host_lease_room` a `lease-withheld` line says each
+//! request that announced a next turn and carries no `cpu.retain`, and the `leases` line
+//! goes on with the rule's name, what the rule did, and each prefill worker's tier size.
 //!
 //! Scope of this proof of concept: one model per frontend, DP rank 0, plain-text prompts.
 
@@ -428,6 +452,9 @@ const LEASE_GAPS: usize = 64;
 /// With `host_lease_ttl_auto`: the gaps a prefill worker has to have shown before its lease
 /// time follows them. Until then its leases get the configured time.
 const MIN_LEASE_GAPS: usize = 8;
+/// With `host_lease_room`: what the running number of a prompt's first block is made from in
+/// the place of a block before it.
+const PROMPT_HEAD: u64 = 0;
 /// The actions the router takes in one hint. It refuses all the actions of a booking that
 /// offers more, so a lease action is added only where it fits.
 const MAX_HINT_ACTIONS: usize = 32;
@@ -465,6 +492,28 @@ struct WorkerConfig {
     /// Slots in the worker's KVCR-owned pool (`secondary_g2_slots`); 0 for none.
     #[serde(default)]
     pool_blocks: usize,
+    /// With `host_lease_room`, for a prefill worker: the blocks its own host tier holds, as
+    /// the worker logs them when it starts. It takes the place of the `host_blocks` that is
+    /// given for all prefill workers; 0 is that one.
+    #[serde(default)]
+    host_blocks: usize,
+}
+
+/// With `host_lease_room`: the rule by which leases give way when the prompts they were
+/// asked for do not fit a prefill worker's host tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoomRule {
+    Worth,
+    Book,
+}
+
+impl RoomRule {
+    fn name(self) -> &'static str {
+        match self {
+            RoomRule::Worth => "worth",
+            RoomRule::Book => "book",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -672,6 +721,24 @@ struct Config {
     /// the outputs and with the sessions that share the workers.
     #[serde(default)]
     host_lease_ttl_auto: bool,
+    /// With `host_lease`: `"worth"` or `"book"`. The plugin counts the distinct blocks of the
+    /// prompts that it has asked each prefill worker's host tier to hold, and a request
+    /// that announces a next turn carries `cpu.retain` only if its prompt fits the tier
+    /// beside them. A tier that is asked to hold more than it has evicts leased blocks as
+    /// well, and a prompt that it was asked to hold is computed again by its next turn.
+    /// The word names the rule by which leases give way to one another. Unset is off:
+    /// every such request carries `cpu.retain`.
+    #[serde(default)]
+    host_lease_room: Option<String>,
+    /// With `host_lease_room`: the blocks that the host tier of every prefill worker holds,
+    /// unless the worker's own entry says its figure. 0, with none there either, is to learn
+    /// it: the most blocks that the worker's events have shown in its host tier, once the
+    /// tier has evicted a block and only on an event stream that was followed from its
+    /// first batch. Until then the size is unknown, and the rule does nothing on that
+    /// worker. A figure that is too large only makes the rule act later; one that is too
+    /// small keeps prompts out of a tier that has the room.
+    #[serde(default)]
+    host_blocks: usize,
 }
 
 fn default_drop_grace_ms() -> u64 {
@@ -993,6 +1060,35 @@ impl Config {
         if self.host_lease_ttl_auto && !self.host_lease {
             return Err("host_lease_ttl_auto needs host_lease".into());
         }
+        // The rule decides whether a lease is asked for, so without that switch it would be
+        // ignored in silence. So would a word that names no rule.
+        if let Some(rule) = &self.host_lease_room {
+            if !self.host_lease {
+                return Err("host_lease_room needs host_lease".into());
+            }
+            if self.room_rule().is_none() {
+                return Err(format!(
+                    "host_lease_room must be \"worth\" or \"book\", not {rule:?}"
+                ));
+            }
+        }
+        // Only the rule reads a host tier's size, and only a prefill worker's host tier is
+        // asked for leases.
+        let sized: Vec<&WorkerConfig> = self
+            .workers
+            .iter()
+            .filter(|worker| worker.host_blocks > 0)
+            .collect();
+        if self.host_lease_room.is_none() && (self.host_blocks > 0 || !sized.is_empty()) {
+            return Err("host_blocks needs host_lease_room".into());
+        }
+        if let Some(worker) = sized.iter().find(|worker| worker.role != Role::Prefill) {
+            return Err(format!(
+                "host_blocks of worker {} would not be read: only a prefill worker's host tier \
+                 holds leases",
+                worker.name
+            ));
+        }
         // The router drops all the actions of a booking that offers more than a hint takes.
         // A prefill booking's fetch and its `cpu.retain` are two of them, beside the moves
         // and prefetches it carries without `direct`. Releases ride only where there is
@@ -1038,6 +1134,16 @@ impl Config {
     fn lease_ttl(&self) -> Duration {
         self.host_lease_ttl_ms
             .map_or(LEASE_TTL, Duration::from_millis)
+    }
+
+    /// The rule that `host_lease_room` names, and `None` without the parameter. `validate`
+    /// refuses a word that names none.
+    fn room_rule(&self) -> Option<RoomRule> {
+        match self.host_lease_room.as_deref()? {
+            "worth" => Some(RoomRule::Worth),
+            "book" => Some(RoomRule::Book),
+            _ => None,
+        }
     }
 }
 
@@ -1130,6 +1236,16 @@ struct Worker {
     held: HashMap<u64, u8>,
     /// Blocks in its KVCR pool.
     pool: usize,
+    /// Blocks in its own host tier, the most there have been, and whether the tier has
+    /// dropped one. A full tier drops a block for every block it takes, so from the first
+    /// drop on the most it has shown is its size. With `host_lease_room` that is the size
+    /// of a prefill worker's tier when no `host_blocks` says it.
+    host: usize,
+    host_max: usize,
+    host_evicted: bool,
+    /// Its event stream has been followed from its first batch, so that `host` leaves no
+    /// block out. Not after a batch was missed, until the stream numbers from 0 again.
+    whole: bool,
     /// Next event sequence number; `None` until the first batch arrives.
     cursor: Option<u64>,
     /// The router's ID for this worker, learned from its first booking.
@@ -1293,6 +1409,10 @@ struct Hop {
     /// has taken the prefix up, or with `prefetch_booked` its decode booking is overdue. It
     /// stays here for its decode booking, which is still a handoff.
     taken: bool,
+    /// With `host_lease_room`: the request announced a next turn and its booking carried no
+    /// `cpu.retain`, because its prompt did not fit the worker's host tier. Its decode
+    /// booking then has no lease to count the time of.
+    withheld: bool,
 }
 
 impl Hop {
@@ -1552,6 +1672,21 @@ struct Lease {
     /// Since when its release is due, and why. It rides on the next request booked on
     /// `worker`.
     due: Option<(Instant, Due)>,
+    /// With `host_lease_room`: the running number of each block of `prompt`, by which the
+    /// distinct blocks of several prompts are counted (`prefixes`). Empty until it is
+    /// first counted and after `prompt` has changed.
+    prefixes: Vec<u64>,
+}
+
+impl Lease {
+    /// With `host_lease_room`: the running numbers of the blocks of its prompt, worked out
+    /// when the prompt is new.
+    fn counted(&mut self) -> &[u64] {
+        if self.prefixes.len() != self.prompt.len() {
+            self.prefixes = prefixes(&self.prompt);
+        }
+        &self.prefixes
+    }
 }
 
 /// With `host_lease`: why a lease is released.
@@ -1588,17 +1723,67 @@ struct Leased {
     /// were remembered.
     lapsed: u64,
     forgotten: u64,
+    /// With `host_lease_room`: bookings of requests that announced a next turn and carried
+    /// no `cpu.retain`, because their prompt did not fit the worker's host tier.
+    withheld: u64,
 }
 
 /// With `host_lease`: what a booking carries for the leases: whether its own request asks
 /// its worker's host tier for its session's lease, and if so whether the plugin remembered
 /// that lease already and for how long it asks; and the sessions whose leases it releases
-/// there, each with the reason and with how many milliseconds the release was due.
+/// there, each with the reason and with how many milliseconds the release was due. With
+/// `host_lease_room` also why its request, which announced a next turn, asks for nothing.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Carried {
     asked: Option<bool>,
     ttl: Duration,
     released: Vec<(String, Due, u64)>,
+    withheld: Option<Withheld>,
+}
+
+/// With `host_lease_room`: why a request that announced a next turn carries no `cpu.retain`,
+/// for its `lease-withheld` line: the distinct blocks of its prompt and of the prompts
+/// counted beside it, and the blocks its worker's host tier holds, which are fewer.
+#[derive(Debug, PartialEq, Eq)]
+struct Withheld {
+    book_blocks: usize,
+    room_blocks: usize,
+}
+
+/// With `host_lease_room`: the distinct blocks of some prompts. A prompt is a list of
+/// token-block hashes, which name a block by its own tokens, so two prompts hold the same
+/// block at a place only when they agree on every block up to it. A block is therefore
+/// counted by its running number (`prefixes`), and the count keeps how many of the prompts
+/// have each, so that a prompt can leave it.
+#[derive(Default)]
+struct Distinct(HashMap<u64, usize>);
+
+impl Distinct {
+    /// One prompt more, by the running numbers of its blocks.
+    fn add(&mut self, prefixes: &[u64]) {
+        for &block in prefixes {
+            *self.0.entry(block).or_insert(0) += 1;
+        }
+    }
+
+    fn blocks(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// With `host_lease_room`: for each block of `prompt` its running number, made from the
+/// block's own hash and the running number of the block before it. Two prompts have the
+/// same number at a place exactly when they agree on every block up to it, but for a
+/// chance of one in 2^64.
+fn prefixes(prompt: &[u64]) -> Vec<u64> {
+    let mut before = PROMPT_HEAD;
+    let numbered = prompt.iter().map(|&block| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (before, block).hash(&mut hasher);
+        before = hasher.finish();
+        before
+    });
+    numbered.collect()
 }
 
 /// Actions for blocks other than the carrying request's: what to send, the pool the blocks go
@@ -1712,6 +1897,10 @@ impl State {
             let state = &mut self.workers[worker];
             let held = state.held.entry(hash).or_insert(0);
             let new_in_pool = tier & POOL != 0 && *held & POOL == 0;
+            if tier & HOST != 0 && *held & HOST == 0 {
+                state.host += 1;
+                state.host_max = state.host_max.max(state.host);
+            }
             *held |= tier;
             if !new_in_pool {
                 continue;
@@ -1784,6 +1973,10 @@ impl State {
                 continue;
             };
             let left_pool = tier & POOL != 0 && *held & POOL != 0;
+            if tier & HOST != 0 && *held & HOST != 0 {
+                state.host -= 1;
+                state.host_evicted = true;
+            }
             *held &= !tier;
             let gone = *held == 0;
             if gone {
@@ -1823,6 +2016,13 @@ impl State {
     /// Forgetting is the safe direction, because an unknown block is named in nothing.
     fn clear(&mut self, worker: usize, tiers: u8) {
         let state = &mut self.workers[worker];
+        if tiers & HOST != 0 {
+            // What the host tier had shown before says nothing of it now: its size is
+            // learned anew from the next block it drops.
+            state.host = 0;
+            state.host_max = 0;
+            state.host_evicted = false;
+        }
         state.held.retain(|_, held| {
             *held &= !tiers;
             *held != 0
@@ -1841,6 +2041,63 @@ impl State {
             self.transfers
                 .retain(|_, transfer| transfer.from != worker && transfer.to != worker);
             self.landing.retain(|_, (to, _)| *to != worker);
+        }
+    }
+
+    /// The next batch of `worker`'s event stream is numbered `seq`. A stream that skipped a
+    /// number resets that worker's inventory and carries on. Returns for the log the number
+    /// that was expected if the stream skipped, and whether the stream was joined after its
+    /// first batch.
+    ///
+    /// It also notes whether the stream is followed whole: from a first batch numbered 0,
+    /// and after a skip only once it numbers from 0 again, which is a worker that
+    /// restarted. Only then has the inventory every block that the worker holds.
+    fn sequenced(&mut self, worker: usize, seq: u64) -> (Option<u64>, bool) {
+        let cursor = self.workers[worker].cursor;
+        let skipped = cursor.filter(|&expected| seq != expected);
+        if skipped.is_some() {
+            self.clear(worker, GPU | HOST | POOL);
+            self.counters.stream_resets += 1;
+        }
+        // Blocks stored before this batch are unknown, so they are named in nothing.
+        let late = cursor.is_none() && seq != 0;
+        if late {
+            self.counters.late_joins += 1;
+        }
+        let state = &mut self.workers[worker];
+        if cursor != Some(seq) {
+            state.whole = seq == 0;
+        }
+        state.cursor = Some(seq + 1);
+        (skipped, late)
+    }
+
+    /// A batch of `worker`'s event stream could not be read: its inventory is reset, and
+    /// from here on the stream is not followed whole.
+    fn unread(&mut self, worker: usize) {
+        self.clear(worker, GPU | HOST | POOL);
+        self.counters.stream_resets += 1;
+        self.workers[worker].whole = false;
+    }
+
+    /// With `host_lease_room`: the blocks that prefill worker `worker`'s host tier holds, and
+    /// where the figure is from. `configured`: the worker's `host_blocks`, or else the one
+    /// given for all prefill workers. `seen`: the most blocks that its events have shown in
+    /// the tier, which is its size once the tier has dropped a block, on a stream that was
+    /// followed whole. `unknown` otherwise: after a late join or a missed batch the
+    /// inventory lacks blocks that the tier holds, and the figure would be too small.
+    fn host_room(&self, config: &Config, worker: usize) -> (Option<usize>, &'static str) {
+        let configured = match config.workers[worker].host_blocks {
+            0 => config.host_blocks,
+            blocks => blocks,
+        };
+        if configured > 0 {
+            return (Some(configured), "configured");
+        }
+        let seen = &self.workers[worker];
+        match seen.whole && seen.host_evicted {
+            true => (Some(seen.host_max), "seen"),
+            false => (None, "unknown"),
         }
     }
 
@@ -2433,8 +2690,28 @@ impl State {
     /// due first, at most `MAX_RELEASES_PER_BOOKING` and as many as its hint takes. Their
     /// leases are forgotten: a release whose request never reaches the worker's engine is
     /// not said again, and that lease ends when its time is over.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn lease_booked(
+        &mut self,
+        config: &Config,
+        at: (Booked, Option<usize>),
+        words: Option<Words<'_>>,
+        request_id: &str,
+        prompt: &[u64],
+        room: usize,
+        now: Instant,
+    ) -> Carried {
+        self.lease_booked_with(config, at, words, request_id, prompt, room, now, false)
+    }
+
+    /// `lease_booked` with, for `host_lease_room`, whether the prefill booking of the request
+    /// whose hop this decode booking ends carried no `cpu.retain` although the request
+    /// announced a next turn (`withheld`). Such a request asked its prefill worker's host
+    /// tier for nothing, so its decode booking remembers no lease and starts no time. With
+    /// that parameter a booking on a prefill worker is `lease_roomed`'s.
+    #[allow(clippy::too_many_arguments)]
+    fn lease_booked_with(
         &mut self,
         config: &Config,
         (booked, prefill): (Booked, Option<usize>),
@@ -2443,9 +2720,15 @@ impl State {
         prompt: &[u64],
         mut room: usize,
         now: Instant,
+        withheld: bool,
     ) -> Carried {
         let mut carried = Carried::default();
         let prompt = &prompt[..prompt.len().min(config.max_prefix_blocks)];
+        if config.room_rule().is_some()
+            && let (Booked::Prefill, Some(worker)) = (booked, prefill)
+        {
+            return self.lease_roomed(config, worker, words, request_id, prompt, room, now);
+        }
         if let Some(Words { session, last, .. }) = words {
             let mut kept = 0;
             match (booked, last) {
@@ -2499,6 +2782,7 @@ impl State {
                     if booked == Booked::Handoff
                         && let Some(worker) = prefill
                         && !prompt.is_empty()
+                        && !withheld
                     {
                         // The request has ended on its prefill worker, whose host tier has
                         // granted what the request asked for: the time starts now. A lease
@@ -2532,6 +2816,14 @@ impl State {
         let (Booked::Prefill, Some(worker)) = (booked, prefill) else {
             return carried;
         };
+        let places = room.min(MAX_RELEASES_PER_BOOKING);
+        self.releases_due(worker, places, now, &mut carried);
+        carried
+    }
+
+    /// With `host_lease`: a booking on prefill worker `worker` carries the releases that are
+    /// due there, the longest due first and at most `places`. Their leases are forgotten.
+    fn releases_due(&mut self, worker: usize, places: usize, now: Instant, carried: &mut Carried) {
         let mut due: Vec<(Instant, usize, Due)> = self
             .leases
             .iter()
@@ -2540,7 +2832,7 @@ impl State {
             .filter_map(|(index, lease)| lease.due.map(|(since, why)| (since, index, why)))
             .collect();
         due.sort_unstable_by_key(|&(since, index, _)| (since, index));
-        due.truncate(room.min(MAX_RELEASES_PER_BOOKING));
+        due.truncate(places);
         for &(since, index, why) in &due {
             let waited = now.saturating_duration_since(since).as_millis() as u64;
             carried
@@ -2552,8 +2844,111 @@ impl State {
         for index in gone {
             self.leases.remove(index);
         }
-        self.leased.released += carried.released.len() as u64;
+        self.leased.released += due.len() as u64;
+    }
+
+    /// With `host_lease_room`: `lease_booked` for a request that is booked on prefill worker
+    /// `worker`. It differs from the booking without the parameter in two things.
+    ///
+    /// The releases that are due on the worker are chosen before the request's own lease
+    /// is looked at, and no longer after it, with one of the hint's actions kept for the
+    /// request's `cpu.retain` as before: a lease whose release this booking carries holds
+    /// nothing any more that the request's prompt would have to fit beside.
+    ///
+    /// And a request that says `false` asks for its session's lease only if its prompt
+    /// fits the worker's host tier beside the prompts that leases were asked for there
+    /// (`fits`). If it does not, the booking carries no `cpu.retain`, no lease is
+    /// remembered for the request, and its hop is marked so that its decode booking
+    /// remembers none either. The tier would have taken the lease and made the room by
+    /// dropping leased blocks, the request's own among them. The booking still counts as
+    /// one of the session's lease requests for `host_lease_ttl_auto`: the gap to the
+    /// session's next request is the same whether or not the tier was asked.
+    ///
+    /// While the tier's size is not known (`host_room`), every such request asks as it
+    /// does without the parameter.
+    #[allow(clippy::too_many_arguments)]
+    fn lease_roomed(
+        &mut self,
+        config: &Config,
+        worker: usize,
+        words: Option<Words<'_>>,
+        request_id: &str,
+        prompt: &[u64],
+        room: usize,
+        now: Instant,
+    ) -> Carried {
+        let mut carried = Carried::default();
+        if let Some(Words { session, last, .. }) = words {
+            let here = |lease: &&mut Lease| {
+                lease.session == session && (lease.worker == worker || last == Some(false))
+            };
+            let mut kept = 0;
+            for lease in self.leases.iter_mut().filter(here) {
+                kept += u64::from(lease.due.take().is_some());
+            }
+            self.leased.kept += kept;
+        }
+        // A prompt without a full block has nothing for a lease to hold.
+        let asks =
+            words.filter(|words| words.last == Some(false) && !prompt.is_empty() && room > 0);
+        let places = room - usize::from(asks.is_some());
+        let places = places.min(MAX_RELEASES_PER_BOOKING);
+        self.releases_due(worker, places, now, &mut carried);
+        let Some(Words { session, .. }) = asks else {
+            return carried;
+        };
+        // The gap since the session last asked here is counted before the time is worked
+        // out, so that a renewal carries the newest figure.
+        if config.host_lease_ttl_auto {
+            self.workers[worker].gaps.asks(session, now);
+        }
+        let ttl = self.lease_time(config, worker);
+        if let Err(withheld) = self.fits(config, worker, session, prompt) {
+            if let Some(hop) = self.hops.get_mut(request_id) {
+                hop.withheld = true;
+            }
+            self.leased.withheld += 1;
+            carried.withheld = Some(withheld);
+            return carried;
+        }
+        let (index, renewed) = self.lease_of(session, worker, prompt, ttl, now);
+        self.leases[index].asking = Some(request_id.to_owned());
+        self.leased.asked += 1;
+        self.leased.renewed += u64::from(renewed);
+        carried.asked = Some(renewed);
+        carried.ttl = ttl;
         carried
+    }
+
+    /// With `host_lease_room`: whether `prompt`, of a request of `session` that announces a
+    /// next turn, fits the host tier of prefill worker `worker` beside the prompts that
+    /// leases of other sessions were asked for there, by their distinct blocks. The
+    /// session's own lease is not counted: the request asks for that very lease, and what
+    /// it holds of an earlier prompt is the head of this one or gives way to it. A tier
+    /// whose size is not known fits everything.
+    fn fits(
+        &mut self,
+        config: &Config,
+        worker: usize,
+        session: &str,
+        prompt: &[u64],
+    ) -> Result<(), Withheld> {
+        let (Some(room_blocks), _) = self.host_room(config, worker) else {
+            return Ok(());
+        };
+        let mut book = Distinct::default();
+        book.add(&prefixes(prompt));
+        let beside = |lease: &&mut Lease| lease.worker == worker && lease.session != session;
+        for lease in self.leases.iter_mut().filter(beside) {
+            book.add(lease.counted());
+        }
+        match book.blocks() <= room_blocks {
+            true => Ok(()),
+            false => Err(Withheld {
+                book_blocks: book.blocks(),
+                room_blocks,
+            }),
+        }
     }
 
     /// With `host_lease`: how long a lease that a request booked on prefill worker `worker`
@@ -2588,6 +2983,7 @@ impl State {
             // The longer prompt stays the one that a later request is compared with.
             if !(lease.prompt.len() > prompt.len() && lease.prompt.starts_with(prompt)) {
                 lease.prompt = prompt.to_vec();
+                lease.prefixes.clear();
             }
             // The host tier extends a lease that is live and never shortens it.
             lease.until = lease.until.max(until);
@@ -2607,6 +3003,7 @@ impl State {
             ttl,
             asking: None,
             due: None,
+            prefixes: Vec::new(),
         });
         (self.leases.len() - 1, false)
     }
@@ -2645,7 +3042,7 @@ impl State {
         );
         // Only with `host_lease_ttl_auto`, so that the line of an arm without it is unchanged.
         if !config.host_lease_ttl_auto {
-            return Some(line);
+            return Some(self.rooms(config, line));
         }
         let prefill = |(_, named): &(&Worker, &WorkerConfig)| named.role == Role::Prefill;
         let times: Vec<String> = self
@@ -2662,7 +3059,33 @@ impl State {
                 )
             })
             .collect();
-        Some(format!("{line} | {}", times.join(", ")))
+        Some(self.rooms(config, format!("{line} | {}", times.join(", "))))
+    }
+
+    /// The `leases` line with what `host_lease_room` did after it, only with that parameter,
+    /// so that the line of an arm without it is unchanged. It names the rule. `withheld`
+    /// are the bookings of requests that announced a next turn and carried no `cpu.retain`.
+    /// Then each prefill worker: `room_blocks`, the blocks its host tier holds, with where
+    /// the figure is from (`host_room`), 0 while it is unknown.
+    fn rooms(&self, config: &Config, line: String) -> String {
+        let Some(rule) = config.room_rule() else {
+            return line;
+        };
+        let prefill = |worker: &usize| config.workers[*worker].role == Role::Prefill;
+        let tiers: Vec<String> = (0..self.workers.len())
+            .filter(prefill)
+            .map(|worker| {
+                let (room, source) = self.host_room(config, worker);
+                let name = &config.workers[worker].name;
+                format!("{name} room_blocks {}({source})", room.unwrap_or(0))
+            })
+            .collect();
+        format!(
+            "{line} | room {} withheld {} | {}",
+            rule.name(),
+            self.leased.withheld,
+            tiers.join(", ")
+        )
     }
 
     /// `drops_in` with the block sets built for this call.
@@ -3272,6 +3695,7 @@ impl State {
             at: now,
             loaded: None,
             taken: false,
+            withheld: false,
         };
         if request_id.is_empty() || self.hops.insert(request_id.to_owned(), hop).is_some() {
             return;
@@ -4763,10 +5187,11 @@ impl Shared {
             let chain = state.chain(config, prompt.iter().copied());
             state.touch_for(&chain, owner(words.map(|words| words.session)), now);
             // With `host_lease`: the prefill worker of the hop that this booking ends, if
-            // it ends one. That worker's host tier holds what the request asked for.
-            let hopped_on = match config.host_lease {
-                true => state.hops.get(request_id).and_then(|hop| hop.worker),
-                false => None,
+            // it ends one. That worker's host tier holds what the request asked for. With
+            // `host_lease_room` it may have been asked for nothing.
+            let (hopped_on, withheld) = match state.hops.get(request_id) {
+                Some(hop) if config.host_lease => (hop.worker, hop.withheld),
+                _ => (None, false),
             };
             let mut handoff = false;
             match config.workers[worker].role {
@@ -4888,7 +5313,9 @@ impl Shared {
                         + usize::from(!marks.set.is_empty())
                         + transfers.len();
                     let room = MAX_HINT_ACTIONS.saturating_sub(others);
-                    state.lease_booked(config, at, words, request_id, &prompt, room, now)
+                    let said = (words, request_id);
+                    state
+                        .lease_booked_with(config, at, said.0, said.1, &prompt, room, now, withheld)
                 }
                 false => Carried::default(),
             };
@@ -5070,6 +5497,19 @@ impl Shared {
                 "kvcr-peer-fetch lease"
             );
             actions.push(lease_action(session, Some(ttl)));
+        }
+        // With `host_lease_room`: one line for every request that announced a next turn and
+        // carries no `cpu.retain`, in the place of its `lease` line.
+        if let Some(withheld) = &leases.withheld {
+            tracing::info!(
+                session,
+                request_id,
+                booked = %config.workers[worker].name,
+                prompt_blocks = prompt.len().min(config.max_prefix_blocks),
+                book_blocks = withheld.book_blocks,
+                room_blocks = withheld.room_blocks,
+                "kvcr-peer-fetch lease-withheld"
+            );
         }
         actions
     }
@@ -5496,9 +5936,7 @@ fn observe(shared: Weak<Shared>, worker: usize) {
                     %error,
                     "kvcr-peer-fetch cannot decode a KV event batch"
                 );
-                let mut state = shared.state.lock();
-                state.clear(worker, GPU | HOST | POOL);
-                state.counters.stream_resets += 1;
+                shared.state.lock().unread(worker);
                 continue;
             }
         };
@@ -5508,28 +5946,22 @@ fn observe(shared: Weak<Shared>, worker: usize) {
         }
         let now = Instant::now();
         let mut state = shared.state.lock();
-        if let Some(expected) = state.workers[worker].cursor
-            && seq != expected
-        {
+        let (skipped, late) = state.sequenced(worker, seq);
+        if let Some(expected) = skipped {
             tracing::warn!(
                 worker = %name,
                 expected,
                 seq,
                 "kvcr-peer-fetch KV event stream skipped; resetting that worker's inventory"
             );
-            state.clear(worker, GPU | HOST | POOL);
-            state.counters.stream_resets += 1;
         }
-        if state.workers[worker].cursor.is_none() && seq != 0 {
-            // Blocks stored before this batch are unknown, so they are named in nothing.
+        if late {
             tracing::warn!(
                 worker = %name,
                 seq,
                 "kvcr-peer-fetch joined a KV event stream late; its inventory starts incomplete"
             );
-            state.counters.late_joins += 1;
         }
-        state.workers[worker].cursor = Some(seq + 1);
         for event in batch.events {
             state.apply(&shared.config, worker, event, now);
         }
@@ -15535,5 +15967,681 @@ mod tests {
         // The next request that carries one closes the gap since the last that did.
         asks(&mut state, &config, "s1", P, at(900));
         assert_eq!(seen(&state, P), vec![900]);
+    }
+
+    // The room of a prefill worker's host tier (`host_lease_room`).
+
+    /// The words of the two rules.
+    const RULES: [&str; 2] = ["worth", "book"];
+
+    /// `leasing` with one decode worker and the rule that `rule` names, for a prefill worker
+    /// whose host tier holds `host_blocks` blocks. 0 leaves the size to be learned.
+    fn rooming(rule: &str, host_blocks: usize, switch: impl Fn(&mut Config)) -> Config {
+        leasing(1, |config| {
+            config.host_lease_room = Some(rule.to_string());
+            config.host_blocks = host_blocks;
+            switch(config);
+        })
+    }
+
+    /// A request `id` of `session` that says `false` is booked on the prefill worker at
+    /// `at` with the prompt `turn`: what the booking carries for the leases.
+    fn announces(
+        state: &mut State,
+        config: &Config,
+        (session, id): (&str, &str),
+        turn: &[u64],
+        at: Instant,
+    ) -> Carried {
+        let said = words(session, CONTINUES, None);
+        state.lease_booked(config, (Booked::Prefill, Some(P)), said, id, turn, 32, at)
+    }
+
+    #[test]
+    fn the_room_rule_is_off_unless_asked_for_and_is_checked() {
+        let config: Config = serde_json::from_value(parameters(1, 0)).unwrap();
+        assert_eq!(
+            (config.host_lease_room.as_deref(), config.room_rule()),
+            (None, None)
+        );
+        assert_eq!(config.host_blocks, 0);
+        assert!(config.workers.iter().all(|worker| worker.host_blocks == 0));
+        let poolless = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = parameters(1, 0);
+            edit(&mut value);
+            let config: Config =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            config.validate().map(|()| config)
+        };
+        for (word, rule) in [("worth", RoomRule::Worth), ("book", RoomRule::Book)] {
+            // With the lease, the word is enough: the size of the host tier is then learned.
+            let config = poolless(&|v| {
+                v["host_lease"] = true.into();
+                v["host_lease_room"] = word.into();
+            })
+            .unwrap();
+            assert_eq!((config.room_rule(), rule.name()), (Some(rule), word));
+            assert_eq!(config.host_blocks, 0);
+            // The rule decides whether a lease is asked for, so it needs the lease.
+            for switch in [None, Some(false)] {
+                assert_eq!(
+                    check(|v| {
+                        if let Some(switch) = switch {
+                            v["host_lease"] = switch.into();
+                        }
+                        v["host_lease_room"] = word.into();
+                    }),
+                    Err("host_lease_room needs host_lease".to_string())
+                );
+            }
+        }
+        // A word that names no rule is refused by the parameter's name, with the two that do.
+        for wrong in ["value", "Worth", "BOOK", "book ", "true", "on", ""] {
+            let refused = check(|v| {
+                v["host_lease"] = true.into();
+                v["host_lease_room"] = wrong.into();
+            });
+            let message = format!("host_lease_room must be \"worth\" or \"book\", not {wrong:?}");
+            assert_eq!(refused, Err(message));
+        }
+        // What is no word at all is refused when the parameters are read.
+        for wrong in [
+            serde_json::json!(true),
+            serde_json::json!(1),
+            serde_json::json!(["worth"]),
+        ] {
+            let refused = check(|v| {
+                v["host_lease"] = true.into();
+                v["host_lease_room"] = wrong.clone();
+            });
+            let refused = refused.unwrap_err();
+            assert!(refused.contains("expected a string"), "{refused}");
+        }
+        // Said to be nothing, it is as if it were not said.
+        let config = poolless(&|v| {
+            v["host_lease"] = true.into();
+            v["host_lease_room"] = serde_json::Value::Null;
+        })
+        .unwrap();
+        assert_eq!(config.room_rule(), None);
+        // A name that is nearly right is refused as well, like every unknown parameter.
+        for name in ["host_lease_worth", "host_lease_book", "host_room"] {
+            let refused = check(|v| {
+                v["host_lease"] = true.into();
+                v[name] = true.into();
+            });
+            assert!(refused.unwrap_err().contains("unknown field"));
+        }
+
+        // The size of the host tier: one figure for every prefill worker.
+        let sized = |edit: &dyn Fn(&mut serde_json::Value)| {
+            poolless(&|v| {
+                v["host_lease"] = true.into();
+                v["host_lease_room"] = "worth".into();
+                edit(v);
+            })
+        };
+        let config = sized(&|v| v["host_blocks"] = 5_000.into()).unwrap();
+        assert_eq!(
+            (config.host_blocks, config.workers[P].host_blocks),
+            (5_000, 0)
+        );
+        // Or a prefill worker's own, in its entry of `workers`.
+        let config = sized(&|v| v["workers"][P]["host_blocks"] = 6_000.into()).unwrap();
+        assert_eq!(
+            (config.host_blocks, config.workers[P].host_blocks),
+            (0, 6_000)
+        );
+        assert!(
+            sized(&|v| {
+                v["host_blocks"] = 5_000.into();
+                v["workers"][P]["host_blocks"] = 6_000.into();
+            })
+            .is_ok()
+        );
+        // 0 is to learn it, as if nothing were said.
+        let config = sized(&|v| v["host_blocks"] = 0.into()).unwrap();
+        assert_eq!(config.host_blocks, 0);
+        // A decode worker's host tier is asked for no lease, so its size would not be read.
+        assert_eq!(
+            sized(&|v| v["workers"][D]["host_blocks"] = 6_000.into()).map(|_| ()),
+            Err(
+                "host_blocks of worker decode0 would not be read: only a prefill worker's host \
+                 tier holds leases"
+                    .to_string()
+            )
+        );
+        // Only the rule reads the size.
+        for lease in [false, true] {
+            for of_worker in [false, true] {
+                let refused = poolless(&|v| {
+                    v["host_lease"] = lease.into();
+                    match of_worker {
+                        true => v["workers"][P]["host_blocks"] = 5_000.into(),
+                        false => v["host_blocks"] = 5_000.into(),
+                    }
+                });
+                assert_eq!(
+                    refused.map(|_| ()),
+                    Err("host_blocks needs host_lease_room".to_string())
+                );
+            }
+        }
+        // It is a whole number of blocks.
+        for wrong in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("5000"),
+            serde_json::json!(true),
+        ] {
+            assert!(sized(&|v| v["host_blocks"] = wrong.clone()).is_err());
+            assert!(sized(&|v| v["workers"][P]["host_blocks"] = wrong.clone()).is_err());
+        }
+        // What a launcher passes for one prefill and one decode worker without pools, with
+        // the parameters of the hold on announcement and the rule laid over its top level:
+        // the worker list is the launcher's own and need not be said again.
+        let over = serde_json::json!({
+            "host_lease": true, "host_lease_ttl_ms": 300_000, "min_fetch_blocks": 1_000_000,
+            "host_lease_room": "book", "host_blocks": 5_000,
+        });
+        let config = poolless(&|v| {
+            v["local_prefill_tokens"] = 4332.into();
+            for (key, setting) in over.as_object().unwrap() {
+                v[key.as_str()] = setting.clone();
+            }
+        })
+        .unwrap();
+        assert_eq!(config.room_rule(), Some(RoomRule::Book));
+        let state = State::new(config.workers.len());
+        assert_eq!(state.host_room(&config, P), (Some(5_000), "configured"));
+    }
+
+    #[test]
+    fn a_host_tiers_size_is_its_workers_own_figure_before_the_one_for_all_prefill_workers() {
+        let mut config = two_prefill(0);
+        config.host_lease = true;
+        config.host_lease_room = Some("worth".to_string());
+        config.validate().unwrap();
+        let state = State::new(config.workers.len());
+        // Nothing is said and nothing was seen.
+        assert_eq!(state.host_room(&config, 0), (None, "unknown"));
+        assert_eq!(state.host_room(&config, 1), (None, "unknown"));
+        // One figure for all.
+        config.host_blocks = 100;
+        assert_eq!(state.host_room(&config, 0), (Some(100), "configured"));
+        assert_eq!(state.host_room(&config, 1), (Some(100), "configured"));
+        // A worker's own figure takes its place for that worker.
+        config.workers[1].host_blocks = 60;
+        config.validate().unwrap();
+        assert_eq!(state.host_room(&config, 0), (Some(100), "configured"));
+        assert_eq!(state.host_room(&config, 1), (Some(60), "configured"));
+        // With only that one said, the other worker's size is learned.
+        config.host_blocks = 0;
+        assert_eq!(state.host_room(&config, 0), (None, "unknown"));
+        assert_eq!(state.host_room(&config, 1), (Some(60), "configured"));
+        let line = state.lease_line(&config).unwrap();
+        assert!(line.contains(" | room worth "), "{line}");
+        assert!(line.contains("room_blocks 0(unknown), prefill1 "), "{line}");
+        assert!(line.ends_with("room_blocks 60(configured)"), "{line}");
+    }
+
+    #[test]
+    fn the_blocks_in_a_host_tier_are_counted_as_the_blocks_in_a_pool_are() {
+        let config = config(1);
+        let now = Instant::now();
+        let mut state = State::new(config.workers.len());
+        // The blocks in the prefill worker's host tier, the most there have been, and
+        // whether the tier has dropped one.
+        let tier = |state: &State| {
+            let worker = &state.workers[P];
+            (worker.host, worker.host_max, worker.host_evicted)
+        };
+        // A block counts once, however often it is stored, and only in the host tier.
+        state.store(P, &[1, 2, 3], HOST, now);
+        state.store(P, &[3, 4], HOST, now);
+        state.store(P, &[4, 5], GPU, now);
+        state.store(P, &[6], POOL, now);
+        assert_eq!(tier(&state), (4, 4, false));
+        // A block that leaves another tier, or one that the tier was never seen to hold, is
+        // no drop of the host tier.
+        state.removed(P, &[4, 5], GPU, now);
+        state.removed(P, &[6], POOL, now);
+        state.removed(P, &[9], HOST, now);
+        assert_eq!(tier(&state), (4, 4, false));
+        // A block that leaves the host tier is. The most it has held stays.
+        state.removed(P, &[1, 2], HOST, now);
+        assert_eq!(tier(&state), (2, 4, true));
+        state.store(P, &[7], HOST, now);
+        assert_eq!(tier(&state), (3, 4, true));
+        // Each worker has its own figures.
+        let other = &state.workers[D];
+        assert_eq!(
+            (other.host, other.host_max, other.host_evicted),
+            (0, 0, false)
+        );
+        // A pool that is cleared leaves them. A host tier that is cleared starts anew.
+        state.clear(P, POOL);
+        assert_eq!(tier(&state), (3, 4, true));
+        state.clear(P, GPU | HOST);
+        assert_eq!(tier(&state), (0, 0, false));
+        state.store(P, &[1, 2], HOST, now);
+        assert_eq!(tier(&state), (2, 2, false));
+    }
+
+    #[test]
+    fn a_host_tiers_size_is_learned_once_it_has_dropped_a_block() {
+        let config = rooming("worth", 0, |_| {});
+        let now = Instant::now();
+        let mut state = State::new(config.workers.len());
+        // The stream's first batch is numbered 0: it is followed from its start.
+        assert_eq!(state.sequenced(P, 0), (None, false));
+        state.store(P, &[1, 2, 3, 4, 5, 6], HOST, now);
+        // The tier has dropped nothing: it may hold more than it has shown.
+        assert_eq!(state.host_room(&config, P), (None, "unknown"));
+        // It drops a block for the next one it takes: it is full, and the most it has
+        // shown is its size.
+        assert_eq!(state.sequenced(P, 1), (None, false));
+        state.removed(P, &[1], HOST, now);
+        state.store(P, &[7], HOST, now);
+        assert_eq!(state.host_room(&config, P), (Some(6), "seen"));
+        // What it holds later changes nothing.
+        state.removed(P, &[2, 3], HOST, now);
+        assert_eq!(state.host_room(&config, P), (Some(6), "seen"));
+        let line = state.lease_line(&config).unwrap();
+        assert!(line.ends_with("room_blocks 6(seen)"), "{line}");
+        // The decode worker's stream was not followed, and its tier holds no lease.
+        assert_eq!(state.host_room(&config, D), (None, "unknown"));
+    }
+
+    #[test]
+    fn a_host_tier_is_not_sized_by_an_inventory_that_missed_a_batch() {
+        let config = rooming("worth", 0, |_| {});
+        let now = Instant::now();
+        // What the events of a tier of four blocks show when it is full and takes one more.
+        let fills = |state: &mut State| {
+            state.store(P, &[1, 2, 3, 4], HOST, now);
+            state.removed(P, &[1], HOST, now);
+            state.store(P, &[5], HOST, now);
+        };
+        let unknown = (None, "unknown");
+        // A stream that is joined after its first batch: the tier may hold blocks that
+        // were stored before, so the most that was seen is not its size. Batches that
+        // follow in order do not mend that.
+        let mut state = State::new(config.workers.len());
+        assert_eq!(state.sequenced(P, 7), (None, true));
+        fills(&mut state);
+        let seen = &state.workers[P];
+        assert_eq!((seen.host_max, seen.host_evicted), (4, true));
+        assert_eq!(state.host_room(&config, P), unknown);
+        assert_eq!(state.sequenced(P, 8), (None, false));
+        assert_eq!(state.host_room(&config, P), unknown);
+        assert_eq!(
+            (state.counters.late_joins, state.counters.stream_resets),
+            (1, 0)
+        );
+        // A stream that is followed from its start and then skips a number: the inventory
+        // is reset, and what the tier shows from there on is not all it holds.
+        let mut state = State::new(config.workers.len());
+        assert_eq!(state.sequenced(P, 0), (None, false));
+        fills(&mut state);
+        assert_eq!(state.host_room(&config, P), (Some(4), "seen"));
+        assert_eq!(state.sequenced(P, 3), (Some(1), false));
+        let seen = &state.workers[P];
+        assert_eq!((seen.host, seen.host_max, seen.host_evicted), (0, 0, false));
+        assert_eq!(state.counters.stream_resets, 1);
+        fills(&mut state);
+        assert_eq!(state.sequenced(P, 4), (None, false));
+        assert_eq!(state.host_room(&config, P), unknown);
+        // The worker restarts: its stream numbers from 0 again, which is one more skip,
+        // and from there the inventory is whole. The size is learned as at the start.
+        assert_eq!(state.sequenced(P, 0), (Some(5), false));
+        assert_eq!(state.host_room(&config, P), unknown);
+        fills(&mut state);
+        assert_eq!(state.host_room(&config, P), (Some(4), "seen"));
+        // A batch that cannot be read resets the inventory as a skipped one does.
+        state.unread(P);
+        assert_eq!(state.counters.stream_resets, 3);
+        assert_eq!(state.sequenced(P, 1), (None, false));
+        fills(&mut state);
+        assert_eq!(state.host_room(&config, P), unknown);
+        // With `host_blocks` the size is the operator's, whatever the stream did.
+        let config = rooming("worth", 9, |_| {});
+        let mut state = State::new(config.workers.len());
+        assert_eq!(state.sequenced(P, 7), (None, true));
+        fills(&mut state);
+        assert_eq!(state.host_room(&config, P), (Some(9), "configured"));
+    }
+
+    #[test]
+    fn a_block_is_counted_once_for_all_the_prompts_that_agree_on_everything_up_to_it() {
+        // Session 1 has asked for a lease with a prompt of four blocks. A request of
+        // session 2 then announces with `turn`: whether it carries `cpu.retain` on a host
+        // tier of `host_blocks`, and if not how many blocks were counted.
+        let fits = |rule: &str, host_blocks: usize, turn: &[u64]| {
+            let config = rooming(rule, host_blocks, |_| {});
+            let mut state = State::new(config.workers.len());
+            let now = Instant::now();
+            let first = announces(&mut state, &config, ("s1", "a"), &[11, 12, 13, 14], now);
+            assert_eq!(first.asked, Some(false));
+            let carried = announces(&mut state, &config, ("s2", "b"), turn, now);
+            let counted = carried.withheld.map(|withheld| withheld.book_blocks);
+            (carried.asked.is_some(), counted)
+        };
+        for rule in RULES {
+            // No block in common: eight blocks.
+            assert_eq!(fits(rule, 8, &[21, 22, 23, 24]), (true, None));
+            assert_eq!(fits(rule, 7, &[21, 22, 23, 24]), (false, Some(8)));
+            // The first two blocks in common: they are counted once, six blocks.
+            assert_eq!(fits(rule, 6, &[11, 12, 23, 24]), (true, None));
+            assert_eq!(fits(rule, 5, &[11, 12, 23, 24]), (false, Some(6)));
+            // The same prompt, and one that goes on from it.
+            assert_eq!(fits(rule, 4, &[11, 12, 13, 14]), (true, None));
+            assert_eq!(fits(rule, 6, &[11, 12, 13, 14, 15, 16]), (true, None));
+            assert_eq!(fits(rule, 5, &[11, 12, 13, 14, 15, 16]), (false, Some(6)));
+            // The same three token-block hashes at the same places after another first
+            // block: the tokens are the same and the blocks are not, since a block holds
+            // what its tokens are after everything before them. Eight blocks.
+            assert_eq!(fits(rule, 8, &[99, 12, 13, 14]), (true, None));
+            assert_eq!(fits(rule, 7, &[99, 12, 13, 14]), (false, Some(8)));
+            // The first block in common and another second one: seven.
+            assert_eq!(fits(rule, 7, &[11, 99, 13, 14]), (true, None));
+            assert_eq!(fits(rule, 6, &[11, 99, 13, 14]), (false, Some(7)));
+            // The same hashes in another order, and one hash four times: eight each.
+            assert_eq!(fits(rule, 7, &[12, 11, 13, 14]), (false, Some(8)));
+            assert_eq!(fits(rule, 7, &[21, 21, 21, 21]), (false, Some(8)));
+        }
+        // The running numbers themselves: one for each block, the same for two prompts as
+        // far as they agree, and none the same after that.
+        let (one, other) = (prefixes(&[11, 12, 13, 14]), prefixes(&[11, 12, 99, 14]));
+        assert_eq!((one.len(), other.len()), (4, 4));
+        assert_eq!(one[..2], other[..2]);
+        assert!(one[2] != other[2] && one[3] != other[3]);
+        assert!(prefixes(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_leases_blocks_are_counted_anew_when_its_prompt_changes() {
+        for rule in RULES {
+            let (roomy, tight) = (rooming(rule, 100, |_| {}), rooming(rule, 7, |_| {}));
+            let mut state = State::new(roomy.workers.len());
+            let now = Instant::now();
+            announces(&mut state, &roomy, ("s1", "a"), &[11, 12, 13, 14], now);
+            // A request of session 2 is counted beside session 1's lease, whose blocks are
+            // kept with the lease from here on. It does not fit a tier of seven blocks.
+            let second = announces(&mut state, &tight, ("s2", "b"), &[21, 22, 23, 24], now);
+            let counted = second.withheld.map(|withheld| withheld.book_blocks);
+            assert_eq!((second.asked, counted), (None, Some(8)));
+            // Session 1 asks again with a prompt that was rewritten from its first block
+            // and is as long as the one before.
+            let renewed = announces(&mut state, &roomy, ("s1", "c"), &[31, 32, 33, 34], now);
+            assert_eq!(renewed.asked, Some(true));
+            // A request of session 3 with session 1's first prompt is counted beside the
+            // new one: eight blocks, and not the four of two prompts that are the same.
+            let third = announces(&mut state, &tight, ("s3", "d"), &[11, 12, 13, 14], now);
+            let counted = third.withheld.map(|withheld| withheld.book_blocks);
+            assert_eq!((third.asked, counted), (None, Some(8)));
+            // One with the new prompt shares all of it.
+            let fourth = announces(&mut state, &tight, ("s4", "e"), &[31, 32, 33, 34], now);
+            assert_eq!((fourth.asked, fourth.withheld), (Some(false), None));
+        }
+    }
+
+    #[test]
+    fn a_request_whose_prompt_does_not_fit_the_host_tier_carries_no_cpu_retain() {
+        for rule in RULES {
+            // A host tier of eight blocks, and the first turns of three sessions with four
+            // blocks each. Two fit.
+            let shared = unseen(rooming(rule, 8, |_| {}));
+            let first = hop(&shared, "a1", ("s1", CONTINUES), prompt(1, 4));
+            assert_eq!(first, (vec![retain("s1")], Vec::new()));
+            let second = hop(&shared, "a2", ("s2", CONTINUES), prompt(2, 4));
+            assert_eq!(second, (vec![retain("s2")], Vec::new()));
+            // The third does not: its prefill booking carries nothing, no lease is
+            // remembered for it, and its hop is marked.
+            let said = Some(("s3", CONTINUES));
+            let on_prefill = shared.booked(Some("tcp://p:1"), 1, "a3", prompt(3, 4), said);
+            assert!(on_prefill.is_empty());
+            let two = vec![
+                ("s1".to_string(), P, 4, false, None),
+                ("s2".to_string(), P, 4, false, None),
+            ];
+            assert_eq!(leases(&shared), two);
+            {
+                let state = shared.state.lock();
+                assert!(state.hops["a3"].withheld);
+                let counted = &state.leased;
+                assert_eq!((counted.asked, counted.withheld), (2, 1));
+            }
+            // Its decode booking ends the hop of a request that asked for nothing: no
+            // lease is remembered there either.
+            let on_decode = shared.booked(Some("tcp://d0:1"), 2, "a3", prompt(3, 4), said);
+            assert!(on_decode.is_empty());
+            assert_eq!(leases(&shared), two);
+            // No release follows: not on the next request on the prefill worker, and not
+            // when the session ends.
+            assert!(carrier(&shared, "o1").is_empty());
+            assert!(local(&shared, "b3", ("s3", FINAL), prompt(3, 6)).is_empty());
+            assert!(carrier(&shared, "o2").is_empty());
+            assert_eq!(leases(&shared), two);
+            // The `leases` line is the one it was, and goes on with the rule's name and
+            // what the rule did.
+            let state = shared.state.lock();
+            let line = state.lease_line(&shared.config).unwrap();
+            let head =
+                "live 2 asking 0 due 0 | asked 2 renewed 0 released 0 kept 0 lapsed 0 forgotten 0";
+            assert!(
+                line.starts_with(&format!("{head} | room {rule} ")),
+                "{line}"
+            );
+            assert!(line.contains(" withheld 1 "), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_withheld_booking_says_how_many_blocks_were_counted_against_how_many_the_tier_holds() {
+        for rule in RULES {
+            let config = rooming(rule, 8, |_| {});
+            let mut state = State::new(config.workers.len());
+            let now = Instant::now();
+            for (session, id, turn) in [("s1", "a1", prompt(1, 4)), ("s2", "a2", prompt(2, 4))] {
+                let carried = announces(&mut state, &config, (session, id), &turn, now);
+                assert_eq!((carried.asked, carried.withheld), (Some(false), None));
+            }
+            let carried = announces(&mut state, &config, ("s3", "a3"), &prompt(3, 4), now);
+            assert_eq!((carried.asked, carried.released.len()), (None, 0));
+            let withheld = carried.withheld.unwrap();
+            assert_eq!((withheld.book_blocks, withheld.room_blocks), (12, 8));
+            // A prompt of five blocks is counted with its five.
+            let carried = announces(&mut state, &config, ("s4", "a4"), &prompt(4, 5), now);
+            let withheld = carried.withheld.unwrap();
+            assert_eq!((withheld.book_blocks, withheld.room_blocks), (13, 8));
+            assert_eq!(state.leased.withheld, 2);
+            // Nothing is asked of the rule for a request that announces nothing, that
+            // ends its session, that has no full block or whose hint has no room.
+            let on_prefill = (Booked::Prefill, Some(P));
+            for (said, turn, room) in [
+                (words("s5", None, None), prompt(5, 4), 32),
+                (words("s5", FINAL, None), prompt(5, 4), 32),
+                (words("s5", CONTINUES, None), Vec::new(), 32),
+                (words("s5", CONTINUES, None), prompt(5, 4), 0),
+                (None, prompt(5, 4), 32),
+            ] {
+                let carried = state.lease_booked(&config, on_prefill, said, "n", &turn, room, now);
+                assert_eq!(carried, Carried::default());
+            }
+            assert_eq!((state.leases.len(), state.leased.withheld), (2, 2));
+        }
+    }
+
+    #[test]
+    fn with_the_room_rule_off_bookings_that_overflow_a_host_tier_carry_what_they_carried() {
+        // The first turns of four sessions with four blocks each, a second turn of the
+        // first, the second session's announced turn on its decode worker, one more
+        // session, the end of the third, a request without a session, and a turn of the
+        // fourth. For every booking the hint as the router sends it, then the `leases`
+        // line and the leases that are remembered.
+        let run = |config: Config| {
+            let shared = unseen(config);
+            let mut sent = Vec::new();
+            let mut book = |on: &str, id: &str, turn: Vec<u64>, said: Option<(&str, _)>| {
+                let router_id = if on == "tcp://p:1" { 1 } else { 2 };
+                let actions = shared.booked(Some(on), router_id, id, turn, said);
+                let mut hint = dynamo_kv_hints::KvHint::for_request(id);
+                hint.append_numbered(actions).unwrap();
+                sent.push(serde_json::to_string(&hint).unwrap());
+            };
+            let (p, d) = ("tcp://p:1", "tcp://d0:1");
+            for session in 1..=4 {
+                let (name, id) = (format!("s{session}"), format!("a{session}"));
+                book(p, &id, prompt(session, 4), Some((name.as_str(), CONTINUES)));
+                book(d, &id, prompt(session, 4), Some((name.as_str(), CONTINUES)));
+            }
+            book(p, "b1", prompt(1, 6), Some(("s1", CONTINUES)));
+            book(d, "b1", prompt(1, 6), Some(("s1", CONTINUES)));
+            book(d, "b2", prompt(2, 6), Some(("s2", None)));
+            book(p, "a5", prompt(5, 4), Some(("s5", CONTINUES)));
+            book(d, "a5", prompt(5, 4), Some(("s5", CONTINUES)));
+            book(d, "b3", prompt(3, 6), Some(("s3", FINAL)));
+            book(p, "o1", vec![9001, 9002], None);
+            book(p, "b4", prompt(4, 8), Some(("s4", CONTINUES)));
+            book(d, "b4", prompt(4, 8), Some(("s4", CONTINUES)));
+            let line = shared.state.lock().lease_line(&shared.config).unwrap();
+            (sent, line, leases(&shared))
+        };
+        // What the plugin sent for these bookings before it had the parameter, byte for
+        // byte.
+        let hint = |id: &str, actions: &[String]| {
+            let actions = actions.join(",");
+            format!(r#"{{"protocol_version":"0.1","message_id":"{id}","actions":[{actions}]}}"#)
+        };
+        let action = |number: usize, kind: &str, payload: String| {
+            let head = format!(r#"{{"action_id":"a{number}","action_type":"{kind}","#);
+            format!(r#"{head}"action_version":"1.0","payload":{{{payload}}}}}"#)
+        };
+        let retains = |number: usize, session: &str| {
+            let payload = format!(r#""lease_id":"kvcr-peer-fetch:{session}","ttl_s":300.0"#);
+            action(number, "cpu.retain", payload)
+        };
+        let releases = |number: usize, session: &str| {
+            let payload = format!(r#""lease_id":"kvcr-peer-fetch:{session}""#);
+            action(number, "cpu.release", payload)
+        };
+        let before = vec![
+            hint("a1", &[retains(1, "s1")]),
+            hint("a1", &[]),
+            hint("a2", &[retains(1, "s2")]),
+            hint("a2", &[]),
+            hint("a3", &[retains(1, "s3")]),
+            hint("a3", &[]),
+            hint("a4", &[retains(1, "s4")]),
+            hint("a4", &[]),
+            hint("b1", &[retains(1, "s1")]),
+            hint("b1", &[]),
+            hint("b2", &[]),
+            hint("a5", &[releases(1, "s2"), retains(2, "s5")]),
+            hint("a5", &[]),
+            hint("b3", &[]),
+            hint("o1", &[releases(1, "s3")]),
+            hint("b4", &[retains(1, "s4")]),
+            hint("b4", &[]),
+        ];
+        // One of them whole, as it was taken down.
+        let whole = [
+            r#"{"protocol_version":"0.1","message_id":"a5","actions":["#,
+            r#"{"action_id":"a1","action_type":"cpu.release","action_version":"1.0","#,
+            r#""payload":{"lease_id":"kvcr-peer-fetch:s2"}},"#,
+            r#"{"action_id":"a2","action_type":"cpu.retain","action_version":"1.0","#,
+            r#""payload":{"lease_id":"kvcr-peer-fetch:s5","ttl_s":300.0}}]}"#,
+        ];
+        assert_eq!(before[11], whole.concat());
+        let line =
+            "live 3 asking 0 due 0 | asked 7 renewed 2 released 2 kept 0 lapsed 0 forgotten 0";
+        let remembered = vec![
+            ("s1".to_string(), P, 6, false, None),
+            ("s4".to_string(), P, 8, false, None),
+            ("s5".to_string(), P, 4, false, None),
+        ];
+        // Without the parameter: those hints, that line and those leases.
+        let off = run(leasing(1, |_| {}));
+        assert_eq!(off, (before.clone(), line.to_string(), remembered.clone()));
+        for rule in RULES {
+            // With a rule and a host tier whose size is not known, or one that holds all of
+            // it: the same hints and leases, and the line goes on.
+            for host_blocks in [0, 28] {
+                let (sent, said, leases) = run(rooming(rule, host_blocks, |_| {}));
+                assert_eq!((&sent, &leases), (&before, &remembered));
+                assert!(
+                    said.starts_with(&format!("{line} | room {rule} ")),
+                    "{said}"
+                );
+            }
+            // With a rule and a host tier of eight blocks, the third session's first turn
+            // is the first booking that carries something else: nothing.
+            let (sent, _, _) = run(rooming(rule, 8, |_| {}));
+            assert_eq!(sent[..4], before[..4]);
+            assert_eq!(sent[4], hint("a3", &[]));
+            assert_ne!(sent, before);
+        }
+    }
+
+    #[test]
+    fn with_the_room_rule_one_action_is_kept_for_the_cpu_retain_and_releases_take_the_rest() {
+        for rule in RULES {
+            let config = rooming(rule, 100, |_| {});
+            let now = Instant::now();
+            let mut state = State::new(config.workers.len());
+            let on_prefill = (Booked::Prefill, Some(P));
+            // Three sessions ask and then end.
+            for word in [CONTINUES, FINAL] {
+                for session in 1..=3 {
+                    let (id, turn) = (format!("s{session}"), prompt(session, 4));
+                    let at = match word == FINAL {
+                        true => (Booked::Decode, None),
+                        false => on_prefill,
+                    };
+                    state.lease_booked(&config, at, words(&id, word, None), &id, &turn, 32, now);
+                }
+            }
+            let asks = words("s9", CONTINUES, None);
+            // A hint with no room: the request asks for nothing and nothing is released.
+            let full = state.lease_booked(&config, on_prefill, asks, "r", &prompt(9, 4), 0, now);
+            assert_eq!(full, Carried::default());
+            // Room for one action: the request's own retain.
+            let one = state.lease_booked(&config, on_prefill, asks, "r", &prompt(9, 4), 1, now);
+            assert_eq!((one.asked, one.released.len()), (Some(false), 0));
+            // Room for two: one release rides with it, the one that is due longest.
+            let two = state.lease_booked(&config, on_prefill, asks, "r", &prompt(9, 4), 2, now);
+            assert_eq!(two.asked, Some(true));
+            assert_eq!(two.released, vec![("s1".to_string(), Due::Ended, 0)]);
+            // A request that asks for nothing leaves every action to the releases.
+            let silent = state.lease_booked(&config, on_prefill, None, "o", &[9], 2, now);
+            assert_eq!(silent.asked, None);
+            let gone: Vec<&str> = silent.released.iter().map(|gone| gone.0.as_str()).collect();
+            assert_eq!(gone, ["s2", "s3"]);
+            assert_eq!((state.leases.len(), state.leased.released), (1, 3));
+        }
+    }
+
+    #[test]
+    fn a_booking_that_the_room_rule_leaves_without_cpu_retain_still_closes_a_gap() {
+        for rule in RULES {
+            let config = rooming(rule, 4, |config| config.host_lease_ttl_auto = true);
+            let mut state = State::new(config.workers.len());
+            let start = Instant::now();
+            let at = |seconds: u64| start + secs(seconds);
+            // Session 1's prompt fills the tier.
+            let first = announces(&mut state, &config, ("s1", "a"), &prompt(1, 4), at(0));
+            assert_eq!(first.asked, Some(false));
+            // Session 2's turns, `secs(400)` apart, do not fit beside it and carry no
+            // `cpu.retain`. Each is a lease request of the session all the same: the time
+            // between two of them is the gap that a lease of the session has to last.
+            for turn in 0..3 {
+                let then = at(10 + 400 * turn);
+                let carried = announces(&mut state, &config, ("s2", "b"), &prompt(2, 4), then);
+                assert_eq!((carried.asked, carried.withheld.is_some()), (None, true));
+            }
+            assert_eq!(seen(&state, P), vec![400, 400]);
+            assert_eq!(state.workers[P].gaps.asked.len(), 2);
+        }
     }
 }
