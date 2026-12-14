@@ -253,8 +253,8 @@
 //! It is off unless asked for, and without it the plugin decides as it did before: the prefix
 //! is kept until `waiting_ttl_ms` is over.
 //!
-//! Two parameters more ask a prefill worker's own host tier, and no KVCR pool, to hold what a
-//! harness announced. Both are off unless asked for, and with `host_lease` off the plugin
+//! Three parameters more ask a prefill worker's own host tier, and no KVCR pool, to hold what
+//! a harness announced. Each is off unless asked for, and with `host_lease` off the plugin
 //! decides as it did before them and sends nothing new.
 //!
 //! - `host_lease`: a request that carries `x-dynamo-session-final: false` and is booked on a
@@ -286,12 +286,33 @@
 //!   asked for it has ended. Unset, it is five minutes; the tier takes at most an hour. It
 //!   covers a session that is never heard of again and a release whose carrier never
 //!   reached the engine. It has to be longer than the real gap between a session's turns.
+//! - `host_lease_ttl_auto`: the time of a lease follows the gaps that the plugin sees. A
+//!   lease that ends before its turn protects nothing, one that outlives its use holds
+//!   room that other sessions need, and the gap between a session's turns grows with the
+//!   outputs and with the sessions that share the workers, so no one time fits every load.
+//!   A gap is the time between two consecutive prefill bookings of one session on the same
+//!   worker that each carry `cpu.retain`, on the plugin's own clock and whatever became of
+//!   the lease in between. One of more than an hour is not counted: no lease covers it,
+//!   and the session counts as new. A `cpu.retain` then asks for the 90th percentile of
+//!   the last 64 gaps seen on its worker, multiplied by 1.25. The percentile is by
+//!   nearest rank: of n gaps in ascending order, the one at place 0.9 n, rounded up. It
+//!   never asks for less than `host_lease_ttl_ms`, or its five minutes, and that is what
+//!   it asks for while the worker has shown fewer than 8 gaps; it never asks for more
+//!   than the tier's hour. So the switch only lengthens the configured time. The time is
+//!   worked out at every such booking, with the booking's own gap among the 64, and a
+//!   renewal carries the newest: the tier extends a lease that is live and never shortens
+//!   it. Each prefill worker has its own gaps, since a lease lives in one worker's tier
+//!   and only a request booked there renews it.
 //!
 //! The plugin keeps the leases it has asked for, by session and prefill worker, with the
 //! prompt of the request that asked. They are read from the bookings alone, not from the
 //! workers' events: a lease is asked for before any block of the turn is reported. A lease
 //! is forgotten when its release is sent or its time is over. The time is counted from the
-//! decode booking of the request that asked, which stands in for the request's end.
+//! decode booking of the request that asked, which stands in for the request's end, and it
+//! is the time that the lease's last `cpu.retain` carried. With `host_lease_ttl_auto` the
+//! plugin also keeps, for each prefill worker, the last 64 gaps and when each session last
+//! asked there: until a request says that the session is over, and for as many sessions
+//! as it remembers leases.
 //!
 //! It needs a prefill worker that writes what it computes into its own host tier
 //! (`PREFILL_SELF_OFFLOAD=1`) and a vLLM whose host tier takes `cpu.retain` and
@@ -309,6 +330,8 @@
 //! `landing_timeout_ms` it goes on with what became of the moved blocks after that. With
 //! `host_lease` a `lease` line says each lease that is asked for, a `lease-release` line each
 //! release that is sent, and a `leases` line every 30 s what became of them all.
+//! With `host_lease_ttl_auto` that line ends with each prefill worker's lease time and the
+//! number of gaps it rests on.
 //!
 //! Scope of this proof of concept: one model per frontend, DP rank 0, plain-text prompts.
 
@@ -399,6 +422,12 @@ const MAX_LEASE_ID: usize = 256;
 const MAX_LEASES: usize = 4096;
 /// With `host_lease`: the releases one booking carries.
 const MAX_RELEASES_PER_BOOKING: usize = 8;
+/// With `host_lease_ttl_auto`: the gaps between a session's lease requests that a prefill
+/// worker's lease time is taken from: the last so many seen on that worker.
+const LEASE_GAPS: usize = 64;
+/// With `host_lease_ttl_auto`: the gaps a prefill worker has to have shown before its lease
+/// time follows them. Until then its leases get the configured time.
+const MIN_LEASE_GAPS: usize = 8;
 /// The actions the router takes in one hint. It refuses all the actions of a booking that
 /// offers more, so a lease action is added only where it fits.
 const MAX_HINT_ACTIONS: usize = 32;
@@ -634,6 +663,15 @@ struct Config {
     /// be longer than the gap between a session's turns and not much longer.
     #[serde(default)]
     host_lease_ttl_ms: Option<u64>,
+    /// With `host_lease`: take a lease's time from the gaps between a session's lease
+    /// requests that the plugin sees on the lease's prefill worker: the 90th percentile of
+    /// the last 64 of them multiplied by 1.25, never less than `host_lease_ttl_ms` or its
+    /// five minutes, and never more than the tier's hour. While a worker has shown fewer
+    /// than 8 gaps its leases get that configured time. For a load whose gap between a
+    /// session's turns is not known beforehand or does not stay the same: it grows with
+    /// the outputs and with the sessions that share the workers.
+    #[serde(default)]
+    host_lease_ttl_auto: bool,
 }
 
 fn default_drop_grace_ms() -> u64 {
@@ -950,6 +988,11 @@ impl Config {
                 ));
             }
         }
+        // The gaps are read only where a lease is asked for, so without that switch this
+        // one would be ignored in silence.
+        if self.host_lease_ttl_auto && !self.host_lease {
+            return Err("host_lease_ttl_auto needs host_lease".into());
+        }
         // The router drops all the actions of a booking that offers more than a hint takes.
         // A prefill booking's fetch and its `cpu.retain` are two of them, beside the moves
         // and prefetches it carries without `direct`. Releases ride only where there is
@@ -990,7 +1033,8 @@ impl Config {
     }
 
     /// With `host_lease`: how long a host tier keeps a lease after the request that last
-    /// asked for it has ended: `host_lease_ttl_ms`, or five minutes.
+    /// asked for it has ended: `host_lease_ttl_ms`, or five minutes. With
+    /// `host_lease_ttl_auto` it is the least time, and the time while few gaps are known.
     fn lease_ttl(&self) -> Duration {
         self.host_lease_ttl_ms
             .map_or(LEASE_TTL, Duration::from_millis)
@@ -1113,6 +1157,68 @@ struct Worker {
     /// evicted by itself, and what an action dropped after it had been forgotten. It is on
     /// the inventory line only with `landing_timeout_ms`, for the prefill workers.
     unasked: u64,
+    /// With `host_lease_ttl_auto`, on a prefill worker: what its bookings show of the time
+    /// between a session's lease requests, from which the time of its leases is taken.
+    gaps: Gaps,
+}
+
+/// With `host_lease_ttl_auto`: what the bookings on one prefill worker show of the time
+/// between two lease requests of a session there. A lease lives in one worker's host tier
+/// and is renewed only by a request booked on that worker, so each worker has its own.
+#[derive(Default)]
+struct Gaps {
+    /// When each session was last booked here with a `cpu.retain`, until a request says
+    /// that the session is over. At most `MAX_LEASES` sessions: beyond it the one that
+    /// asked longest ago is forgotten, and counts as new when it asks again.
+    asked: HashMap<String, Instant>,
+    /// The last `LEASE_GAPS` times between two such bookings of one session, oldest first,
+    /// whatever became of the lease in between.
+    seen: VecDeque<Duration>,
+}
+
+impl Gaps {
+    /// A request of `session` is booked here at `now` and carries `cpu.retain`. The time
+    /// since the session's last such booking is one gap more, unless it is longer than
+    /// the host tier keeps any lease: no lease covers such a gap, and the session counts
+    /// as new.
+    fn asks(&mut self, session: &str, now: Instant) {
+        let Some(last) = self.asked.get_mut(session) else {
+            while self.asked.len() >= MAX_LEASES {
+                let oldest = self.asked.iter().min_by_key(|&(_, &at)| at);
+                let Some(oldest) = oldest.map(|(other, _)| other.clone()) else {
+                    break;
+                };
+                self.asked.remove(&oldest);
+            }
+            self.asked.insert(session.to_owned(), now);
+            return;
+        };
+        let gap = now.saturating_duration_since(*last);
+        *last = now;
+        if gap > Duration::from_millis(MAX_LEASE_TTL_MS) {
+            return;
+        }
+        if self.seen.len() >= LEASE_GAPS {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(gap);
+    }
+
+    /// How long a lease that is asked for here now is to last: the 90th percentile of the
+    /// gaps multiplied by 1.25. The percentile is by nearest rank: of `n` gaps in
+    /// ascending order the one at place `0.9 n`, rounded up. Never less than `least`, the
+    /// configured time, which it is while fewer than `MIN_LEASE_GAPS` gaps are known, and
+    /// never more than the host tier takes.
+    fn ttl(&self, least: Duration) -> Duration {
+        if self.seen.len() < MIN_LEASE_GAPS {
+            return least;
+        }
+        let mut gaps: Vec<Duration> = self.seen.iter().copied().collect();
+        gaps.sort_unstable();
+        let gap = gaps[(9 * gaps.len()).div_ceil(10) - 1];
+        let most = Duration::from_millis(MAX_LEASE_TTL_MS);
+        (gap + gap / 4).min(most).max(least)
+    }
 }
 
 /// When a booked request's prompt last covered a block, and where the block sits in it.
@@ -1436,6 +1542,10 @@ struct Lease {
     /// after the last booking that asked for it, and after the decode booking of that
     /// request, which is when the tier grants it.
     until: Instant,
+    /// The time that the last `cpu.retain` for it carried, which `until` is counted with:
+    /// with `host_lease_ttl_auto` it is not the same for every lease, nor for every
+    /// request of one.
+    ttl: Duration,
     /// The request that asked for it last, while it is in its prefill hop. The host tier
     /// grants at that request's end, and a release that came before would cancel it.
     asking: Option<String>,
@@ -1482,11 +1592,12 @@ struct Leased {
 
 /// With `host_lease`: what a booking carries for the leases: whether its own request asks
 /// its worker's host tier for its session's lease, and if so whether the plugin remembered
-/// that lease already; and the sessions whose leases it releases there, each with the
-/// reason and with how many milliseconds the release was due.
+/// that lease already and for how long it asks; and the sessions whose leases it releases
+/// there, each with the reason and with how many milliseconds the release was due.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Carried {
     asked: Option<bool>,
+    ttl: Duration,
     released: Vec<(String, Due, u64)>,
 }
 
@@ -2297,7 +2408,9 @@ impl State {
     /// the session's lease: the tier grants it when the request ends, over what the request
     /// saw in it, and a lease the session has there already is renewed. The decode booking
     /// of that request is the nearest the plugin comes to its end on the prefill worker,
-    /// so the lease's time is counted from there.
+    /// so the lease's time is counted from there. The time is the one the request's
+    /// `cpu.retain` carries, which with `host_lease_ttl_auto` follows the gaps between a
+    /// session's lease requests on that worker, this booking's own among them.
     ///
     /// A decode booking, after a prefill hop or with none, of a request that says `true`
     /// makes the release of every lease of the session due. One of a request that says
@@ -2333,7 +2446,6 @@ impl State {
     ) -> Carried {
         let mut carried = Carried::default();
         let prompt = &prompt[..prompt.len().min(config.max_prefix_blocks)];
-        let until = now + config.lease_ttl();
         if let Some(Words { session, last, .. }) = words {
             let mut kept = 0;
             match (booked, last) {
@@ -2351,11 +2463,18 @@ impl State {
                         && !prompt.is_empty()
                         && room > 0
                     {
-                        let (index, renewed) = self.lease_of(session, worker, prompt, until);
+                        // The gap since the session last asked here is counted before the
+                        // time is worked out, so that a renewal carries the newest figure.
+                        if config.host_lease_ttl_auto {
+                            self.workers[worker].gaps.asks(session, now);
+                        }
+                        let ttl = self.lease_time(config, worker);
+                        let (index, renewed) = self.lease_of(session, worker, prompt, ttl, now);
                         self.leases[index].asking = Some(request_id.to_owned());
                         self.leased.asked += 1;
                         self.leased.renewed += u64::from(renewed);
                         carried.asked = Some(renewed);
+                        carried.ttl = ttl;
                         room -= 1;
                     }
                 }
@@ -2363,6 +2482,13 @@ impl State {
                     let of_session = |lease: &&mut Lease| lease.session == session;
                     for lease in self.leases.iter_mut().filter(of_session) {
                         lease.due.get_or_insert((now, Due::Ended));
+                    }
+                    // The session is over, and one of its name that asks later is new: the
+                    // time in between is no gap between two turns.
+                    if config.host_lease_ttl_auto {
+                        for worker in &mut self.workers {
+                            worker.gaps.asked.remove(session);
+                        }
                     }
                 }
                 (_, Some(false)) => {
@@ -2377,7 +2503,13 @@ impl State {
                         // The request has ended on its prefill worker, whose host tier has
                         // granted what the request asked for: the time starts now. A lease
                         // that the plugin forgot while the hop lasted is remembered again.
-                        let (index, _) = self.lease_of(session, worker, prompt, until);
+                        // The time is the one the lease's last `cpu.retain` carried, and
+                        // for a forgotten lease the one that a request booked now would.
+                        let held =
+                            |lease: &&Lease| lease.session == session && lease.worker == worker;
+                        let ttl = self.leases.iter().find(held).map(|lease| lease.ttl);
+                        let ttl = ttl.unwrap_or_else(|| self.lease_time(config, worker));
+                        let (index, _) = self.lease_of(session, worker, prompt, ttl, now);
                         let lease = &mut self.leases[index];
                         if lease.asking.as_deref() == Some(request_id) {
                             lease.asking = None;
@@ -2424,16 +2556,28 @@ impl State {
         carried
     }
 
+    /// With `host_lease`: how long a lease that a request booked on prefill worker `worker`
+    /// asks for now is to last: `host_lease_ttl_ms` or five minutes, and with
+    /// `host_lease_ttl_auto` what the gaps seen on that worker make of it.
+    fn lease_time(&self, config: &Config, worker: usize) -> Duration {
+        match config.host_lease_ttl_auto {
+            true => self.workers[worker].gaps.ttl(config.lease_ttl()),
+            false => config.lease_ttl(),
+        }
+    }
+
     /// With `host_lease`: the lease of `session` on prefill worker `worker`, for which a
     /// request with `prompt` has asked: its place among the leases, and whether it was
-    /// remembered already. It lasts until `until` at least.
+    /// remembered already. It lasts for `ttl` from `now` at least.
     fn lease_of(
         &mut self,
         session: &str,
         worker: usize,
         prompt: &[u64],
-        until: Instant,
+        ttl: Duration,
+        now: Instant,
     ) -> (usize, bool) {
+        let until = now + ttl;
         let found = self
             .leases
             .iter()
@@ -2445,7 +2589,9 @@ impl State {
             if !(lease.prompt.len() > prompt.len() && lease.prompt.starts_with(prompt)) {
                 lease.prompt = prompt.to_vec();
             }
+            // The host tier extends a lease that is live and never shortens it.
             lease.until = lease.until.max(until);
+            lease.ttl = ttl;
             return (index, true);
         }
         while self.leases.len() >= MAX_LEASES {
@@ -2458,6 +2604,7 @@ impl State {
             worker,
             prompt: prompt.to_vec(),
             until,
+            ttl,
             asking: None,
             due: None,
         });
@@ -2472,13 +2619,18 @@ impl State {
     /// `cpu.release` a booking carried, `kept` the releases that were taken back because
     /// the session sent again, `lapsed` the leases whose time was over, and `forgotten`
     /// those that went because too many were remembered.
+    ///
+    /// With `host_lease_ttl_auto` the line goes on with each prefill worker: `ttl_s`, the
+    /// seconds that a lease asked for there now would get, and `gaps`, how many gaps
+    /// between a session's lease requests that figure rests on, `LEASE_GAPS` at most.
+    /// With fewer than `MIN_LEASE_GAPS` the figure is the configured time.
     fn lease_line(&self, config: &Config) -> Option<String> {
         if !config.host_lease {
             return None;
         }
         let count = |of: fn(&Lease) -> bool| self.leases.iter().filter(|lease| of(lease)).count();
         let l = &self.leased;
-        Some(format!(
+        let line = format!(
             "live {} asking {} due {} | asked {} renewed {} released {} kept {} lapsed {} \
              forgotten {}",
             self.leases.len(),
@@ -2490,7 +2642,27 @@ impl State {
             l.kept,
             l.lapsed,
             l.forgotten,
-        ))
+        );
+        // Only with `host_lease_ttl_auto`, so that the line of an arm without it is unchanged.
+        if !config.host_lease_ttl_auto {
+            return Some(line);
+        }
+        let prefill = |(_, named): &(&Worker, &WorkerConfig)| named.role == Role::Prefill;
+        let times: Vec<String> = self
+            .workers
+            .iter()
+            .zip(&config.workers)
+            .filter(prefill)
+            .map(|(worker, named)| {
+                format!(
+                    "{} ttl_s {} gaps {}",
+                    named.name,
+                    worker.gaps.ttl(config.lease_ttl()).as_secs_f64(),
+                    worker.gaps.seen.len()
+                )
+            })
+            .collect();
+        Some(format!("{line} | {}", times.join(", ")))
     }
 
     /// `drops_in` with the block sets built for this call.
@@ -4886,7 +5058,7 @@ impl Shared {
             actions.push(lease_action(released, None));
         }
         if let Some(renewed) = leases.asked {
-            let ttl = config.lease_ttl();
+            let ttl = leases.ttl;
             tracing::info!(
                 session,
                 request_id,
@@ -14603,5 +14775,692 @@ mod tests {
         assert!(state.leases.iter().all(|lease| lease.session != "s0"));
         assert_eq!(state.leases[0].session, "s1");
         assert_eq!(state.leased.asked, MAX_LEASES as u64 + 1);
+    }
+
+    // The lease's time from the gaps between a session's lease requests
+    // (`host_lease_ttl_auto`).
+
+    /// `leasing` with one decode worker and the lease's time taken from the gaps that the
+    /// plugin sees.
+    fn gauging(switch: impl Fn(&mut Config)) -> Config {
+        leasing(1, |config| {
+            config.host_lease_ttl_auto = true;
+            switch(config);
+        })
+    }
+
+    /// A request of `session` that says `false` is booked on prefill worker `worker` at
+    /// `at`: how long its `cpu.retain` asks the lease for.
+    fn asks(
+        state: &mut State,
+        config: &Config,
+        session: &str,
+        worker: usize,
+        at: Instant,
+    ) -> Duration {
+        let said = words(session, CONTINUES, None);
+        let on = (Booked::Prefill, Some(worker));
+        let carried = state.lease_booked(config, on, said, session, &[1], 32, at);
+        assert!(carried.asked.is_some());
+        carried.ttl
+    }
+
+    /// The decode booking of that request at `at`, which stands in for the request's end.
+    fn ends(state: &mut State, config: &Config, session: &str, worker: usize, at: Instant) {
+        let said = words(session, CONTINUES, None);
+        let on = (Booked::Handoff, Some(worker));
+        let carried = state.lease_booked(config, on, said, session, &[1], 32, at);
+        assert_eq!(carried, Carried::default());
+    }
+
+    /// After its request at `from`, `session` asks on prefill worker `worker` again and
+    /// again, each time so many milliseconds after its last request as `gaps` says: how
+    /// long each of these requests asks for, and when the last one was booked.
+    fn spaced(
+        state: &mut State,
+        config: &Config,
+        (session, worker): (&str, usize),
+        from: Instant,
+        gaps: &[u64],
+    ) -> (Vec<Duration>, Instant) {
+        let mut at = from;
+        let asked = gaps.iter().map(|&gap| {
+            at += Duration::from_millis(gap);
+            asks(state, config, session, worker, at)
+        });
+        (asked.collect(), at)
+    }
+
+    /// The gaps that prefill worker `worker` has seen, in whole seconds, oldest first.
+    fn seen(state: &State, worker: usize) -> Vec<u64> {
+        let gaps = state.workers[worker].gaps.seen.iter();
+        gaps.map(Duration::as_secs).collect()
+    }
+
+    #[test]
+    fn the_lease_time_from_gaps_is_off_unless_asked_for_and_is_checked() {
+        let config: Config = serde_json::from_value(parameters(1, 0)).unwrap();
+        assert!(!config.host_lease_ttl_auto);
+        let poolless = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = parameters(1, 0);
+            edit(&mut value);
+            let config: Config =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            config.validate().map(|()| config)
+        };
+        // With the lease it needs nothing else, and the configured time stays what it was:
+        // the least time now, and the time to start with.
+        let config = poolless(&|v| {
+            v["host_lease"] = true.into();
+            v["host_lease_ttl_auto"] = true.into();
+        })
+        .unwrap();
+        assert!(config.host_lease && config.host_lease_ttl_auto);
+        assert_eq!(config.lease_ttl(), secs(300));
+        let config = poolless(&|v| {
+            v["host_lease"] = true.into();
+            v["host_lease_ttl_ms"] = 150_000.into();
+            v["host_lease_ttl_auto"] = true.into();
+        })
+        .unwrap();
+        assert!(config.host_lease_ttl_auto);
+        assert_eq!(config.lease_ttl(), secs(150));
+        // The gaps are read only where a lease is asked for.
+        for switch in [None, Some(false)] {
+            assert_eq!(
+                check(|v| {
+                    if let Some(switch) = switch {
+                        v["host_lease"] = switch.into();
+                    }
+                    v["host_lease_ttl_auto"] = true.into();
+                }),
+                Err("host_lease_ttl_auto needs host_lease".to_string())
+            );
+        }
+        // Said to be off, it is as if it were not said, with the lease and without it.
+        for lease in [false, true] {
+            let config = poolless(&|v| {
+                v["host_lease"] = lease.into();
+                v["host_lease_ttl_auto"] = false.into();
+            })
+            .unwrap();
+            assert!(!config.host_lease_ttl_auto);
+        }
+        // Only `true` and `false` are taken: no number, such as a time or a factor, no word
+        // and no nothing.
+        for wrong in [
+            serde_json::json!(1),
+            serde_json::json!(0),
+            serde_json::json!(1.25),
+            serde_json::json!(300_000),
+            serde_json::json!("true"),
+            serde_json::json!("auto"),
+            serde_json::json!(null),
+        ] {
+            let refused = check(|v| {
+                v["host_lease"] = true.into();
+                v["host_lease_ttl_auto"] = wrong.clone();
+            });
+            let refused = refused.unwrap_err();
+            assert!(refused.contains("expected a boolean"), "{refused}");
+        }
+        // A name that is nearly right is refused as well, like every unknown parameter.
+        let refused = check(|v| {
+            v["host_lease"] = true.into();
+            v["host_lease_auto_ttl"] = true.into();
+        });
+        assert!(refused.unwrap_err().contains("unknown field"));
+        // The parameters of the preset that holds on announcement with the switch added.
+        let arm = serde_json::json!({
+            "host_lease": true, "host_lease_ttl_ms": 300_000, "host_lease_ttl_auto": true,
+            "min_fetch_blocks": 1_000_000,
+        });
+        let config = poolless(&|v| {
+            v["local_prefill_tokens"] = 4332.into();
+            for (key, setting) in arm.as_object().unwrap() {
+                v[key.as_str()] = setting.clone();
+            }
+        })
+        .unwrap();
+        assert!(config.host_lease && config.host_lease_ttl_auto);
+        assert_eq!(config.lease_ttl(), secs(300));
+    }
+
+    #[test]
+    fn with_the_switch_off_every_lease_gets_the_configured_time_and_no_gap_is_kept() {
+        // Two sessions take the prefill hop in turn, twelve times each and a thousand
+        // seconds after their last turn, far beyond any configured time here. Each hop
+        // lasts fifty seconds. For every request: the time it asks for, and for how long
+        // after its end the plugin then keeps the lease.
+        let run = |config: &Config| {
+            let mut state = State::new(config.workers.len());
+            let start = Instant::now();
+            let mut times = Vec::new();
+            for turn in 0..12 {
+                for (session, offset) in [("s1", 0), ("s2", 500)] {
+                    let at = start + secs(turn * 1_000 + offset);
+                    times.push(asks(&mut state, config, session, P, at));
+                    let end = at + secs(50);
+                    ends(&mut state, config, session, P, end);
+                    let of_session = |lease: &&Lease| lease.session == session;
+                    let lease = state.leases.iter().find(of_session).unwrap();
+                    times.push(lease.until - end);
+                }
+            }
+            let line = state.lease_line(config).unwrap();
+            let gaps = &state.workers[P].gaps;
+            (times, line, gaps.asked.len(), gaps.seen.len())
+        };
+        let counted =
+            "live 2 asking 0 due 0 | asked 24 renewed 22 released 0 kept 0 lapsed 0 forgotten 0";
+        for configured in [None, Some(150_000), Some(1_500)] {
+            // Without the switch: the configured time on every request and in the plugin's
+            // books, no session and no gap remembered, and the `leases` line as it was.
+            let off = leasing(1, |config| config.host_lease_ttl_ms = configured);
+            assert!(!off.host_lease_ttl_auto);
+            let least = off.lease_ttl();
+            assert_eq!(run(&off), (vec![least; 48], counted.to_string(), 0, 0));
+            // The same turns with it: the tenth request closes the eighth gap, and from
+            // there on a lease gets that gap multiplied by 1.25, on the request and in the
+            // books.
+            let on = gauging(|config| config.host_lease_ttl_ms = configured);
+            let (times, line, sessions, gaps) = run(&on);
+            assert_eq!(times[..18], vec![least; 18]);
+            assert_eq!(times[18..], vec![secs(1_250); 30]);
+            assert_eq!((sessions, gaps), (2, 22));
+            assert_eq!(line, format!("{counted} | prefill ttl_s 1250 gaps 22"));
+        }
+    }
+
+    #[test]
+    fn until_a_worker_has_shown_eight_gaps_its_leases_get_the_configured_time() {
+        for (configured, least) in [(None, 300), (Some(150_000), 150)] {
+            let config = gauging(|config| config.host_lease_ttl_ms = configured);
+            let mut state = State::new(config.workers.len());
+            let start = Instant::now();
+            // A session's first request has no gap behind it.
+            assert_eq!(asks(&mut state, &config, "s1", P, start), secs(least));
+            assert!(seen(&state, P).is_empty());
+            // Its next seven come a thousand seconds after one another: seven gaps, each
+            // far longer than the configured time, which is still what every request asks
+            // for.
+            let (asked, at) = spaced(&mut state, &config, ("s1", P), start, &[1_000_000; 7]);
+            assert_eq!(asked, vec![secs(least); 7]);
+            assert_eq!(seen(&state, P), vec![1_000; 7]);
+            assert_eq!(
+                state.lease_line(&config).unwrap(),
+                format!(
+                    "live 1 asking 1 due 0 | asked 8 renewed 7 released 0 kept 0 lapsed 0 \
+                     forgotten 0 | prefill ttl_s {least} gaps 7"
+                )
+            );
+            // The request that closes the eighth gap asks for that gap multiplied by 1.25:
+            // its own gap is counted before its time is worked out.
+            let (asked, _) = spaced(&mut state, &config, ("s1", P), at, &[1_000_000]);
+            assert_eq!(asked, vec![secs(1_250)]);
+            assert_eq!(
+                state.lease_line(&config).unwrap(),
+                "live 1 asking 1 due 0 | asked 9 renewed 8 released 0 kept 0 lapsed 0 \
+                 forgotten 0 | prefill ttl_s 1250 gaps 8"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lease_time_is_a_quarter_more_than_the_90th_percentile_of_the_gaps_by_nearest_rank() {
+        // The configured time is a millisecond here, so that it hides no figure.
+        let config = gauging(|config| config.host_lease_ttl_ms = Some(1));
+        // What the request that closes the last of `gaps`, in seconds, asks for.
+        let figure = |gaps: &[u64]| {
+            let mut state = State::new(config.workers.len());
+            let start = Instant::now();
+            asks(&mut state, &config, "s1", P, start);
+            let gaps: Vec<u64> = gaps.iter().map(|gap| gap * 1_000).collect();
+            let (asked, _) = spaced(&mut state, &config, ("s1", P), start, &gaps);
+            assert_eq!(seen(&state, P).len(), gaps.len());
+            *asked.last().unwrap()
+        };
+        let quarter_more = |seconds: u64| Duration::from_millis(seconds * 1_250);
+        // Of 8 gaps the place is 7.2, rounded up: the eighth, which is the longest. Of 9
+        // it is 8.1, rounded up: the ninth, the longest again.
+        assert_eq!(figure(&[10, 20, 30, 40, 50, 60, 70, 80]), quarter_more(80));
+        assert_eq!(
+            figure(&[10, 20, 30, 40, 50, 60, 70, 80, 90]),
+            quarter_more(90)
+        );
+        // An even count. Of 10 gaps the place is 9 exactly: the ninth gap as it is, and no
+        // value between the ninth and the tenth.
+        let ten = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+        assert_eq!(figure(&ten), quarter_more(90));
+        // Of 11 the place is 9.9: the tenth. Of 20 it is the 18th, of 30 the 27th.
+        let first = |count: u64| -> Vec<u64> { (1..=count).map(|place| place * 10).collect() };
+        assert_eq!(figure(&first(11)), quarter_more(100));
+        assert_eq!(figure(&first(20)), quarter_more(180));
+        assert_eq!(figure(&first(30)), quarter_more(270));
+        // Of 64, which is all that are kept, the 58th.
+        assert_eq!(figure(&first(64)), quarter_more(580));
+        // The order in which the gaps came does not matter.
+        assert_eq!(
+            figure(&[100, 30, 80, 10, 60, 90, 20, 70, 50, 40]),
+            quarter_more(90)
+        );
+        let backwards: Vec<u64> = first(64).into_iter().rev().collect();
+        assert_eq!(figure(&backwards), quarter_more(580));
+        // Ties. Nine equal gaps and one long one: the ninth is one of the nine. Eight and
+        // two long ones: the ninth is a long one. All equal: that gap.
+        assert_eq!(
+            figure(&[40, 40, 40, 40, 90, 40, 40, 40, 40, 40]),
+            quarter_more(40)
+        );
+        assert_eq!(
+            figure(&[40, 40, 90, 40, 40, 40, 40, 90, 40, 40]),
+            quarter_more(90)
+        );
+        assert_eq!(figure(&[40; 10]), quarter_more(40));
+        assert_eq!(figure(&[40; 64]), quarter_more(40));
+        // A gap is counted as the plugin's clock has it, and multiplied by 1.25 it need be
+        // no whole second: the `leases` line says the seconds as the `lease` line does.
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        asks(&mut state, &config, "s1", P, start);
+        let (asked, _) = spaced(&mut state, &config, ("s1", P), start, &[1_001; 8]);
+        assert_eq!(asked[7], Duration::from_micros(1_251_250));
+        let line = state.lease_line(&config).unwrap();
+        assert!(line.ends_with(" | prefill ttl_s 1.25125 gaps 8"), "{line}");
+    }
+
+    #[test]
+    fn the_lease_time_follows_the_last_64_gaps_seen_on_its_own_prefill_worker() {
+        let config = gauging(|_| {});
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        // 64 gaps of a thousand seconds: from the eighth on, a lease gets `secs(1_250)`.
+        asks(&mut state, &config, "s1", P, start);
+        let (asked, at) = spaced(&mut state, &config, ("s1", P), start, &[1_000_000; 64]);
+        assert_eq!(asked[7..], vec![secs(1_250); 57]);
+        // Gaps of `secs(400)` then push them out, one each. The 58th of the 64 in ascending
+        // order is a long one until 58 short ones are among them.
+        let (asked, at) = spaced(&mut state, &config, ("s1", P), at, &[400_000; 64]);
+        assert_eq!(asked[..57], vec![secs(1_250); 57]);
+        assert_eq!(asked[57..], vec![secs(500); 7]);
+        // No more than 64 are kept, and every long one has gone.
+        assert_eq!(seen(&state, P), vec![400; LEASE_GAPS]);
+        let (asked, _) = spaced(&mut state, &config, ("s1", P), at, &[900_000; 7]);
+        assert_eq!(asked[..6], vec![secs(500); 6]);
+        assert_eq!(asked[6], secs(1_125));
+        assert_eq!(seen(&state, P).len(), LEASE_GAPS);
+        assert_eq!(state.workers[P].gaps.asked.len(), 1);
+        // The decode worker, where no lease is asked for, has seen nothing.
+        assert!(seen(&state, D).is_empty() && state.workers[D].gaps.asked.is_empty());
+
+        // Two prefill workers. The turns of session 1 run on the first and are ten minutes
+        // apart, those of session 2 run on the second and are a minute apart. A lease lives
+        // in one worker's host tier, so each worker's leases follow the gaps seen on that
+        // worker.
+        let mut config = two_prefill(0);
+        config.host_lease = true;
+        config.host_lease_ttl_auto = true;
+        config.validate().unwrap();
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        asks(&mut state, &config, "s1", 0, start);
+        asks(&mut state, &config, "s2", 1, start);
+        let (first, _) = spaced(&mut state, &config, ("s1", 0), start, &[600_000; 8]);
+        let (second, _) = spaced(&mut state, &config, ("s2", 1), start, &[60_000; 8]);
+        assert_eq!(first[7], secs(750));
+        assert_eq!(second, vec![secs(300); 8]);
+        assert_eq!(
+            (seen(&state, 0), seen(&state, 1)),
+            (vec![600; 8], vec![60; 8])
+        );
+        let line = state.lease_line(&config).unwrap();
+        let times = " | prefill ttl_s 750 gaps 8, prefill1 ttl_s 300 gaps 8";
+        assert!(line.ends_with(times), "{line}");
+        // A session whose turns run now on one and now on the other: a gap is the time
+        // between two of its requests on the same worker, here `secs(700)` on the first,
+        // and its one request on the second has no gap behind it.
+        let then = start + secs(10_000);
+        asks(&mut state, &config, "s3", 0, then);
+        asks(&mut state, &config, "s3", 1, then + secs(100));
+        asks(&mut state, &config, "s3", 0, then + secs(700));
+        assert_eq!(seen(&state, 0).last(), Some(&700));
+        assert_eq!((seen(&state, 0).len(), seen(&state, 1).len()), (9, 8));
+    }
+
+    #[test]
+    fn the_lease_time_is_never_under_the_configured_time_and_never_over_an_hour() {
+        // Gaps of `secs(200)` give `secs(250)`. That is under five minutes, so five minutes
+        // it stays. A shorter configured time is passed, and a longer one by a millisecond
+        // is kept.
+        for (configured, least, wanted) in [
+            (None, 300_000, 300_000),
+            (Some(150_000), 150_000, 250_000),
+            (Some(250_000), 250_000, 250_000),
+            (Some(250_001), 250_001, 250_001),
+        ] {
+            let config = gauging(|config| config.host_lease_ttl_ms = configured);
+            let mut state = State::new(config.workers.len());
+            let start = Instant::now();
+            let first = asks(&mut state, &config, "s1", P, start);
+            let (asked, _) = spaced(&mut state, &config, ("s1", P), start, &[200_000; 12]);
+            let least = Duration::from_millis(least);
+            assert_eq!((first, &asked[..7]), (least, &[least; 7][..]));
+            assert_eq!(asked[7..], vec![Duration::from_millis(wanted); 5]);
+        }
+        // Gaps of fifty minutes give more than an hour. The host tier keeps no lease for
+        // longer, and is asked for no more.
+        let config = gauging(|_| {});
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        asks(&mut state, &config, "s1", P, start);
+        let (asked, at) = spaced(&mut state, &config, ("s1", P), start, &[3_000_000; 8]);
+        assert_eq!(asked[7], secs(3_600));
+        let line = state.lease_line(&config).unwrap();
+        assert!(line.ends_with(" | prefill ttl_s 3600 gaps 8"), "{line}");
+        // A gap of an hour is counted. One of a millisecond more is not: no lease covers
+        // it. The request asks all the same, and the session counts as new: the time to
+        // its next request is a gap again.
+        let (asked, at) = spaced(&mut state, &config, ("s1", P), at, &[3_600_000]);
+        assert_eq!((asked, seen(&state, P).len()), (vec![secs(3_600)], 9));
+        assert_eq!(seen(&state, P).last(), Some(&3_600));
+        let (asked, at) = spaced(&mut state, &config, ("s1", P), at, &[3_600_001]);
+        assert_eq!((asked, seen(&state, P).len()), (vec![secs(3_600)], 9));
+        spaced(&mut state, &config, ("s1", P), at, &[100_000]);
+        assert_eq!(seen(&state, P).len(), 10);
+        assert_eq!(seen(&state, P).last(), Some(&100));
+        // With the tier's hour as the configured time, an hour is all a lease can get.
+        let config = gauging(|config| config.host_lease_ttl_ms = Some(MAX_LEASE_TTL_MS));
+        for gap in [10_000, 3_000_000] {
+            let mut state = State::new(config.workers.len());
+            let start = Instant::now();
+            asks(&mut state, &config, "s1", P, start);
+            let (asked, _) = spaced(&mut state, &config, ("s1", P), start, &[gap; 9]);
+            assert_eq!(asked, vec![secs(3_600); 9]);
+        }
+    }
+
+    #[test]
+    fn a_lease_ends_by_the_time_its_own_request_carried_and_a_renewal_carries_the_newest() {
+        let config = gauging(|_| {});
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        let at = |seconds: u64| start + secs(seconds);
+        // Until when the plugin keeps the lease of a session, and the time it counts with.
+        let kept = |state: &State, session: &str| {
+            let of_session = |lease: &&Lease| lease.session == session;
+            let lease = state.leases.iter().find(of_session);
+            lease.map(|lease| (lease.until, lease.ttl))
+        };
+        // Session 1's turns are `secs(400)` apart. With seven gaps known its leases get the
+        // configured five minutes, counted from the end of the request that asked.
+        asks(&mut state, &config, "s1", P, at(0));
+        let (asked, _) = spaced(&mut state, &config, ("s1", P), at(0), &[400_000; 7]);
+        assert_eq!(asked, vec![secs(300); 7]);
+        ends(&mut state, &config, "s1", P, at(2_950));
+        assert_eq!(kept(&state, "s1"), Some((at(3_250), secs(300))));
+        // Session 2's first request asks for five minutes as well.
+        assert_eq!(asks(&mut state, &config, "s2", P, at(3_190)), secs(300));
+        assert_eq!(kept(&state, "s2"), Some((at(3_490), secs(300))));
+        // Session 1's next turn closes the eighth gap, and from now on a lease gets that
+        // gap multiplied by 1.25, `secs(500)`. It renews its lease, which was to end at
+        // `at(3_250)`, with that time.
+        assert_eq!(asks(&mut state, &config, "s1", P, at(3_200)), secs(500));
+        assert_eq!(kept(&state, "s1"), Some((at(3_700), secs(500))));
+        assert_eq!((state.leased.asked, state.leased.renewed), (10, 8));
+        // Two leases that were sent two times. Each request ends, and its lease is kept
+        // from there for the time that its own `cpu.retain` carried: five minutes for
+        // session 2, although a lease that is asked for now gets `secs(500)`.
+        ends(&mut state, &config, "s2", P, at(3_250));
+        ends(&mut state, &config, "s1", P, at(3_260));
+        assert_eq!(kept(&state, "s2"), Some((at(3_550), secs(300))));
+        assert_eq!(kept(&state, "s1"), Some((at(3_760), secs(500))));
+        let line = state.lease_line(&config).unwrap();
+        assert!(line.ends_with(" | prefill ttl_s 500 gaps 8"), "{line}");
+        // Each is forgotten when its own time is over.
+        let live = |state: &mut State, seconds: u64| {
+            state.expire(&config, at(seconds));
+            let sessions = state.leases.iter();
+            let sessions: Vec<String> = sessions.map(|lease| lease.session.clone()).collect();
+            (sessions.join(" "), state.leased.lapsed)
+        };
+        assert_eq!(live(&mut state, 3_549), ("s1 s2".to_string(), 0));
+        assert_eq!(live(&mut state, 3_550), ("s1".to_string(), 1));
+        assert_eq!(live(&mut state, 3_759), ("s1".to_string(), 1));
+        assert_eq!(live(&mut state, 3_760), (String::new(), 2));
+
+        // A renewal carries the newest figure, also when that is the shorter one. Session
+        // 3 asks while a lease gets `secs(500)`.
+        assert_eq!(asks(&mut state, &config, "s3", P, at(4_000)), secs(500));
+        assert_eq!(kept(&state, "s3"), Some((at(4_500), secs(500))));
+        // 64 gaps of a second, of another session, push the long ones out, and a lease
+        // gets the configured time again.
+        asks(&mut state, &config, "s4", P, at(4_000));
+        let (asked, _) = spaced(&mut state, &config, ("s4", P), at(4_000), &[1_000; 64]);
+        assert_eq!((asked[56], asked[57]), (secs(500), secs(300)));
+        // Session 3's next request asks for those five minutes. The host tier extends a
+        // lease that is live and never shortens it, so the lease still lasts until
+        // `at(4_500)`, as the first request had it: not until `at(4_400)`, and not until
+        // `at(4_450)` when the request has ended.
+        assert_eq!(asks(&mut state, &config, "s3", P, at(4_100)), secs(300));
+        assert_eq!(kept(&state, "s3"), Some((at(4_500), secs(300))));
+        ends(&mut state, &config, "s3", P, at(4_150));
+        assert_eq!(kept(&state, "s3"), Some((at(4_500), secs(300))));
+        state.expire(&config, at(4_499));
+        assert!(kept(&state, "s3").is_some());
+        state.expire(&config, at(4_500));
+        assert!(kept(&state, "s3").is_none());
+        // A request that ends later than that is counted with its five minutes.
+        assert_eq!(asks(&mut state, &config, "s3", P, at(4_600)), secs(300));
+        ends(&mut state, &config, "s3", P, at(4_800));
+        assert_eq!(kept(&state, "s3"), Some((at(5_100), secs(300))));
+
+        // A hop that outlasts the lease's time. The plugin forgets the lease while its
+        // request is still on the prefill worker, and remembers it again when the request
+        // ends, for the time that a request booked then would ask for.
+        let mut state = State::new(config.workers.len());
+        asks(&mut state, &config, "s1", P, at(0));
+        let (asked, _) = spaced(&mut state, &config, ("s1", P), at(0), &[400_000; 8]);
+        assert_eq!(asked[7], secs(500));
+        state.expire(&config, at(3_700));
+        assert_eq!((state.leases.len(), state.leased.lapsed), (0, 1));
+        ends(&mut state, &config, "s1", P, at(3_710));
+        assert_eq!(kept(&state, "s1"), Some((at(4_210), secs(500))));
+    }
+
+    #[test]
+    fn a_gap_is_one_sessions_own_and_the_sessions_of_a_worker_share_its_gaps() {
+        let config = gauging(|_| {});
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        // Three sessions, whose first requests are ten seconds apart, and whose turns are
+        // `secs(400)`, `secs(500)` and `secs(700)` apart: four turns each, in the order of
+        // their time.
+        let mut turns: Vec<(u64, &str)> = Vec::new();
+        for (session, first, every) in [("s1", 0, 400), ("s2", 10, 500), ("s3", 20, 700)] {
+            turns.extend((0..4).map(|turn| (first + turn * every, session)));
+        }
+        turns.sort_unstable();
+        let asked: Vec<Duration> = turns
+            .iter()
+            .map(|&(seconds, session)| asks(&mut state, &config, session, P, start + secs(seconds)))
+            .collect();
+        // Nine gaps, each the time since the same session's last request and none the time
+        // since another session's, in the order in which they closed.
+        assert_eq!(
+            seen(&state, P),
+            vec![400, 500, 700, 400, 500, 400, 700, 500, 700]
+        );
+        assert_eq!(state.workers[P].gaps.asked.len(), 3);
+        // The eleventh request closes the eighth gap. Of those eight the longest is
+        // `secs(700)`, and of all nine the ninth is: `secs(875)` for whichever session asks.
+        assert_eq!(asked[..10], vec![secs(300); 10]);
+        assert_eq!(asked[10..], vec![secs(875); 2]);
+        assert_eq!((turns[10].1, turns[11].1), ("s2", "s3"));
+    }
+
+    #[test]
+    fn a_session_that_ends_is_forgotten_and_one_that_asks_under_its_name_later_is_new() {
+        let config = gauging(|_| {});
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        let at = |seconds: u64| start + secs(seconds);
+        // The sessions whose last lease request on the prefill worker is remembered.
+        let known = |state: &State| {
+            let mut sessions: Vec<&str> = Vec::new();
+            sessions.extend(state.workers[P].gaps.asked.keys().map(String::as_str));
+            sessions.sort_unstable();
+            sessions.join(" ")
+        };
+        let on_prefill = (Booked::Prefill, Some(P));
+        asks(&mut state, &config, "s1", P, at(0));
+        asks(&mut state, &config, "s2", P, at(0));
+        asks(&mut state, &config, "s1", P, at(400));
+        assert_eq!(
+            (known(&state), seen(&state, P)),
+            ("s1 s2".to_string(), vec![400])
+        );
+        // Session 1's last request says `true` and takes the prefill hop. Its prefill
+        // booking leaves the session as it is: the request may fail in its hop and be sent
+        // again. Its decode booking ends the session.
+        let last = words("s1", FINAL, None);
+        let carried = state.lease_booked(&config, on_prefill, last, "f", &[1], 32, at(800));
+        assert_eq!((carried.asked, known(&state)), (None, "s1 s2".to_string()));
+        let on_decode = (Booked::Handoff, Some(P));
+        state.lease_booked(&config, on_decode, last, "f", &[1], 32, at(810));
+        assert_eq!(
+            (known(&state), seen(&state, P)),
+            ("s2".to_string(), vec![400])
+        );
+        // Whatever became of a lease, the time to the session's next lease request is a
+        // gap. Session 2's lease ended by its time long ago, and its request `secs(900)`
+        // after the first asks for a new one.
+        state.expire(&config, at(900));
+        assert_eq!((state.leases.len(), state.leased.lapsed), (0, 2));
+        let said = words("s2", CONTINUES, None);
+        let carried = state.lease_booked(&config, on_prefill, said, "s2", &[1], 32, at(900));
+        assert_eq!(
+            (carried.asked, seen(&state, P)),
+            (Some(false), vec![400, 900])
+        );
+        // That lease is released: the announced turn comes, says nothing and stays on its
+        // decode worker, and the next request on the prefill worker carries the release.
+        // The session has not said that it is over, so it is still remembered.
+        ends(&mut state, &config, "s2", P, at(920));
+        let silent = words("s2", None, None);
+        state.lease_booked(
+            &config,
+            (Booked::Decode, None),
+            silent,
+            "n",
+            &[1, 2],
+            32,
+            at(950),
+        );
+        let carried = state.lease_booked(&config, on_prefill, None, "o", &[9], 32, at(960));
+        assert_eq!(
+            carried.released,
+            vec![("s2".to_string(), Due::Served, 10_000)]
+        );
+        assert_eq!((state.leases.len(), known(&state)), (0, "s2".to_string()));
+        asks(&mut state, &config, "s2", P, at(1_300));
+        assert_eq!(seen(&state, P), vec![400, 900, 400]);
+        // Session 1 sends again under its old name, a thousand seconds after its last
+        // lease request. It is a new session: that time is no gap, and the time to its
+        // next request is.
+        asks(&mut state, &config, "s1", P, at(1_400));
+        assert_eq!(seen(&state, P), vec![400, 900, 400]);
+        asks(&mut state, &config, "s1", P, at(1_900));
+        assert_eq!(seen(&state, P), vec![400, 900, 400, 500]);
+        // A session that ends at a turn its decode worker prefills is forgotten as well.
+        let last = words("s1", FINAL, None);
+        state.lease_booked(
+            &config,
+            (Booked::Decode, None),
+            last,
+            "g",
+            &[1],
+            32,
+            at(1_950),
+        );
+        assert_eq!(known(&state), "s2");
+    }
+
+    #[test]
+    fn at_most_max_leases_sessions_are_remembered_for_their_gaps() {
+        let config = gauging(|_| {});
+        let start = Instant::now();
+        let mut state = State::new(config.workers.len());
+        // One session more than the bound asks, each a millisecond after the one before,
+        // and none says that it is over.
+        for session in 0..=MAX_LEASES as u64 {
+            let at = start + Duration::from_millis(session);
+            asks(&mut state, &config, &format!("s{session}"), P, at);
+        }
+        // The one that asked longest ago went.
+        let gaps = &state.workers[P].gaps;
+        assert_eq!((gaps.asked.len(), gaps.seen.len()), (MAX_LEASES, 0));
+        assert!(!gaps.asked.contains_key("s0") && gaps.asked.contains_key("s1"));
+        // It counts as new when it asks again, which sends the next oldest away. A session
+        // that stayed has its gap.
+        asks(&mut state, &config, "s0", P, start + secs(100));
+        let gaps = &state.workers[P].gaps;
+        assert_eq!((gaps.asked.len(), gaps.seen.len()), (MAX_LEASES, 0));
+        assert!(gaps.asked.contains_key("s0") && !gaps.asked.contains_key("s1"));
+        asks(&mut state, &config, "s2", P, start + secs(200));
+        assert_eq!(seen(&state, P), vec![199]);
+        assert_eq!(state.workers[P].gaps.asked.len(), MAX_LEASES);
+    }
+
+    #[test]
+    fn the_cpu_retain_of_a_booking_carries_the_time_that_the_gaps_give() {
+        // The configured time is a second, and the turns of a session are two seconds
+        // apart, so that little time has to pass here.
+        let shared = unseen(gauging(|config| config.host_lease_ttl_ms = Some(1_000)));
+        // Let `by` pass for the leases and for the sessions' last lease requests.
+        let passes = |by: Duration| {
+            later(&shared, by);
+            for worker in &mut shared.state.lock().workers {
+                for at in worker.gaps.asked.values_mut() {
+                    *at -= by;
+                }
+            }
+        };
+        let name = "kvcr-peer-fetch:s1".to_string();
+        // The session's first turn and seven more: seven gaps, and every `cpu.retain` asks
+        // for the configured second. Each lease is over before the next turn comes.
+        for turn in 0..8 {
+            let id = format!("t{turn}");
+            let (on_prefill, on_decode) = hop(&shared, &id, ("s1", CONTINUES), prompt(1, 4 + turn));
+            assert_eq!(
+                on_prefill,
+                vec![("cpu.retain".to_string(), name.clone(), Some(1.0))]
+            );
+            assert!(on_decode.is_empty());
+            passes(secs(2));
+        }
+        // The ninth turn closes the eighth gap. Its `cpu.retain` asks for the longest of
+        // the eight multiplied by 1.25, each of which is two seconds and the little time
+        // that this test took between two bookings.
+        let said = Some(("s1", CONTINUES));
+        let before = Instant::now();
+        let on_prefill = shared.booked(Some("tcp://p:1"), 1, "t8", prompt(1, 12), said);
+        let asked = leased(&on_prefill);
+        assert_eq!(asked.len(), 1);
+        assert_eq!((asked[0].0.as_str(), &asked[0].1), ("cpu.retain", &name));
+        let ttl_s = asked[0].2.unwrap();
+        let state = shared.state.lock();
+        let longest = *state.workers[P].gaps.seen.iter().max().unwrap();
+        assert!(longest >= secs(2));
+        assert_eq!(ttl_s, (longest + longest / 4).as_secs_f64());
+        // The plugin's books have the same time, counted from the booking, and so has the
+        // `leases` line.
+        assert_eq!((state.leases.len(), state.leased.lapsed), (1, 8));
+        let lease = &state.leases[0];
+        assert_eq!(lease.ttl.as_secs_f64(), ttl_s);
+        assert!(before + lease.ttl <= lease.until && lease.until <= Instant::now() + lease.ttl);
+        let line = state.lease_line(&shared.config).unwrap();
+        let counted =
+            "live 1 asking 1 due 0 | asked 9 renewed 0 released 0 kept 0 lapsed 8 forgotten 0";
+        assert_eq!(line, format!("{counted} | prefill ttl_s {ttl_s} gaps 8"));
     }
 }
