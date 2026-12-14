@@ -315,7 +315,8 @@
 //! as it remembers leases. With `host_lease_room` `"worth"` it keeps, for each prefill
 //! worker, each session's open lease request, for as many sessions as it remembers leases,
 //! and the last 64 that ended; and the requests that the router has asked a cache credit
-//! for and has not booked yet, which is how it hears that a request has arrived.
+//! for and has not booked yet, which is how it hears that a request has arrived. With
+//! `"book"` it keeps the gaps of `host_lease_ttl_auto`, with that switch or without it.
 //!
 //! It needs a prefill worker that writes what it computes into its own host tier
 //! (`PREFILL_SELF_OFFLOAD=1`) and a vLLM whose host tier takes `cpu.retain` and
@@ -357,6 +358,23 @@
 //!   session, and its release becomes due, with the reason `room`, at that request's
 //!   decode booking, unless another request of the session has asked for the lease
 //!   meanwhile. The session's next booking on the worker takes it back like any release.
+//!
+//!   With `"book"` nothing is weighed. A prompt is counted beside the prompt of every
+//!   lease that is remembered on the worker: the other sessions', also those whose
+//!   release is due and has not been sent, and the session's own, which holds what an
+//!   earlier request of the session left in the tier. If that does not fit, the leases
+//!   of sessions that are away are released on the same booking, `cpu.release` before
+//!   the request's `cpu.retain`, the one whose session was booked longest ago first,
+//!   until the prompt fits. A session is away when no request of it has been booked for
+//!   longer than the 90th percentile of the last 64 gaps between a session's lease
+//!   requests on that worker, multiplied by 1.25. They are the gaps that
+//!   `host_lease_ttl_auto` reads, and with this rule the plugin keeps them also without
+//!   that switch. A lease that a request in its hop has asked for, and one whose session
+//!   has a request in its hop on that worker, are not released. If the prompt still does
+//!   not fit, the request carries no `cpu.retain`, the leases that went stay released,
+//!   and its session's own lease is left as it is. No session counts as away until the
+//!   worker has shown 8 gaps. And while a lease's time is shorter than that percentile
+//!   the rule stands aside: every request asks as it does without the rule.
 //! - `host_blocks`: the blocks that a prefill worker's host tier holds, which the worker
 //!   logs when it starts. One figure for all prefill workers, or a worker's own in its
 //!   entry of `workers`, which then counts for that worker. Unset or 0, the size is
@@ -381,7 +399,8 @@
 //! request that announced a next turn and carries no `cpu.retain`, and the `leases` line
 //! goes on with the rule's name, what the rule did, and each prefill worker's tier size.
 //! A `lease-release` line for a lease that gave way to a prompt has the reason `room`,
-//! the lease's worth, the prompt's and how long ago the lease's session asked.
+//! the lease's worth, the prompt's and how long ago the lease's session asked, or the
+//! reason `away`, how long ago its session was booked and from when a session is away.
 //!
 //! Scope of this proof of concept: one model per frontend, DP rank 0, plain-text prompts.
 
@@ -762,7 +781,10 @@ struct Config {
     /// The word names the rule by which leases give way to one another. With `"worth"`
     /// the leases that are least likely to be used before they end, by their blocks, are
     /// released on the booking for a prompt that is worth more, and a prompt that is
-    /// worth no more goes without. Unset is off: every such request carries `cpu.retain`.
+    /// worth no more goes without. With `"book"` the leases of sessions that have been
+    /// away for longer than sessions stay away between two turns are released on the
+    /// booking, and a prompt that still does not fit goes without. Unset is off: every
+    /// such request carries `cpu.retain`.
     #[serde(default)]
     host_lease_room: Option<String>,
     /// With `host_lease_room`: the blocks that the host tier of every prefill worker holds,
@@ -1310,6 +1332,8 @@ struct Worker {
     unasked: u64,
     /// With `host_lease_ttl_auto`, on a prefill worker: what its bookings show of the time
     /// between a session's lease requests, from which the time of its leases is taken.
+    /// With `host_lease_room` `"book"` it is kept as well, with or without that switch:
+    /// the rule reads from it how long a session stays away between two turns.
     gaps: Gaps,
     /// With `host_lease_room` `"worth"`, on a prefill worker: what its bookings show of how
     /// lease requests end, from which the worth of a lease is taken.
@@ -1434,18 +1458,26 @@ impl Gaps {
         self.seen.push_back(gap);
     }
 
-    /// How long a lease that is asked for here now is to last: the 90th percentile of the
-    /// gaps multiplied by 1.25. The percentile is by nearest rank: of `n` gaps in
-    /// ascending order the one at place `0.9 n`, rounded up. Never less than `least`, the
-    /// configured time, which it is while fewer than `MIN_LEASE_GAPS` gaps are known, and
-    /// never more than the host tier takes.
-    fn ttl(&self, least: Duration) -> Duration {
+    /// The 90th percentile of the gaps, by nearest rank: of `n` gaps in ascending order the
+    /// one at place `0.9 n`, rounded up. `None` while fewer than `MIN_LEASE_GAPS` gaps are
+    /// known.
+    fn p90(&self) -> Option<Duration> {
         if self.seen.len() < MIN_LEASE_GAPS {
-            return least;
+            return None;
         }
         let mut gaps: Vec<Duration> = self.seen.iter().copied().collect();
         gaps.sort_unstable();
-        let gap = gaps[(9 * gaps.len()).div_ceil(10) - 1];
+        Some(gaps[(9 * gaps.len()).div_ceil(10) - 1])
+    }
+
+    /// How long a lease that is asked for here now is to last: the 90th percentile of the
+    /// gaps (`p90`) multiplied by 1.25. Never less than `least`, the configured time,
+    /// which it is while fewer than `MIN_LEASE_GAPS` gaps are known, and never more than
+    /// the host tier takes.
+    fn ttl(&self, least: Duration) -> Duration {
+        let Some(gap) = self.p90() else {
+            return least;
+        };
         let most = Duration::from_millis(MAX_LEASE_TTL_MS);
         (gap + gap / 4).min(most).max(least)
     }
@@ -1832,6 +1864,11 @@ enum Due {
     /// lease gave way: to a request that was worth more, or because a request of its own
     /// session went without `cpu.retain`.
     Room,
+    /// With `host_lease_room` `"book"`: the prompts did not fit the host tier, and the
+    /// lease's session has been away for longer than sessions stay away between two
+    /// turns. A release with this reason is never due: it rides on the booking that
+    /// found the session away.
+    Away,
 }
 
 impl Due {
@@ -1840,6 +1877,7 @@ impl Due {
             Due::Ended => "ended",
             Due::Served => "served",
             Due::Room => "room",
+            Due::Away => "away",
         }
     }
 }
@@ -1869,6 +1907,11 @@ struct Leased {
     served: u64,
     room: u64,
     over: u64,
+    /// With `host_lease_room` `"book"`: the leases released because their session was away,
+    /// and the bookings at which the rule stood aside, because the lease time was shorter
+    /// than the gaps between a session's turns.
+    away: u64,
+    aside: u64,
 }
 
 /// With `host_lease`: what a booking carries for the leases: whether its own request asks
@@ -1893,7 +1936,8 @@ struct Carried {
 /// the rule `"worth"` also the ended lease requests that the worker has shown, the worth of
 /// the request's prompt, and the least worth among the leases that could have given way.
 /// There is no worth while too few lease requests have ended, and no least worth when no
-/// lease could give way or none of those has a worth.
+/// lease could give way or none of those has a worth. With the rule `"book"` the blocks
+/// are counted after the leases of sessions that were away have gone.
 #[derive(Debug, PartialEq)]
 struct Withheld {
     book_blocks: usize,
@@ -1915,6 +1959,9 @@ enum Gone {
         newcomer_worth: f64,
         age: Duration,
     },
+    /// How long ago the lease's session was last booked, and the time beyond which a
+    /// session counts as away.
+    Away { away: Duration, limit: Duration },
 }
 
 /// With `host_lease_room`: the distinct blocks of some prompts. A prompt is a list of
@@ -2976,7 +3023,7 @@ impl State {
                     }
                     // The session is over, and one of its name that asks later is new: the
                     // time in between is no gap between two turns.
-                    if config.host_lease_ttl_auto {
+                    if config.host_lease_ttl_auto || rule == Some(RoomRule::Book) {
                         for worker in &mut self.workers {
                             worker.gaps.asked.remove(session);
                         }
@@ -3090,7 +3137,7 @@ impl State {
     ///
     /// And a request that says `false` asks for its session's lease only if its prompt
     /// fits the worker's host tier beside the prompts that leases were asked for there,
-    /// by the rule that the parameter names (`by_worth`, `fits`). If it does not, the
+    /// by the rule that the parameter names (`by_worth`, `by_book`). If it does not, the
     /// booking carries no `cpu.retain`, no lease is remembered for the request, and its
     /// hop is marked so that its decode booking remembers none either. The tier would
     /// have taken the lease and made the room by dropping leased blocks, the request's
@@ -3103,7 +3150,9 @@ impl State {
     ///
     /// With the rule `"worth"` every booking here also ends lease requests
     /// (`requests_end`), and a request that says `false` opens its session's anew, with
-    /// `cpu.retain` or without it.
+    /// `cpu.retain` or without it. With the rule `"book"` the gap since the session last
+    /// asked here is counted also without `host_lease_ttl_auto`: the rule reads the gaps,
+    /// and the lease time then stays the configured one.
     #[allow(clippy::too_many_arguments)]
     fn lease_roomed(
         &mut self,
@@ -3153,14 +3202,14 @@ impl State {
         if let Some(Words { session, .. }) = asks {
             // The gap since the session last asked here is counted before the time is
             // worked out, so that a renewal carries the newest figure.
-            if config.host_lease_ttl_auto {
+            if config.host_lease_ttl_auto || rule == RoomRule::Book {
                 self.workers[worker].gaps.asks(session, now);
             }
             let ttl = self.lease_time(config, worker);
             let asked = (session, prompt, ttl);
             let fits = match rule {
                 RoomRule::Worth => self.by_worth(config, worker, asked, places, now, &mut carried),
-                RoomRule::Book => self.fits(config, worker, session, prompt),
+                RoomRule::Book => self.by_book(config, worker, asked, places, now, &mut carried),
             };
             match fits {
                 Ok(()) => {
@@ -3197,6 +3246,7 @@ impl State {
                 Due::Ended => self.leased.ended += 1,
                 Due::Served => self.leased.served += 1,
                 Due::Room => self.leased.room += 1,
+                Due::Away => self.leased.away += 1,
             }
         }
         carried
@@ -3377,27 +3427,92 @@ impl State {
         Ok(())
     }
 
-    /// With `host_lease_room`: whether `prompt`, of a request of `session` that announces a
-    /// next turn, fits the host tier of prefill worker `worker` beside the prompts that
-    /// leases of other sessions were asked for there, by their distinct blocks. The
-    /// session's own lease is not counted: the request asks for that very lease, and what
-    /// it holds of an earlier prompt is the head of this one or gives way to it. A tier
-    /// whose size is not known fits everything.
-    fn fits(
+    /// With `host_lease_room` `"book"`: whether a request of a session that announces a next
+    /// turn carries `cpu.retain` on prefill worker `worker`: `asked` is its session, its
+    /// prompt and the time its lease would get. `places` are the releases that the booking
+    /// can still carry. `Err` says why it carries none.
+    ///
+    /// The prompt is counted beside the prompt of every lease that is remembered on the
+    /// worker, by distinct blocks: the other sessions', also those whose release is due
+    /// and has not ridden, and the session's own, which holds what an earlier request of
+    /// it left in the tier. A lease whose release this booking carries is gone already.
+    ///
+    /// If that does not fit, the leases of sessions that are away are released at this
+    /// booking, the one whose session was last booked longest ago first, until the prompt
+    /// fits or the booking has no place for one more release. A session is away when no
+    /// request of it has been booked, on any worker and whatever it said, for longer
+    /// than the 90th percentile of the gaps between a session's lease requests on this
+    /// worker (`Gaps::p90`) multiplied by 1.25. Never a lease that a request in its hop
+    /// has asked for, nor one whose session has any request in its hop on the worker:
+    /// the tier applies a release when its carrier enters the engine. A lease that finds
+    /// no place stays and still counts. The leases that went stay released if the prompt
+    /// still does not fit. The request then carries no `cpu.retain`, and its session's
+    /// lease, if it has one, is left as it is.
+    ///
+    /// Until the worker has shown `MIN_LEASE_GAPS` gaps, no session counts as away. And
+    /// while the lease time of this booking is shorter than that percentile, so that a
+    /// tenth of the returns or more come after their lease has ended, the rule stands
+    /// aside: the request asks as it does without the rule.
+    fn by_book(
         &mut self,
         config: &Config,
         worker: usize,
-        session: &str,
-        prompt: &[u64],
+        (session, prompt, ttl): (&str, &[u64], Duration),
+        places: usize,
+        now: Instant,
+        carried: &mut Carried,
     ) -> Result<(), Withheld> {
         let (Some(room_blocks), _) = self.host_room(config, worker) else {
             return Ok(());
         };
+        let p90 = self.workers[worker].gaps.p90();
+        if p90.is_some_and(|p90| ttl < p90) {
+            self.leased.aside += 1;
+            return Ok(());
+        }
         let mut book = Distinct::default();
         book.add(&prefixes(prompt));
-        let beside = |lease: &&mut Lease| lease.worker == worker && lease.session != session;
-        for lease in self.leases.iter_mut().filter(beside) {
+        let on_worker = |lease: &&mut Lease| lease.worker == worker;
+        for lease in self.leases.iter_mut().filter(on_worker) {
             book.add(lease.counted());
+        }
+        if book.blocks() > room_blocks
+            && let Some(p90) = p90
+        {
+            let limit = p90 + p90 / 4;
+            let on_worker = |hop: &&Hop| hop.worker.is_none_or(|on| on == worker);
+            let hops = self.hops.values().filter(on_worker);
+            let hopping: HashSet<&str> = hops.filter_map(|hop| hop.session.as_deref()).collect();
+            // The leases of the sessions that are away: when each session was last booked,
+            // and the lease's place among the leases.
+            let mut away: Vec<(Instant, usize)> = Vec::new();
+            for (index, lease) in self.leases.iter().enumerate() {
+                let other = lease.worker == worker && lease.session != session;
+                let free = lease.asking.is_none() && !hopping.contains(lease.session.as_str());
+                if other && free && now.saturating_duration_since(lease.seen) > limit {
+                    away.push((lease.seen, index));
+                }
+            }
+            away.sort_by_key(|&(seen, _)| seen);
+            let mut gone = Vec::new();
+            for &(seen, index) in away.iter().take(places) {
+                if book.blocks() <= room_blocks {
+                    break;
+                }
+                let lease = &self.leases[index];
+                book.take(&lease.prefixes);
+                carried.released.push((lease.session.clone(), Due::Away, 0));
+                carried.gone.push(Gone::Away {
+                    away: now.saturating_duration_since(seen),
+                    limit,
+                });
+                gone.push(index);
+            }
+            self.leased.released += gone.len() as u64;
+            gone.sort_unstable_by_key(|&index| Reverse(index));
+            for index in gone {
+                self.leases.remove(index);
+            }
         }
         match book.blocks() <= room_blocks {
             true => Ok(()),
@@ -3573,15 +3688,22 @@ impl State {
     /// The `leases` line with what `host_lease_room` did after it, only with that parameter,
     /// so that the line of an arm without it is unchanged. It names the rule. `withheld`
     /// are the bookings of requests that announced a next turn and carried no `cpu.retain`.
-    /// Then each prefill worker: `room_blocks`, the blocks its host tier holds, with where
-    /// the figure is from (`host_room`), 0 while it is unknown.
     ///
     /// With the rule `"worth"` it says first the leases that were released, by their
     /// reason, where `room` are those that gave way to a prompt or went with a request of
     /// their own session that was left without `cpu.retain`. `over` are the bookings whose
     /// prompt did not fit beside the leases that were there, with or without leases
-    /// giving way to it. And for each prefill worker `observations`, the ended lease
-    /// requests that its chances are taken from, of the `LEASE_REQUESTS` it keeps.
+    /// giving way to it. Then each prefill worker: `observations`, the ended lease
+    /// requests that its chances are taken from, of the `LEASE_REQUESTS` it keeps, and
+    /// `room_blocks`, the blocks its host tier holds, with where the figure is from
+    /// (`host_room`), 0 while it is unknown.
+    ///
+    /// With the rule `"book"`: `away`, the leases released because their session was
+    /// away, and `aside`, the bookings at which the rule stood aside. Then each prefill
+    /// worker: `tier`, the blocks its host tier holds and where the figure is from;
+    /// `book`, the distinct blocks of the prompts of the leases remembered there; and
+    /// `p90_gap_s`, the seconds of the 90th percentile of its gaps, `-` while too few are
+    /// known.
     fn rooms(&self, config: &Config, line: String) -> String {
         let Some(rule) = config.room_rule() else {
             return line;
@@ -3598,7 +3720,20 @@ impl State {
                         "{name} observations {}/{LEASE_REQUESTS} room_blocks {room}({source})",
                         self.workers[worker].requests.ended.len()
                     ),
-                    RoomRule::Book => format!("{name} room_blocks {room}({source})"),
+                    RoomRule::Book => {
+                        let mut book = Distinct::default();
+                        let here = |lease: &&Lease| lease.worker == worker;
+                        for lease in self.leases.iter().filter(here) {
+                            book.add(&prefixes(&lease.prompt));
+                        }
+                        let p90 = self.workers[worker].gaps.p90();
+                        let p90 = p90.map(|gap| gap.as_secs_f64());
+                        format!(
+                            "{name} tier={room}({source}) book={} p90_gap_s={}",
+                            book.blocks(),
+                            shown(p90)
+                        )
+                    }
                 }
             })
             .collect();
@@ -3607,7 +3742,7 @@ impl State {
                 "released {} (ended {} served {} room {}) withheld {} over {}",
                 l.released, l.ended, l.served, l.room, l.withheld, l.over
             ),
-            RoomRule::Book => format!("withheld {}", l.withheld),
+            RoomRule::Book => format!("withheld {} away {} aside {}", l.withheld, l.away, l.aside),
         };
         format!("{line} | room {} {did} | {}", rule.name(), tiers.join(", "))
     }
@@ -6037,6 +6172,17 @@ impl Shared {
                     age_s = age.as_secs_f64(),
                     "kvcr-peer-fetch lease-release"
                 ),
+                Some(Gone::Away { away, limit }) => tracing::info!(
+                    session = %released,
+                    request_id,
+                    booked = %config.workers[worker].name,
+                    lease_id = %lease_id(released),
+                    reason = why.name(),
+                    due_ms,
+                    away_ms = away.as_millis() as u64,
+                    limit_ms = limit.as_millis() as u64,
+                    "kvcr-peer-fetch lease-release"
+                ),
             }
             actions.push(lease_action(released, None));
         }
@@ -6076,7 +6222,8 @@ impl Shared {
                     booked = %config.workers[worker].name,
                     prompt_blocks = prompt.len().min(config.max_prefix_blocks),
                     book_blocks = withheld.book_blocks,
-                    room_blocks = withheld.room_blocks,
+                    tier_blocks = withheld.room_blocks,
+                    over_blocks = withheld.book_blocks - withheld.room_blocks,
                     "kvcr-peer-fetch lease-withheld"
                 ),
             }
@@ -18719,5 +18866,894 @@ mod tests {
             );
             assert!(differ.is_empty(), "{file}: {}", differ.join("; "));
         }
+    }
+
+    // The room book (`host_lease_room` `"book"`).
+
+    /// A prefill worker with a host tier of twelve blocks under the rule `"book"`. Sessions
+    /// 1 and 2 hold `blocks` blocks each and have come back every `secs(10)`, nine times
+    /// each, session 1 last at `secs(90)` and session 2 a second later: eighteen gaps of
+    /// `secs(10)`, so that a session counts as away when it was last booked more than
+    /// `secs(12.5)` ago, also after two longer gaps. Session 3 holds four blocks and was
+    /// last booked at `secs(3)`, when its one request ended its hop.
+    fn paced(blocks: u64, switch: impl Fn(&mut Config)) -> Timed {
+        let mut run = Timed::new(rooming("book", 12, switch));
+        for round in 0..10 {
+            run.turn(round * 10_000, "a1", "s1", &prompt(1, blocks));
+            run.turn(round * 10_000 + 1_000, "a2", "s2", &prompt(2, blocks));
+            if round == 0 {
+                run.turn(2_000, "a3", "s3", &prompt(3, 4));
+            }
+        }
+        assert_eq!(seen(&run.state, P), vec![10; 18]);
+        run
+    }
+
+    /// Sessions 1 and 2 of `paced` come back once more, at `ms` and a second later.
+    fn pace(run: &mut Timed, ms: u64, blocks: u64) {
+        run.turn(ms, "a1", "s1", &prompt(1, blocks));
+        run.turn(ms + 1_000, "a2", "s2", &prompt(2, blocks));
+    }
+
+    #[test]
+    fn the_lease_of_a_session_that_is_away_gives_way_on_the_booking() {
+        // Session 4 asks at `secs(100)` with four blocks, which do not fit beside the
+        // twelve of sessions 1 to 3. Sessions 1 and 2 were booked `secs(9)` and `secs(8)`
+        // ago. Session 3 was last booked `secs(97)` ago, far longer than sessions stay
+        // away here: its lease is released on this booking, and the prompt fits.
+        let mut run = paced(4, |_| {});
+        let carried = run.books(100_000, 'p', "a4", Some(("s4", CONTINUES)), &prompt(4, 4));
+        assert_eq!(carries(&carried), (vec![("s3", Due::Away)], true));
+        assert_eq!(carried.released[0].2, 0);
+        assert_eq!(
+            carried.gone,
+            vec![Gone::Away {
+                away: secs(97),
+                limit: Duration::from_millis(12_500),
+            }]
+        );
+        assert_eq!(carried.withheld, None);
+        assert_eq!(run.leases(), vec![("s1", None), ("s2", None), ("s4", None)]);
+        let counted = &run.state.leased;
+        assert_eq!(
+            (
+                counted.released,
+                counted.away,
+                counted.withheld,
+                counted.aside
+            ),
+            (1, 1, 0, 0)
+        );
+        let line = run.state.lease_line(&run.config).unwrap();
+        assert!(
+            line.ends_with(
+                " | room book withheld 0 away 1 aside 0 \
+                 | prefill tier=12(configured) book=12 p90_gap_s=10"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn of_the_sessions_that_are_away_the_one_that_was_booked_longest_ago_goes_first() {
+        // Sessions 1 and 2 hold two blocks each, sessions 3 and 5 four each. Session 5
+        // was last booked at `secs(94)`, session 3 at `secs(3)`; 1 and 2 keep coming.
+        let filled = || {
+            let mut run = paced(2, |_| {});
+            run.turn(93_000, "a5", "s5", &prompt(5, 4));
+            pace(&mut run, 100_000, 2);
+            pace(&mut run, 110_000, 2);
+            run
+        };
+        let newcomer = Some(("s4", CONTINUES));
+        // A prompt of four blocks needs the room of one lease: session 3's goes, and
+        // session 5's stays, though that session is away as well.
+        let mut run = filled();
+        let carried = run.books(115_000, 'p', "a4", newcomer, &prompt(4, 4));
+        assert_eq!(carries(&carried), (vec![("s3", Due::Away)], true));
+        let held: Vec<&str> = run.leases().iter().map(|lease| lease.0).collect();
+        assert_eq!(held, ["s1", "s2", "s5", "s4"]);
+        // A prompt of eight blocks needs both: they go in that order.
+        let mut run = filled();
+        let carried = run.books(115_000, 'p', "a4", newcomer, &prompt(4, 8));
+        assert_eq!(
+            carries(&carried),
+            (vec![("s3", Due::Away), ("s5", Due::Away)], true)
+        );
+        let limit = Duration::from_millis(12_500);
+        assert_eq!(
+            carried.gone,
+            vec![
+                Gone::Away {
+                    away: secs(112),
+                    limit,
+                },
+                Gone::Away {
+                    away: secs(21),
+                    limit,
+                },
+            ]
+        );
+        // A prompt of twelve blocks does not fit when both have gone, since sessions 1
+        // and 2 are not away. The two leases stay released: their sessions were away all
+        // the same. The request carries no `cpu.retain`.
+        let mut run = filled();
+        let carried = run.books(115_000, 'p', "a4", newcomer, &prompt(4, 12));
+        assert_eq!(
+            carries(&carried),
+            (vec![("s3", Due::Away), ("s5", Due::Away)], false)
+        );
+        let withheld = carried.withheld.unwrap();
+        assert_eq!((withheld.book_blocks, withheld.room_blocks), (16, 12));
+        assert_eq!(run.leases(), vec![("s1", None), ("s2", None)]);
+        let counted = &run.state.leased;
+        assert_eq!((counted.away, counted.withheld), (2, 1));
+    }
+
+    #[test]
+    fn a_prompt_that_does_not_fit_beside_sessions_that_are_not_away_goes_without() {
+        // Three sessions hold four blocks each and come back every `secs(10)`.
+        let mut run = Timed::new(rooming("book", 12, |_| {}));
+        for round in 0..5 {
+            for session in 1..=3 {
+                let name = format!("s{session}");
+                let at = round * 10_000 + (session - 1) * 1_000;
+                run.turn(at, &name, &name, &prompt(session, 4));
+            }
+        }
+        assert_eq!(seen(&run.state, P), vec![10; 12]);
+        // A fourth session: sixteen blocks, and nobody is away.
+        let carried = run.turn(45_000, "a4", "s4", &prompt(4, 4));
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        let withheld = carried.withheld.unwrap();
+        assert_eq!((withheld.book_blocks, withheld.room_blocks), (16, 12));
+        assert!(carried.gone.is_empty());
+        // Session 1's next turn rewrote its prompt after the second block. The tier still
+        // holds what its earlier request left, so the session's own old prompt counts
+        // beside the new one: fourteen blocks, where the new prompt with the other
+        // sessions' alone would be twelve. It goes without, and its lease is left as it
+        // is: the prompt, the time and no release.
+        let rewritten = [1000, 1001, 7002, 7003];
+        let said = Some(("s1", CONTINUES));
+        let until = run.state.leases[0].until;
+        assert_eq!(until, run.at(341_000));
+        let carried = run.books(50_000, 'p', "b1", said, &rewritten);
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        assert_eq!(carried.withheld.unwrap().book_blocks, 14);
+        let kept = |run: &Timed| {
+            let lease = &run.state.leases[0];
+            let due = lease.due.map(|(_, why)| why);
+            (lease.prompt.clone(), lease.until, due, lease.asking.clone())
+        };
+        assert_eq!(kept(&run), (prompt(1, 4), until, None, None));
+        // Its decode booking ends the hop of a request that asked for nothing: no time
+        // starts and no prompt is remembered. A turn on the decode worker had said
+        // meanwhile that the session was over; this request's `false` takes that back, as
+        // it does without the rule.
+        run.books(50_500, 'd', "t1", Some(("s1", FINAL)), &prompt(1, 5));
+        assert_eq!(kept(&run).2, Some(Due::Ended));
+        assert_eq!(
+            run.books(51_000, 'h', "b1", said, &rewritten),
+            Carried::default()
+        );
+        assert_eq!(kept(&run), (prompt(1, 4), until, None, None));
+        assert_eq!(run.state.leased.kept, 1);
+        // No release was made due: the next request on the prefill worker carries none.
+        assert_eq!(
+            run.books(52_000, 'p', "o", None, &[9001]),
+            Carried::default()
+        );
+        assert_eq!(run.state.leases.len(), 3);
+        assert_eq!((run.state.leased.withheld, run.state.leased.away), (2, 0));
+    }
+
+    #[test]
+    fn a_lease_that_is_asked_for_or_whose_session_has_a_request_in_its_hop_does_not_go_as_away() {
+        let newcomer = Some(("s4", CONTINUES));
+        // Session 3's next request is booked at `secs(93)` and stays in its hop. It has
+        // asked for the lease, and the tier grants at its end: at `secs(108)` the session
+        // was last booked `secs(15)` ago, but its lease is not released, and session 4
+        // goes without.
+        let mut run = paced(4, |_| {});
+        let said = Some(("s3", CONTINUES));
+        let renews = run.books(93_000, 'p', "b3", said, &prompt(3, 4));
+        assert_eq!(renews.asked, Some(true));
+        pace(&mut run, 100_000, 4);
+        let carried = run.books(108_000, 'p', "a4", newcomer, &prompt(4, 4));
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        // The hop ends at `secs(109)`, which is a booking of the session: `secs(9)` later
+        // it is not away.
+        run.books(109_000, 'h', "b3", said, &prompt(3, 4));
+        pace(&mut run, 110_000, 4);
+        let carried = run.books(118_000, 'p', "b4", newcomer, &prompt(4, 4));
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        // After `secs(19)` it is, and the lease goes.
+        pace(&mut run, 120_000, 4);
+        let carried = run.books(128_000, 'p', "c4", newcomer, &prompt(4, 4));
+        assert_eq!(carries(&carried), (vec![("s3", Due::Away)], true));
+
+        // So when the plugin no longer remembers the hop of the request that asked, as
+        // when more than `MAX_OPEN_REQUESTS` are open.
+        let mut run = paced(4, |_| {});
+        run.books(93_000, 'p', "b3", said, &prompt(3, 4));
+        assert!(run.state.hops.remove("b3").is_some());
+        pace(&mut run, 100_000, 4);
+        let carried = run.books(108_000, 'p', "a4", newcomer, &prompt(4, 4));
+        assert_eq!(carries(&carried), (Vec::new(), false));
+
+        // A request of session 3 that says nothing is in its hop from `secs(93)` on. It
+        // asks for nothing, but it reads its prompt on that worker, and the tier applies
+        // a release when its carrier enters the engine.
+        let mut run = paced(4, |_| {});
+        let silent = Some(("s3", None));
+        assert_eq!(
+            run.books(93_000, 'p', "n3", silent, &[3000, 9]),
+            Carried::default()
+        );
+        assert_eq!(run.state.leases[2].asking, None);
+        pace(&mut run, 100_000, 4);
+        let carried = run.books(108_000, 'p', "a4", newcomer, &prompt(4, 4));
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        assert_eq!(run.state.leased.away, 0);
+        // Without that request, session 3's lease goes at the same booking.
+        let mut run = paced(4, |_| {});
+        pace(&mut run, 100_000, 4);
+        let carried = run.books(108_000, 'p', "a4", newcomer, &prompt(4, 4));
+        assert_eq!(carries(&carried), (vec![("s3", Due::Away)], true));
+    }
+
+    #[test]
+    fn a_session_is_away_by_its_last_booking_of_any_kind() {
+        let newcomer = Some(("s4", CONTINUES));
+        // A turn of session 3 on its decode worker at `secs(95)`: the session was heard
+        // of `secs(5)` before session 4 asks, and its lease stays.
+        let mut run = paced(4, |_| {});
+        run.books(95_000, 'd', "b3", Some(("s3", CONTINUES)), &prompt(3, 5));
+        let carried = run.books(100_000, 'p', "a4", newcomer, &prompt(4, 4));
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        // So after a request of it that says nothing, on either worker.
+        for kind in ['d', 'p'] {
+            let mut run = paced(4, |_| {});
+            run.books(95_000, kind, "n3", Some(("s3", None)), &[3000, 9]);
+            if kind == 'p' {
+                run.books(96_000, 'h', "n3", Some(("s3", None)), &[3000, 9]);
+            }
+            let carried = run.books(100_000, 'p', "a4", newcomer, &prompt(4, 4));
+            assert_eq!(carries(&carried), (Vec::new(), false));
+        }
+        // A booking of another session says nothing of it.
+        let mut run = paced(4, |_| {});
+        run.books(95_000, 'd', "x", Some(("s9", CONTINUES)), &prompt(3, 5));
+        let carried = run.books(100_000, 'p', "a4", newcomer, &prompt(4, 4));
+        assert_eq!(carries(&carried), (vec![("s3", Due::Away)], true));
+    }
+
+    #[test]
+    fn until_a_worker_has_shown_eight_gaps_no_session_is_away_and_the_book_does_not_stand_aside() {
+        // A host tier of fourteen blocks. Sessions 7 and 8 hold one block each and come
+        // back every `secs(300)`, which is as long as a lease lasts. Sessions 1 to 3 take
+        // the other twelve blocks shortly before the two come back for the fourth time.
+        // Then session 9 asks with four blocks, after `gaps` gaps have been closed.
+        let asked_after = |gaps: usize, ttl_ms: Option<u64>| {
+            let mut run = Timed::new(rooming("book", 14, |config| {
+                config.host_lease_ttl_ms = ttl_ms;
+            }));
+            for round in 0..4 {
+                run.turn(round * 300_000, "s7", "s7", &prompt(7, 1));
+                run.turn(round * 300_000 + 1_000, "s8", "s8", &prompt(8, 1));
+            }
+            for other in 1..=3 {
+                let name = format!("s{other}");
+                run.turn(1_190_000 + other * 1_000, &name, &name, &prompt(other, 4));
+            }
+            run.turn(1_200_000, "s7", "s7", &prompt(7, 1));
+            if gaps == 8 {
+                run.turn(1_201_000, "s8", "s8", &prompt(8, 1));
+            }
+            assert_eq!(seen(&run.state, P), vec![300; gaps]);
+            let said = Some(("s9", CONTINUES));
+            let at = if gaps == 8 { 1_202_500 } else { 1_201_500 };
+            let carried = run.books(at, 'p', "a9", said, &prompt(9, 4));
+            (carried, run)
+        };
+        // Seven gaps: nothing is known of how long sessions stay away. Session 8, whose
+        // lease is about to end, was last booked almost `secs(300)` ago and does not count
+        // as away; the lease time, a millisecond under the gaps, does not make the book
+        // stand aside. Session 9's eighteen blocks do not fit, and it goes without.
+        for ttl_ms in [None, Some(299_999)] {
+            let (carried, run) = asked_after(7, ttl_ms);
+            assert_eq!(carries(&carried), (Vec::new(), false));
+            assert_eq!(carried.withheld.unwrap().book_blocks, 18);
+            assert_eq!((run.state.leased.aside, run.state.leased.away), (0, 0));
+        }
+        // Eight gaps, of which the 90th percentile is `secs(300)`. A lease that lasts as
+        // long is not shorter than the gaps: the book counts, nobody has been away for
+        // longer than `secs(375)`, and session 9 goes without.
+        let (carried, run) = asked_after(8, None);
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        assert_eq!((run.state.leased.aside, run.state.leased.withheld), (0, 1));
+        // A lease that is a millisecond shorter ends before a session comes back: the
+        // book stands aside, at session 8's booking that closed the eighth gap and at
+        // session 9's, which carries `cpu.retain` though the tier is then asked to hold
+        // eighteen blocks.
+        let (carried, run) = asked_after(8, Some(299_999));
+        assert_eq!(carries(&carried), (Vec::new(), true));
+        assert_eq!((run.state.leased.aside, run.state.leased.withheld), (2, 0));
+        let line = run.state.lease_line(&run.config).unwrap();
+        assert!(
+            line.ends_with(
+                " | room book withheld 0 away 0 aside 2 \
+                 | prefill tier=14(configured) book=18 p90_gap_s=300"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_book_releases_at_most_what_the_booking_has_places_for_and_a_lease_left_over_counts() {
+        // Sessions 1 and 2 of `paced` hold one block each. Session 3 ends, and its release
+        // rides. Ten more sessions take one block each from `secs(93)` on.
+        let mut run = paced(1, |_| {});
+        run.books(92_500, 'd', "z3", Some(("s3", FINAL)), &prompt(3, 5));
+        let carried = run.books(92_600, 'p', "o", None, &[9001]);
+        assert_eq!(carries(&carried), (vec![("s3", Due::Ended)], false));
+        for session in 10..20 {
+            let (name, turn) = (format!("s{session}"), [100 + session]);
+            let said = Some((name.as_str(), CONTINUES));
+            let at = 83_000 + session * 1_000;
+            assert_eq!(run.books(at, 'p', &name, said, &turn).asked, Some(false));
+            run.books(at + 500, 'h', &name, said, &turn);
+        }
+        assert_eq!(run.state.leases.len(), 12);
+        pace(&mut run, 110_000, 1);
+        pace(&mut run, 120_000, 1);
+        // Nine of the ten end at `secs(123)`.
+        for session in 10..19 {
+            let name = format!("s{session}");
+            run.books(
+                123_000,
+                'd',
+                "z",
+                Some((name.as_str(), FINAL)),
+                &[100 + session, 7],
+            );
+        }
+        // A prompt of twelve blocks at `secs(125)`. Eight releases that were due ride, and
+        // the booking has no place for more. The ninth lease that is due still counts,
+        // and so does the tenth session's, which is away and finds no place: sixteen
+        // blocks with the two of sessions 1 and 2. The prompt goes without.
+        let said = Some(("n", CONTINUES));
+        let carried = run.books(125_000, 'p', "a", said, &prompt(7, 12));
+        let (released, asked) = carries(&carried);
+        assert!(!asked && released.len() == MAX_RELEASES_PER_BOOKING);
+        assert!(released.iter().all(|gone| gone.1 == Due::Ended));
+        assert!(carried.gone.is_empty());
+        assert_eq!(carried.withheld.unwrap().book_blocks, 16);
+        assert_eq!(run.state.leases.len(), 4);
+        // Asked again a second later: the ninth release rides, then the tenth session's
+        // lease goes as away. Sessions 1 and 2 are not away, so the prompt still does
+        // not fit, and it goes without once more.
+        let carried = run.books(126_000, 'p', "b", said, &prompt(7, 12));
+        assert_eq!(
+            carries(&carried),
+            (vec![("s18", Due::Ended), ("s19", Due::Away)], false)
+        );
+        assert_eq!(carried.gone.len(), 1);
+        assert_eq!(carried.withheld.unwrap().book_blocks, 14);
+        // One action of the hint is kept for the request's `cpu.retain`: a booking whose
+        // hint has room for one action releases nothing, also no lease that is away.
+        let mut run = paced(4, |_| {});
+        let now = run.at(100_000);
+        let said = words("s4", CONTINUES, None);
+        let on = (Booked::Prefill, Some(P));
+        let (config, state) = (&run.config, &mut run.state);
+        let carried = state.lease_booked_with(config, on, said, "a", &prompt(4, 4), 1, now, false);
+        assert_eq!((carried.released.len(), carried.asked), (0, None));
+        assert!(carried.withheld.is_some());
+        let carried = state.lease_booked_with(config, on, said, "b", &prompt(4, 4), 2, now, false);
+        assert_eq!(carries(&carried), (vec![("s3", Due::Away)], true));
+    }
+
+    #[test]
+    fn a_lease_whose_release_is_due_counts_in_the_book_until_a_booking_carries_it() {
+        let mut run = Timed::new(rooming("book", 12, |_| {}));
+        for session in 1..=3 {
+            let name = format!("s{session}");
+            run.turn(session * 1_000, &name, &name, &prompt(session, 4));
+        }
+        // Session 3 has ended; the release of its lease is due.
+        run.books(10_000, 'd', "z", Some(("s3", FINAL)), &prompt(3, 5));
+        let now = run.at(20_000);
+        let said = words("s4", CONTINUES, None);
+        let on = (Booked::Prefill, Some(P));
+        let (config, state) = (&run.config, &mut run.state);
+        // A booking whose hint has room for its own `cpu.retain` alone cannot carry it:
+        // the tier still holds that lease, so it counts, and the prompt does not fit.
+        let carried = state.lease_booked_with(config, on, said, "a", &prompt(4, 4), 1, now, false);
+        assert_eq!((carried.released.len(), carried.asked), (0, None));
+        assert_eq!(carried.withheld.unwrap().book_blocks, 16);
+        // A booking that carries the release counts without it, and the prompt fits.
+        let carried = state.lease_booked_with(config, on, said, "b", &prompt(4, 4), 32, now, false);
+        assert_eq!(carries(&carried), (vec![("s3", Due::Ended)], true));
+    }
+
+    #[test]
+    fn the_book_reads_the_gaps_of_the_lease_time_rule_and_keeps_them_itself_without_it() {
+        // Without `host_lease_ttl_auto` the book keeps the gaps between a session's lease
+        // requests, and the lease time stays the configured one.
+        let mut run = paced(4, |_| {});
+        assert!(!run.config.host_lease_ttl_auto);
+        let gaps = &run.state.workers[P].gaps;
+        assert_eq!((gaps.seen.len(), gaps.asked.len()), (18, 3));
+        assert_eq!(gaps.p90(), Some(secs(10)));
+        let carried = run.turn(100_000, "a1", "s1", &prompt(1, 4));
+        assert_eq!((carried.asked, carried.ttl), (Some(true), secs(300)));
+        let line = run.state.lease_line(&run.config).unwrap();
+        assert!(!line.contains("ttl_s"), "{line}");
+        assert!(line.ends_with(" book=12 p90_gap_s=10"), "{line}");
+        // A session that says it is over is forgotten there, as with that switch: the
+        // time to a request that comes later under its name is no gap.
+        run.books(101_000, 'd', "z1", Some(("s1", FINAL)), &prompt(1, 5));
+        assert_eq!(run.state.workers[P].gaps.asked.len(), 2);
+        run.turn(150_000, "b1", "s1", &prompt(1, 4));
+        assert_eq!(seen(&run.state, P), vec![10; 19]);
+        // The other rule and no rule keep no gaps without the switch.
+        for config in [rooming("worth", 12, |_| {}), leasing(1, |_| {})] {
+            let mut run = Timed::new(config);
+            run.turn(0, "a1", "s1", &prompt(1, 4));
+            run.turn(10_000, "a1", "s1", &prompt(1, 4));
+            let gaps = &run.state.workers[P].gaps;
+            assert!(gaps.seen.is_empty() && gaps.asked.is_empty());
+        }
+
+        // With the switch there is one window: each gap is in it once, the lease time
+        // follows it, and the book reads the same figures. Session 1's turns are
+        // `secs(400)` apart, so from the eighth gap on a lease gets `secs(500)`.
+        let auto = |config: &mut Config| config.host_lease_ttl_auto = true;
+        let mut run = Timed::new(rooming("book", 12, auto));
+        let mut times = Vec::new();
+        for turn in 0..9 {
+            times.push(run.turn(turn * 400_000, "a1", "s1", &prompt(1, 4)).ttl);
+        }
+        assert_eq!(times[..8], vec![secs(300); 8]);
+        assert_eq!(times[8], secs(500));
+        assert_eq!(seen(&run.state, P), vec![400; 8]);
+        let line = run.state.lease_line(&run.config).unwrap();
+        assert!(
+            line.ends_with(
+                " | prefill ttl_s 500 gaps 8 | room book withheld 0 away 0 aside 0 \
+                 | prefill tier=12(configured) book=4 p90_gap_s=400"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn with_the_lease_time_from_gaps_the_book_does_not_stand_aside() {
+        // The bookings of the test of eight gaps, to session 8's fifth request: the gaps
+        // are `secs(320)`, longer than the configured lease time.
+        let run_with = |auto: bool| {
+            let mut run = Timed::new(rooming("book", 12, |config| {
+                config.host_lease_ttl_auto = auto;
+            }));
+            for round in 0..4 {
+                run.turn(round * 320_000, "s7", "s7", &prompt(7, 1));
+                run.turn(round * 320_000 + 1_000, "s8", "s8", &prompt(8, 1));
+            }
+            for other in 1..=3 {
+                let name = format!("s{other}");
+                run.turn(1_270_000 + other * 1_000, &name, &name, &prompt(other, 4));
+            }
+            run.turn(1_280_000, "s7", "s7", &prompt(7, 1));
+            let carried = run.turn(1_281_000, "s8", "s8", &prompt(8, 1));
+            (carried, run)
+        };
+        // With the configured time the lease is shorter than the gaps, and the book stands
+        // aside: the request asks.
+        let (carried, run) = run_with(false);
+        assert_eq!((carries(&carried).1, carried.ttl), (true, secs(300)));
+        assert_eq!(run.state.leased.aside, 1);
+        // With the time from the gaps a lease lasts `secs(400)`, which is longer than the
+        // gaps: the book does not stand aside, and the request, whose block does not fit
+        // beside sessions that are not away, goes without. The gap it closes is counted
+        // once, for the lease time and for the book alike.
+        let (carried, run) = run_with(true);
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        assert_eq!((run.state.leased.aside, run.state.leased.withheld), (0, 2));
+        assert_eq!(seen(&run.state, P), vec![320; 8]);
+        assert_eq!(run.state.lease_time(&run.config, P), secs(400));
+        // Short gaps under that switch: the lease time stays the configured one, a
+        // session is away after `secs(12.5)`, and session 3's lease gives way.
+        let mut run = paced(4, |config| config.host_lease_ttl_auto = true);
+        let carried = run.books(100_000, 'p', "a4", Some(("s4", CONTINUES)), &prompt(4, 4));
+        assert_eq!(carries(&carried), (vec![("s3", Due::Away)], true));
+        assert_eq!(carried.ttl, secs(300));
+        let line = run.state.lease_line(&run.config).unwrap();
+        assert!(
+            line.ends_with(
+                " | prefill ttl_s 300 gaps 18 | room book withheld 0 away 1 aside 0 \
+                 | prefill tier=12(configured) book=12 p90_gap_s=10"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn with_two_prefill_workers_the_book_of_each_counts_its_own_leases_by_its_own_gaps() {
+        let mut config = two_prefill(0);
+        config.host_lease = true;
+        config.host_lease_room = Some("book".to_string());
+        config.host_blocks = 8;
+        config.validate().unwrap();
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        let at = |seconds: u64| start + secs(seconds);
+        // A turn of `session` with `turn` that takes the hop on prefill worker `worker`
+        // at `second` and ends it a second later: what its prefill booking carries.
+        let turn = |state: &mut State, worker: usize, session: &str, turn: &[u64], second: u64| {
+            let said = words(session, CONTINUES, None);
+            state.hop_booked(session, &[], Some(worker), None, at(second));
+            let on = (Booked::Prefill, Some(worker));
+            let now = at(second);
+            let carried = state.lease_booked_with(&config, on, said, session, turn, 32, now, false);
+            let withheld = state.hops.get(session).is_some_and(|hop| hop.withheld);
+            assert!(state.hop_finished(session));
+            let (on, now) = ((Booked::Handoff, Some(worker)), at(second + 1));
+            state.lease_booked_with(&config, on, said, session, turn, 32, now, withheld);
+            carried
+        };
+        // On the second worker sessions 1 and 2 come back every `secs(10)`; session 3 is
+        // booked there once, at `secs(2)`, and holds four blocks beside their two each.
+        for round in 0..10 {
+            turn(&mut state, 1, "s1", &prompt(1, 2), round * 10);
+            turn(&mut state, 1, "s2", &prompt(2, 2), round * 10 + 1);
+        }
+        turn(&mut state, 1, "s3", &prompt(3, 4), 2);
+        assert_eq!(
+            (seen(&state, 0), seen(&state, 1)),
+            (Vec::new(), vec![10; 18])
+        );
+        // The first worker has shown no gap. Three sessions fill its eight blocks; one
+        // more goes without there, however long the others have been away.
+        turn(&mut state, 0, "s3", &prompt(3, 4), 3);
+        turn(&mut state, 0, "s5", &prompt(5, 4), 4);
+        let carried = turn(&mut state, 0, "s6", &prompt(6, 4), 95);
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        // On the second worker session 3 would be away at `secs(105)`: its last booking
+        // there was at `secs(3)`. But a session is away by its last booking anywhere, and
+        // it was booked on the first worker at `secs(96)`: its lease on the second worker
+        // stays, and session 4 goes without.
+        turn(&mut state, 0, "s3", &prompt(3, 4), 96);
+        turn(&mut state, 1, "s1", &prompt(1, 2), 100);
+        turn(&mut state, 1, "s2", &prompt(2, 2), 101);
+        let carried = turn(&mut state, 1, "s4", &prompt(4, 4), 105);
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        // Later it is away on both. The second worker has the gaps to say so, and
+        // releases the lease it holds; the first has none.
+        turn(&mut state, 1, "s1", &prompt(1, 2), 110);
+        turn(&mut state, 1, "s2", &prompt(2, 2), 111);
+        let carried = turn(&mut state, 1, "s4", &prompt(4, 4), 115);
+        assert_eq!(carries(&carried), (vec![("s3", Due::Away)], true));
+        let carried = turn(&mut state, 0, "s6", &prompt(6, 4), 116);
+        assert_eq!(carries(&carried), (Vec::new(), false));
+        let line = state.lease_line(&config).unwrap();
+        assert!(
+            line.ends_with(
+                "| prefill tier=8(configured) book=8 p90_gap_s=-, \
+                 prefill1 tier=8(configured) book=8 p90_gap_s=10"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_room_book_says_in_the_log_what_went_without_and_which_lease_went_as_away() {
+        // A host tier of eight blocks. Sessions 1 and 2 take four each; session 3 does not
+        // fit, and no gap is known yet. Then the worker has shown eight gaps of
+        // `secs(10)`, session 1 was last booked long ago, and session 4 asks: session 1's
+        // lease goes as away on that booking, before the request's own `cpu.retain`.
+        let bookings = |shared: &Shared| {
+            hop(shared, "a1", ("s1", CONTINUES), prompt(1, 4));
+            hop(shared, "a2", ("s2", CONTINUES), prompt(2, 4));
+            hop(shared, "a3", ("s3", CONTINUES), prompt(3, 4));
+            let mut state = shared.state.lock();
+            state.workers[P].gaps.seen = (0..8).map(|_| secs(10)).collect();
+            state.leases[0].seen -= secs(100);
+            drop(state);
+            let said = Some(("s4", CONTINUES));
+            let actions = shared.booked(Some("tcp://p:1"), 1, "a4", prompt(4, 4), said);
+            assert_eq!(leased(&actions), vec![release("s1"), retain("s4")]);
+        };
+        let run = |kind: &str| {
+            let shared = unseen(rooming("book", 8, |_| {}));
+            logged(kind, || bookings(&shared))
+        };
+        // One `lease` line for each request that asked, and none for session 3's, which has
+        // its `lease-withheld` line: the blocks in the book, the tier's, and how many over.
+        assert_eq!(run("lease").len(), 3);
+        assert_eq!(
+            run("lease-withheld"),
+            [
+                "INFO message=kvcr-peer-fetch lease-withheld session=\"s3\" request_id=\"a3\" \
+              booked=prefill prompt_blocks=4 book_blocks=12 tier_blocks=8 over_blocks=4"
+            ]
+        );
+        // The release of session 1's lease: its reason, no time for which it was due, how
+        // long the session has been away, which is the `secs(100)` and what the test
+        // took, and from when a session counts as away.
+        let released = run("lease-release");
+        assert_eq!(released.len(), 1);
+        let head = "INFO message=kvcr-peer-fetch lease-release session=s1 request_id=\"a4\" \
+                    booked=prefill lease_id=kvcr-peer-fetch:s1 reason=\"away\" due_ms=0 \
+                    away_ms=100";
+        assert!(released[0].starts_with(head), "{}", released[0]);
+        assert!(released[0].ends_with(" limit_ms=12500"), "{}", released[0]);
+    }
+
+    #[test]
+    fn the_state_of_the_room_book_stays_bounded() {
+        let config = rooming("book", 4, |_| {});
+        let start = Instant::now();
+        let mut state = State::new(config.workers.len());
+        let on_prefill = (Booked::Prefill, Some(P));
+        // One session more than the bound asks, each a millisecond after the one before.
+        // The first fills the tier; the others go without, and their bookings are
+        // remembered for their gaps all the same.
+        for session in 0..=MAX_LEASES as u64 {
+            let id = format!("s{session}");
+            let said = words(&id, CONTINUES, None);
+            let now = start + Duration::from_millis(session);
+            let turn = [session, 1, 2, 3];
+            let carried =
+                state.lease_booked_with(&config, on_prefill, said, &id, &turn, 32, now, false);
+            assert_eq!(carried.asked.is_some(), session == 0);
+        }
+        let gaps = &state.workers[P].gaps;
+        assert_eq!((gaps.asked.len(), gaps.seen.len()), (MAX_LEASES, 0));
+        assert!(!gaps.asked.contains_key("s0") && gaps.asked.contains_key("s1"));
+        assert_eq!(
+            (state.leases.len(), state.leased.withheld),
+            (1, MAX_LEASES as u64)
+        );
+        // And no more gaps than the lease time rule keeps.
+        for turn in 1..=100u64 {
+            let now = start + secs(10 * turn);
+            let said = words("s1", CONTINUES, None);
+            state.lease_booked_with(
+                &config,
+                on_prefill,
+                said,
+                "r",
+                &[1, 1, 2, 3],
+                32,
+                now,
+                false,
+            );
+        }
+        assert_eq!(state.workers[P].gaps.seen.len(), LEASE_GAPS);
+        // The rule keeps nothing of what the other rule keeps.
+        assert!(state.arrived.is_empty());
+        let requests = &state.workers[P].requests;
+        assert!(requests.open.is_empty() && requests.ended.is_empty());
+    }
+
+    #[test]
+    fn the_two_rules_decide_differently_on_the_same_bookings() {
+        // A host tier of eight blocks; sessions 1 and 2 hold four each. For every booking
+        // the lease actions it carries, through the bookings as the router makes them.
+        let run = |rule: &str, turn: Vec<u64>| {
+            let shared = unseen(rooming(rule, 8, |_| {}));
+            hop(&shared, "a1", ("s1", CONTINUES), prompt(1, 4));
+            hop(&shared, "a2", ("s2", CONTINUES), prompt(2, 4));
+            let (on_prefill, on_decode) = hop(&shared, "b1", ("s1", CONTINUES), turn);
+            let later = carrier(&shared, "o");
+            (on_prefill, on_decode, later, leases(&shared))
+        };
+        let none = Vec::new;
+        // Session 1's next turn rewrote its prompt from the third block on. By worth,
+        // the session's own lease is not counted, since the request asks for that very
+        // lease: the four blocks fit beside session 2's. By the book, the tier still
+        // holds the old prompt beside the new one: ten blocks, and the request goes
+        // without `cpu.retain`.
+        let rewritten = vec![1000, 1001, 7002, 7003];
+        let by_worth = run("worth", rewritten.clone());
+        assert_eq!(by_worth.0, vec![retain("s1")]);
+        let by_book = run("book", rewritten);
+        assert_eq!(by_book.0, none());
+        // Its next turn goes on from its prompt with one block more: nine blocks by
+        // either count, and the request goes without by both. By worth the session's
+        // lease gives way after that request's hop, and the next request on the prefill
+        // worker carries its release. By the book the lease is left as it is.
+        let longer = prompt(1, 5);
+        let by_worth = run("worth", longer.clone());
+        assert_eq!(
+            (&by_worth.0, &by_worth.1, &by_worth.2),
+            (&none(), &none(), &vec![release("s1")])
+        );
+        assert_eq!(by_worth.3, vec![("s2".to_string(), P, 4, false, None)]);
+        let by_book = run("book", longer);
+        assert_eq!(
+            (&by_book.0, &by_book.1, &by_book.2),
+            (&none(), &none(), &none())
+        );
+        let both = vec![
+            ("s1".to_string(), P, 4, false, None),
+            ("s2".to_string(), P, 4, false, None),
+        ];
+        assert_eq!(by_book.3, both);
+    }
+
+    const BY_BOOK: &str = "
+        0 p a1 s1 f 100,101,102,103 = retain
+        1000 p a2 s2 f 200,201,202,203 = retain
+        2000 h a1 s1 f 100,101,102,103
+        2000 p a3 s3 f 300,301,302,303 = retain
+        3000 h a2 s2 f 200,201,202,203
+        4000 h a3 s3 f 300,301,302,303
+        5000 a a4 - - 400,401,402,403
+        6000 p a4 s4 f 400,401,402,403 = withheld
+        8000 h a4 s4 f 400,401,402,403
+        10000 p b1-1 s1 f 100,101,102,103 = retain
+        11000 p b2-1 s2 f 200,201,202,203 = retain
+        12000 h b1-1 s1 f 100,101,102,103
+        12000 p b3-1 s3 f 300,301,302,303 = retain
+        13000 h b2-1 s2 f 200,201,202,203
+        14000 h b3-1 s3 f 300,301,302,303
+        20000 p b1-2 s1 f 100,101,102,103 = retain
+        21000 p b2-2 s2 f 200,201,202,203 = retain
+        22000 h b1-2 s1 f 100,101,102,103
+        22000 p b3-2 s3 f 300,301,302,303 = retain
+        23000 h b2-2 s2 f 200,201,202,203
+        24000 h b3-2 s3 f 300,301,302,303
+        30000 p b1-3 s1 f 100,101,102,103 = retain
+        31000 p b2-3 s2 f 200,201,202,203 = retain
+        32000 h b1-3 s1 f 100,101,102,103
+        33000 h b2-3 s2 f 200,201,202,203
+        40000 p b1-4 s1 f 100,101,102,103 = retain
+        41000 p b2-4 s2 f 200,201,202,203 = retain
+        42000 h b1-4 s1 f 100,101,102,103
+        43000 h b2-4 s2 f 200,201,202,203
+        50000 p b1-5 s1 f 100,101,102,103 = retain
+        51000 p b2-5 s2 f 200,201,202,203 = retain
+        52000 h b1-5 s1 f 100,101,102,103
+        53000 h b2-5 s2 f 200,201,202,203
+        60000 p b1-6 s1 f 100,101,102,103 = retain
+        61000 p b2-6 s2 f 200,201,202,203 = retain
+        62000 h b1-6 s1 f 100,101,102,103
+        63000 h b2-6 s2 f 200,201,202,203
+        70000 p b1-7 s1 f 100,101,102,103 = retain
+        71000 p b2-7 s2 f 200,201,202,203 = retain
+        72000 h b1-7 s1 f 100,101,102,103
+        73000 h b2-7 s2 f 200,201,202,203
+        80000 p b1-8 s1 f 100,101,102,103 = retain
+        81000 p b2-8 s2 f 200,201,202,203 = retain
+        82000 h b1-8 s1 f 100,101,102,103
+        83000 h b2-8 s2 f 200,201,202,203
+        90000 p b1-9 s1 f 100,101,102,103 = retain
+        91000 p b2-9 s2 f 200,201,202,203 = retain
+        92000 h b1-9 s1 f 100,101,102,103
+        93000 h b2-9 s2 f 200,201,202,203
+        95000 p b4 s4 f 400,401,402,403 = release s3 away, retain
+        97000 h b4 s4 f 400,401,402,403
+        100000 p b1-10 s1 f 100,101,102,103 = retain
+        101000 p b2-10 s2 f 200,201,202,203 = retain
+        102000 h b1-10 s1 f 100,101,102,103
+        103000 h b2-10 s2 f 200,201,202,203
+        105000 p c3 s3 f 300,301,302,303 = withheld
+        107000 h c3 s3 f 300,301,302,303
+        110000 p b1-11 s1 f 100,101,102,103 = retain
+        111000 p b2-11 s2 f 200,201,202,203 = retain
+        112000 h b1-11 s1 f 100,101,102,103
+        113000 h b2-11 s2 f 200,201,202,203
+        115000 p c4 s4 f 400,401,450,451 = withheld
+        116000 d t4 s4 t 400,401,402,403,404
+        117000 h c4 s4 f 400,401,450,451
+        120000 p b1-12 s1 f 100,101,102,103 = retain
+        121000 p b2-12 s2 f 200,201,202,203 = retain
+        122000 h b1-12 s1 f 100,101,102,103
+        123000 h b2-12 s2 f 200,201,202,203
+        130000 p b1-13 s1 f 100,101,102,103 = retain
+        131000 p b2-13 s2 f 200,201,202,203 = retain
+        132000 h b1-13 s1 f 100,101,102,103
+        133000 h b2-13 s2 f 200,201,202,203
+        135000 p a5 s5 f 500,501,502,503,504,505,506,507,508,509,510,511 = release s4 away, withheld
+        137000 h a5 s5 f 500,501,502,503,504,505,506,507,508,509,510,511
+        141000 p n2 s2 - 200,201,202,203,204
+        142000 p f1 s1 f 100,101,102,103 = retain
+        180000 p a6 s6 f 600,601,602,603,604,605,606,607 = withheld
+        181000 h f1 s1 f 100,101,102,103
+        182000 h a6 s6 f 600,601,602,603,604,605,606,607
+        182000 h n2 s2 - 200,201,202,203,204
+        183000 p g2 s2 f 200,201,202,203,204 = retain
+        185000 h g2 s2 f 200,201,202,203,204
+        186000 p w2 s2 t 200,201,202,203,204,205
+        188000 h w2 s2 t 200,201,202,203,204,205
+        190000 p b6 s6 f 600,601,602,603,604,605,606,607 = release s2 ended, retain
+        192000 h b6 s6 f 600,601,602,603,604,605,606,607
+        193000 d z0 - - 9201
+        194000 d y9 s9 - 900,901,902,903
+        195000 d k1 s1 - 100,101,9301
+        196000 d m1 s1 - 100,101,102,103,104
+        197000 d p1 s1 f 100,101,102,103,104,105
+        240000 p a7 s7 f 700,701,702,703 = release s6 away, retain
+        242000 h a7 s7 f 700,701,702,703
+        800000 p o1 - - 9101,9102
+        802000 h o1 - - 9101,9102
+        810000 p a11 s11 f 1100 = retain
+        811000 p a12 s12 f 1101 = retain
+        812000 h a11 s11 f 1100
+        812000 p a13 s13 f 1102 = retain
+        813000 h a12 s12 f 1101
+        813000 p a14 s14 f 1103 = retain
+        814000 h a13 s13 f 1102
+        814000 p a15 s15 f 1104 = retain
+        815000 h a14 s14 f 1103
+        815000 p a16 s16 f 1105 = retain
+        816000 h a15 s15 f 1104
+        816000 p a17 s17 f 1106 = retain
+        817000 h a16 s16 f 1105
+        817000 p a18 s18 f 1107 = retain
+        818000 h a17 s17 f 1106
+        818000 p a19 s19 f 1108 = retain
+        819000 h a18 s18 f 1107
+        819000 p a20 s20 f 1109 = retain
+        820000 h a19 s19 f 1108
+        820000 d z11 s11 t 1100,77
+        821000 h a20 s20 f 1109
+        821000 d z12 s12 t 1101,77
+        822000 d z13 s13 t 1102,77
+        823000 d z14 s14 t 1103,77
+        824000 d z15 s15 t 1104,77
+        825000 d z16 s16 t 1105,77
+        826000 d z17 s17 t 1106,77
+        827000 d z18 s18 t 1107,77
+        828000 d z19 s19 t 1108,77
+        900000 p a21 s21 f 2100,2101,2102,2103,2104,2105,2106,2107,2108,2109,2110,2111 = release s11 ended, release s12 ended, release s13 ended, release s14 ended, release s15 ended, release s16 ended, release s17 ended, release s18 ended, withheld
+        902000 h a21 s21 f 2100,2101,2102,2103,2104,2105,2106,2107,2108,2109,2110,2111
+        905000 p b21 s21 f 2100,2101,2102,2103,2104,2105,2106,2107,2108,2109,2110,2111 = release s19 ended, release s20 away, retain
+        907000 h b21 s21 f 2100,2101,2102,2103,2104,2105,2106,2107,2108,2109,2110,2111
+        1300000 p x30-0 s30 f 3000,3001,3002,3003,3004,3005 = retain
+        1301000 p x31-0 s31 f 3100,3101,3102,3103,3104,3105 = retain
+        1302000 h x30-0 s30 f 3000,3001,3002,3003,3004,3005
+        1303000 h x31-0 s31 f 3100,3101,3102,3103,3104,3105
+        1620000 p x30-1 s30 f 3000,3001,3002,3003,3004,3005 = retain
+        1621000 p x31-1 s31 f 3100,3101,3102,3103,3104,3105 = retain
+        1622000 h x30-1 s30 f 3000,3001,3002,3003,3004,3005
+        1623000 h x31-1 s31 f 3100,3101,3102,3103,3104,3105
+        1940000 p x30-2 s30 f 3000,3001,3002,3003,3004,3005 = retain
+        1941000 p x31-2 s31 f 3100,3101,3102,3103,3104,3105 = retain
+        1942000 h x30-2 s30 f 3000,3001,3002,3003,3004,3005
+        1943000 h x31-2 s31 f 3100,3101,3102,3103,3104,3105
+        2260000 p x30-3 s30 f 3000,3001,3002,3003,3004,3005 = retain
+        2261000 p x31-3 s31 f 3100,3101,3102,3103,3104,3105 = retain
+        2262000 h x30-3 s30 f 3000,3001,3002,3003,3004,3005
+        2263000 h x31-3 s31 f 3100,3101,3102,3103,3104,3105
+        2580000 p x30-4 s30 f 3000,3001,3002,3003,3004,3005 = retain
+        2581000 p x31-4 s31 f 3100,3101,3102,3103,3104,3105 = retain
+        2582000 h x30-4 s30 f 3000,3001,3002,3003,3004,3005
+        2583000 h x31-4 s31 f 3100,3101,3102,3103,3104,3105
+        2590000 p a32 s32 f 3200,3201,3202,3203,3204,3205,3206,3207,3208,3209,3210,3211 = retain
+        2592000 h a32 s32 f 3200,3201,3202,3203,3204,3205,3206,3207,3208,3209,3210,3211
+    ";
+
+    #[test]
+    fn the_plugin_keeps_the_room_book_as_the_reference_does() {
+        // A sequence made to pass through every branch of the reference's rule, on a host
+        // tier of twelve blocks with leases of `secs(300)`.
+        let events = recorded(BY_BOOK);
+        let config = rooming("book", 12, |_| {});
+        assert_eq!(differing(&config, &events), Vec::<String>::new());
+        // The sequence does decide something: these are in it.
+        assert_eq!(events.len(), 150);
+        assert!(decisions(&events, "withheld") >= 4);
+        assert_eq!(decisions(&events, "release s3 away, retain"), 1);
+        assert_eq!(decisions(&events, "release s4 away, withheld"), 1);
+        let both = "release s19 ended, release s20 away, retain";
+        assert_eq!(decisions(&events, both), 1);
+        // Under the other word, and under none, the plugin decides otherwise on it, as it
+        // does under this word on the other rule's sequence.
+        assert!(!differing(&rooming("worth", 12, |_| {}), &events).is_empty());
+        assert!(!differing(&leasing(1, |_| {}), &events).is_empty());
+        assert!(!differing(&config, &recorded(BY_WORTH)).is_empty());
     }
 }
