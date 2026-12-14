@@ -416,6 +416,13 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   the turn computes its prompt again. The plugin's `leases` line counts such leases under
   `lapsed`: a count that keeps growing while the sessions are alive says that
   `ANNOUNCE_TTL_MS` is too short for the load. This was seen on GPUs (below).
+- A longer time is not a safe default either. In a trial with outputs at their recorded
+  length, a lease well beyond the longest gap cost nothing where the host memory was
+  ample, and cost output where it was short: leases that outlive their use hold room that
+  the other sessions need, and more prompts were computed again. So set
+  `ANNOUNCE_TTL_MS` a little above the gaps between a session's turns under the load at
+  hand, which the times of the plugin's `lease` lines show, and no higher than that where
+  memory is short.
 - A release needs a later request on the same prefill worker to carry it. On an idle
   worker it waits, and the lease ends by its time.
 - The plugin does not use the next turn's size or the reuse limit here: a request that says
