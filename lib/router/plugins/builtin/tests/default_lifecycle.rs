@@ -345,6 +345,88 @@ worker_selection:
     );
 }
 
+/// With reuse retention, one committed fetch can have different decisions within its suffix.
+#[tokio::test]
+async fn kv_fetch_reuse_counts_local_bookings_and_marks_only_remote_blocks() {
+    let (service, _policy_file) = kvcr_service(
+        r#"
+worker_selection:
+  aggregated:
+    type: kvcr
+    parameters: {shared_cache_multiplier: 0.5}
+    hints:
+      - type: kv_fetch
+        parameters: {retention: reuse, min_additional_blocks: 7}
+"#,
+    )
+    .await;
+    // Worker 1 reuses four local blocks without fetching anything.
+    for id in ["local-1", "local-2", "local-3"] {
+        let mut request = prompt_request(id);
+        request.prompt.token_ids.as_mut().unwrap().truncate(4 * 4);
+        request.pinned_worker = Some(WorkerWithDpRank::new(1, 0));
+        let response = service.select_and_reserve(request).await.unwrap();
+        assert!(response.kv_hint.is_none());
+    }
+
+    // The index still has only the first two blocks on worker 2. Its committed fetch must
+    // survive the seven-block threshold even though only six blocks come from worker 1.
+    let hashes = prompt_hashes();
+    for (id, expected) in [
+        ("first", vec![(true, &hashes[2..])]),
+        ("second", vec![(true, &hashes[2..4]), (false, &hashes[4..])]),
+    ] {
+        let mut request = prompt_request(id);
+        request.pinned_worker = Some(WorkerWithDpRank::new(2, 0));
+        let response = service.select_and_reserve(request).await.unwrap();
+        let actions = response.kv_hint.unwrap().actions;
+        assert_eq!(actions.len(), 1 + expected.len(), "{id}");
+        assert_eq!(actions[0].action_type, "kv.fetch");
+        assert_eq!(actions[0].action_version, "1.0");
+        assert_eq!(
+            serde_json::to_value(&actions[0].payload).unwrap(),
+            serde_json::json!({
+                "source_control_endpoint": "tcp://worker-1:9000",
+                "block_hashes": hashes,
+            })
+        );
+        // The first copy leaves ties with the existing holder. On the second, only blocks
+        // 4..8 have seen more demand at worker 2, so KVCR must clear their previous marks.
+        for (no_retain, blocks) in expected {
+            assert!(
+                actions[1..].iter().any(|action| {
+                    action.action_type == "kv.no_retain"
+                        && action.action_version == "1.0"
+                        && action.payload["no_retain"] == no_retain
+                        && action.payload["block_hashes"] == serde_json::json!(blocks)
+                }),
+                "{id}: {actions:?}"
+            );
+        }
+    }
+
+    // GPU admission makes the next bookings local. The first two bring worker 2
+    // level with worker 1 and then ahead. Only the next booking sees that lead.
+    store_prefix(&service, 2, 8).await;
+    for id in ["behind", "tied", "ahead", "cleared"] {
+        let mut request = prompt_request(id);
+        request.pinned_worker = Some(WorkerWithDpRank::new(2, 0));
+        let hint = service.select_and_reserve(request).await.unwrap().kv_hint;
+        if id == "ahead" {
+            let actions = hint.unwrap().actions;
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].action_type, "kv.no_retain");
+            assert_eq!(actions[0].payload["no_retain"], false);
+            assert_eq!(
+                actions[0].payload["block_hashes"],
+                serde_json::json!(&hashes[2..4])
+            );
+        } else {
+            assert!(hint.is_none(), "{id}: {hint:?}");
+        }
+    }
+}
+
 /// `kvcr` commits copies, so its role needs a hint that sends them: the default `kv_fetch` when the
 /// entry lists no `hints`, or a listed `kv_fetch`. Listing `hints` without one fails the
 /// partition's setup, and the worker can't be scheduled, with the reason naming the fix.

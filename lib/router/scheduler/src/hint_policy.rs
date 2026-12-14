@@ -24,7 +24,7 @@ mod tests;
 use std::sync::Arc;
 
 use crate::identity::RoutingPartitionRef;
-use crate::kv_hints::{KvCopyLocations, KvCopySource};
+use crate::kv_hints::{KvCopyLocations, KvCopySource, KvTransferCandidates};
 use crate::types::SessionContext;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_router_protocol::worker_type::WorkerType;
@@ -43,8 +43,8 @@ use runtime::BookedCopy;
 /// tasks, and must be bounded: no I/O, awaits, or unbounded index traversal.
 pub trait HintPolicy: Send + Sync + 'static {
     /// Router data this policy reads, from the documented [`WorkerInputs`] list. Reading
-    /// [`WorkerInputs::KV_COPY`] provides [`HintContext::kv_copy_source`]. The router rejects
-    /// a policy that declares any other input, which [`HintContext`] can't serve.
+    /// [`WorkerInputs::KV_COPY`] provides [`HintContext::kv_copy_source`] and
+    /// [`HintContext::kv_transfer_candidates`]. The router rejects any other input.
     fn required_worker_inputs(&self) -> WorkerInputs {
         WorkerInputs::NONE
     }
@@ -76,6 +76,7 @@ pub struct HintContext<'a> {
     pub(crate) session_context: Option<&'a SessionContext>,
     pub(crate) committed_kv_copy: Option<&'a BookedCopy<'a>>,
     pub(crate) kv_copy_source: Option<&'a BookedCopy<'a>>,
+    pub(crate) kv_transfer_candidates: Option<&'a KvTransferCandidates>,
 }
 
 impl<'a> HintContext<'a> {
@@ -117,6 +118,14 @@ impl<'a> HintContext<'a> {
     /// `router_hint` and the KV index keeps the request's block chain.
     pub fn kv_copy_source(&self) -> Option<&'a KvCopySource> {
         self.kv_copy_source.map(BookedCopy::copy)
+    }
+
+    /// The indexer's retained chain and coverage, including local matches on bookings without
+    /// a copy. Only available to readers of [`WorkerInputs::KV_COPY`]. A replayed commitment
+    /// keeps just its chain and snapshot. These are routing IDs. Use [`Self::kv_copy_locations`]
+    /// for the native hashes to send to an engine.
+    pub fn kv_transfer_candidates(&self) -> Option<&'a KvTransferCandidates> {
+        self.kv_transfer_candidates
     }
 
     /// Where the blocks of `copy`, from [`Self::committed_kv_copy`] or [`Self::kv_copy_source`],

@@ -451,3 +451,26 @@ fn resolution_reports_unknown_types_and_invalid_parameters() {
         );
     }
 }
+
+#[test]
+fn kv_fetch_rejects_invalid_or_inactive_reuse_settings() {
+    let mut registry = RouterPluginRegistry::default();
+    registry.register_builtin_hint_policies().unwrap();
+    for parameters in [
+        "{retention: typo}",
+        "{retention: reuse, reuse_window_blocks: 0}",
+        "{reuse_window_blocks: 12}",
+        "{retention: reuse, min_additional_blocks: 0}",
+    ] {
+        let (config, _file) = config_with(&format!(
+            "worker_selection:\n  aggregated:\n    type: kvcr\n    hints:\n      - type: kv_fetch\n        parameters: {parameters}\n"
+        ));
+        assert!(
+            matches!(
+                registry.resolve_hint_policies(&config),
+                Err(HintPolicyRegistryError::Provider { .. })
+            ),
+            "{parameters}"
+        );
+    }
+}

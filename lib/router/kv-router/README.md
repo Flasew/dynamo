@@ -47,6 +47,50 @@ assert!(scores.scores.is_empty());
 For end-to-end routing, build a `SelectionService` with `SelectionServiceBuilder`; in-tree hosts
 reach the kernel and stage types through each owner's `host` module.
 
+## Reuse-aware KVCR retention
+
+To limit duplicate DRAM deposits on peer fetches, pass this policy file to the
+frontend with `--router-mode kv --router-policy-config policy.yaml`. For
+disaggregated serving, put the same `hints` under the `prefill` role.
+
+```yaml
+worker_selection:
+  aggregated:
+    type: kvcr
+    hints:
+      - type: kv_fetch
+        parameters:
+          retention: reuse
+          reuse_window_blocks: 65536
+```
+
+`retention` is a Dynamo hint-policy parameter. Omit it for the existing fetch-only
+behavior. Use a local KV event index, workers advertising `router_hint`, and a
+KVCR build with [`kv.no_retain@1.0`](https://github.com/ai-dynamo/kvcr/blob/0556930ddc14a45220708a011568aba8f0321676/docs/design_overview.md).
+KVCR needs a key adapter and a managed DRAM tier for this rule to affect deposits.
+The Python vLLM worker preserves all actions and 64-bit block IDs. The vLLM gRPC
+sidecar can drop actions with IDs that cannot be represented exactly as doubles.
+
+Worker selection still balances load and chooses the transfer source. On each
+booking, the router counts local prefix hits and requested remote blocks at the
+destination rank. These are demand estimates, before transfer completion. The
+window covers the last 65,536 block uses by default, separately for each routing
+partition on each router replica. Set `reuse_window_blocks` to a positive integer
+to change it. A replayed reservation sees only the retained copy information.
+
+The router compares **prior** use counts for each fetched block. It sends one
+root-aligned `kv.fetch` and groups the missing suffix into `kv.no_retain` actions.
+Cold blocks and ties favor the existing holder. The destination skips optional
+deposits unless it has more uses than every other indexed holder of that block.
+For example, a source with three uses beats a destination with one. If the
+destination reaches four uses, the next booking clears its mark, even on a local hit.
+This allows normal admission. It never evicts a source or an existing replica.
+
+KVCR marks persist across requests. The router queues clears for expired entries
+until the same rank is booked again, keeping up to two windows of expired marks.
+Clears are best effort. A restart, missed hint or long-idle rank can leave stale
+marks. Start comparisons with clean KVCR state as well as a fresh router.
+
 ## Writing a Plugin
 
 A statically linked worker-selection policy or request classifier depends on this crate alone and imports the module for its kind: `dynamo_kv_router::plugins::worker_selection::*` or `dynamo_kv_router::plugins::request_classifier::*`. Each lists every contract, signal view, identity type, and registry type that kind of plugin names (`tests/plugin_api.rs` is a policy and a classifier written against them). The path says how stable a name is: the plugin API or `experimental`.

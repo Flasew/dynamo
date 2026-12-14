@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use super::{Commitments, HintContext, HintPolicy};
-use crate::kv_hints::{KvCopyLocations, KvCopySource, KvHint};
+use crate::kv_hints::{KvCopyLocations, KvCopySource, KvHint, KvTransferCandidates};
 use crate::types::SessionContext;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_worker_selection::WorkerInputs;
@@ -75,6 +75,7 @@ pub(crate) struct HintInputs<'a> {
     pub(crate) committed_kv_copy: Option<BookedCopy<'a>>,
     /// The booked worker's best copy source, when the selection committed none.
     pub(crate) kv_copy_source: Option<BookedCopy<'a>>,
+    pub(crate) kv_transfer_candidates: Option<&'a KvTransferCandidates>,
 }
 
 impl HintInputs<'_> {
@@ -86,6 +87,9 @@ impl HintInputs<'_> {
             isl_tokens: self.isl_tokens,
             block_size: self.block_size,
             session_context: self.session_context,
+            kv_transfer_candidates: self
+                .kv_transfer_candidates
+                .filter(|_| slot.reads_copy_source),
             committed_kv_copy: self
                 .committed_kv_copy
                 .as_ref()

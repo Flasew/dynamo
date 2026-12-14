@@ -434,6 +434,7 @@ fn inputs<'a>() -> HintInputs<'a> {
         session_context: None,
         committed_kv_copy: None,
         kv_copy_source: None,
+        kv_transfer_candidates: None,
     }
 }
 
@@ -664,6 +665,10 @@ fn copy_accessors_follow_each_policys_declarations() {
             &self,
             context: &HintContext<'_>,
         ) -> Result<Vec<KvHintAction>, HintPolicyError> {
+            assert_eq!(
+                context.kv_transfer_candidates().is_some(),
+                self.0.contains(WorkerInputs::KV_COPY)
+            );
             let copy = context.committed_kv_copy().or(context.kv_copy_source());
             let Some(copy) = copy else {
                 return Ok(Vec::new());
@@ -710,6 +715,7 @@ fn copy_accessors_follow_each_policys_declarations() {
     assert_eq!(locations.as_ref().map(|l| l.local_prefix_blocks()), Some(1));
     let inputs = HintInputs {
         kv_copy_source: Some(BookedCopy::new(source, locations)),
+        kv_transfer_candidates: Some(&candidates),
         ..inputs()
     };
     let policies = [

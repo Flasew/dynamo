@@ -7,13 +7,17 @@
 //! this policy sends that copy. The router drops a committed copy whose source left before the
 //! booking, with a warning, so this policy never sees it. Otherwise it fetches best effort from
 //! the booked worker's copy source when the fetch adds at least `min_additional_blocks`, and
-//! skips a fetch whose source has become unreachable.
+//! skips a fetch whose source has become unreachable. Opting into `retention: reuse` adds
+//! per-block retention advice without changing which transfers the router sends.
+
+mod reuse;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dynamo_kv_hints::KvSourceLocationsPayload;
-use dynamo_scheduler::KvCopySource;
+use dynamo_scheduler::KvCopyLocations;
+use reuse::Reuse;
 
 use super::{
     Commitments, HintContext, HintHost, HintPolicy, HintPolicyConstructor, HintPolicyError,
@@ -52,23 +56,35 @@ fn fetch_action(payload: KvSourceLocationsPayload) -> KvHintAction {
 }
 
 #[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Retention {
+    Default,
+    Reuse,
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct Parameters {
     /// Blocks a best-effort fetch must add beyond the booked worker's device and host-pinned
     /// prefix. Committed copies are always sent.
     min_additional_blocks: usize,
+    retention: Retention,
+    reuse_window_blocks: Option<std::num::NonZeroUsize>,
 }
 
 impl Default for Parameters {
     fn default() -> Self {
         Self {
             min_additional_blocks: 1,
+            retention: Retention::Default,
+            reuse_window_blocks: None,
         }
     }
 }
 
 struct KvFetch {
     min_additional_blocks: usize,
+    reuse: Option<Reuse>,
 }
 
 impl HintPolicy for KvFetch {
@@ -83,34 +99,41 @@ impl HintPolicy for KvFetch {
     }
 
     fn build_hints(&self, context: &HintContext<'_>) -> Result<Vec<KvHintAction>, HintPolicyError> {
-        // The selection's cost assumed this copy: always send it.
-        if let Some(copy) = context.committed_kv_copy() {
-            return Ok(vec![kvcr_fetch(context, copy)?]);
+        // Only a best-effort copy may be skipped for size or reachability.
+        let fetch = if let Some(copy) = context.committed_kv_copy() {
+            let locations = context
+                .kv_copy_locations(copy)
+                .ok_or_else(|| HintPolicyError::new("the copy source is no longer reachable"))?;
+            Some((copy.source(), locations))
+        } else {
+            context
+                .kv_copy_source()
+                .filter(|source| source.additional_blocks() >= self.min_additional_blocks)
+                .and_then(|copy| context.kv_copy_locations(copy).map(|l| (copy.source(), l)))
+        };
+        let mut actions = fetch
+            .map(|(_, locations)| vec![kvcr_fetch(locations)])
+            .unwrap_or_default();
+        if let Some(reuse) = &self.reuse {
+            reuse.append_hints(
+                context.worker(),
+                context.kv_transfer_candidates(),
+                fetch,
+                &mut actions,
+            );
         }
-        // Otherwise send a fetch only when it adds enough blocks.
-        Ok(context
-            .kv_copy_source()
-            .filter(|source| source.additional_blocks() >= self.min_additional_blocks)
-            .and_then(|source| kvcr_fetch(context, source).ok())
-            .into_iter()
-            .collect())
+        Ok(actions)
     }
 }
 
 /// Encode a copy as KVCR's `kv.fetch` action.
-fn kvcr_fetch(
-    context: &HintContext<'_>,
-    copy: &KvCopySource,
-) -> Result<KvHintAction, HintPolicyError> {
-    let locations = context
-        .kv_copy_locations(copy)
-        .ok_or_else(|| HintPolicyError::new("the copy source is no longer reachable"))?;
-    Ok(fetch_action(KvSourceLocationsPayload {
+fn kvcr_fetch(locations: &KvCopyLocations<'_>) -> KvHintAction {
+    fetch_action(KvSourceLocationsPayload {
         source_control_endpoint: locations.source_address().to_string(),
         // kv.fetch@1.0 wants every hash from block 0 through the source's prefix; the target
         // fetches what it lacks.
         block_hashes: locations.chain()[..locations.source_prefix_blocks()].to_vec(),
-    }))
+    })
 }
 
 /// Register `kv_fetch` on by default under the `kvcr` worker-selection policy, so a `kvcr` role
@@ -123,15 +146,29 @@ pub(crate) fn register(registry: &mut RouterPluginRegistry) -> Result<(), HintPo
         Arc::new(|parameters| {
             let Parameters {
                 min_additional_blocks,
+                retention,
+                reuse_window_blocks,
             } = parameters.deserialize()?;
             if min_additional_blocks == 0 {
                 return Err(HintPolicyProviderError::new(
                     "min_additional_blocks must be at least 1",
                 ));
             }
-            Ok(HintPolicyConstructor::shared(KvFetch {
-                min_additional_blocks,
-            }))
+            match retention {
+                Retention::Default if reuse_window_blocks.is_some() => Err(
+                    HintPolicyProviderError::new("reuse_window_blocks requires retention: reuse"),
+                ),
+                Retention::Default => Ok(HintPolicyConstructor::shared(KvFetch {
+                    min_additional_blocks,
+                    reuse: None,
+                })),
+                Retention::Reuse => Ok(HintPolicyConstructor::new(move |_, _, _| {
+                    Arc::new(KvFetch {
+                        min_additional_blocks,
+                        reuse: Some(Reuse::new(reuse_window_blocks.map_or(65_536, |n| n.get()))),
+                    })
+                })),
+            }
         }),
         [HintHost::worker_selection(KVCR_POLICY_TYPE)],
     )

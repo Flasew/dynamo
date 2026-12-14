@@ -118,6 +118,7 @@ pub(super) fn booking_hint(
         block_size: entry.block_size,
         worker_accepts_hints,
         session_context: booking.session_context,
+        kv_transfer_candidates: booking.kv_transfer_candidates,
         committed_kv_copy,
         kv_copy_source,
     };
