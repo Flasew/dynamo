@@ -437,7 +437,14 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   memory is short that costs output as a time set too high does (the point above). The
   plugin's `leases` line shows the time in use and the number of gaps it rests on. The
   rule comes from a simulation of the hold and is covered by the plugin's unit tests. It
-  was not measured on GPUs, and it is off unless asked for.
+  was tried on GPUs in one direction: with outputs at their recorded length, on a load
+  whose gaps exceeded `ANNOUNCE_TTL_MS`, a hold with the switch gave the output of a hold
+  whose time had been set by hand above the longest gap. The leases asked for before
+  enough gaps were known had `ANNOUNCE_TTL_MS`, some of them ended before their turn, and
+  the median time to first token was a little longer than with the time set by hand. The
+  other direction, a gap that shrinks where host memory is short, was not measured. Use
+  the switch where the gaps of the load are not known beforehand or change with the load.
+  It is off unless asked for.
 - A release needs a later request on the same prefill worker to carry it. On an idle
   worker it waits, and the lease ends by its time.
 - The plugin does not use the next turn's size or the reuse limit here: a request that says
