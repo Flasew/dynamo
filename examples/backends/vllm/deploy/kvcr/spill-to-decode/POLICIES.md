@@ -430,10 +430,14 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   prefill worker, and never for less than `ANNOUNCE_TTL_MS`, which stays the time while
   few gaps are known. A gap that grows with the outputs or with the number of sessions is
   then followed without a time set by hand. A time that was set too high stays as it is:
-  the switch only lengthens a lease. The plugin's `leases` line shows the time in use and
-  the number of gaps it rests on. The rule comes from a simulation of the hold and is
-  covered by the plugin's unit tests. It was not measured on GPUs, and it is off unless
-  asked for.
+  the switch only lengthens a lease. It follows a gap that grows sooner than one that
+  shrinks: the time goes up as soon as seven of the last 64 gaps on a prefill worker are
+  long, and comes down only when fewer than seven of them are left, which can take 58
+  more gaps there. Until then the leases are longer than the load needs, and where host
+  memory is short that costs output as a time set too high does (the point above). The
+  plugin's `leases` line shows the time in use and the number of gaps it rests on. The
+  rule comes from a simulation of the hold and is covered by the plugin's unit tests. It
+  was not measured on GPUs, and it is off unless asked for.
 - A release needs a later request on the same prefill worker to carry it. On an idle
   worker it waits, and the lease ends by its time.
 - The plugin does not use the next turn's size or the reuse limit here: a request that says

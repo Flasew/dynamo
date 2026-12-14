@@ -15463,4 +15463,77 @@ mod tests {
             "live 1 asking 1 due 0 | asked 9 renewed 0 released 0 kept 0 lapsed 8 forgotten 0";
         assert_eq!(line, format!("{counted} | prefill ttl_s {ttl_s} gaps 8"));
     }
+
+    #[test]
+    fn with_two_prefill_workers_a_lease_ends_by_its_own_workers_time_and_a_session_ends_on_both() {
+        let mut config = two_prefill(0);
+        config.host_lease = true;
+        config.host_lease_ttl_auto = true;
+        config.validate().unwrap();
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        let at = |seconds: u64| start + secs(seconds);
+        // Until when the plugin keeps the lease of a session on a worker, and the time it
+        // counts with.
+        let kept = |state: &State, session: &str, worker: usize| {
+            let held = |lease: &&Lease| lease.session == session && lease.worker == worker;
+            let lease = state.leases.iter().find(held);
+            lease.map(|lease| (lease.until, lease.ttl))
+        };
+        // The first prefill worker has shown eight gaps of `secs(400)`, the second none: a
+        // lease gets `secs(500)` on the first and the configured five minutes on the second.
+        asks(&mut state, &config, "s1", 0, at(0));
+        spaced(&mut state, &config, ("s1", 0), at(0), &[400_000; 8]);
+        // Session 2 has a request in its hop on each of them, the second worker's first.
+        assert_eq!(asks(&mut state, &config, "s2", 1, at(3_300)), secs(300));
+        assert_eq!(asks(&mut state, &config, "s2", 0, at(3_310)), secs(500));
+        // Each request ends, and its lease is kept for the time that the `cpu.retain` on
+        // its own worker carried, not for the time of the session's lease on the other.
+        ends(&mut state, &config, "s2", 0, at(3_320));
+        ends(&mut state, &config, "s2", 1, at(3_330));
+        assert_eq!(kept(&state, "s2", 0), Some((at(3_820), secs(500))));
+        assert_eq!(kept(&state, "s2", 1), Some((at(3_630), secs(300))));
+        // Both workers remember when the session last asked there, until a request says
+        // that the session is over: then neither does.
+        let known =
+            |state: &State, worker: usize| state.workers[worker].gaps.asked.contains_key("s2");
+        assert!(known(&state, 0) && known(&state, 1));
+        let last = words("s2", FINAL, None);
+        state.lease_booked(
+            &config,
+            (Booked::Decode, None),
+            last,
+            "f",
+            &[1],
+            32,
+            at(3_400),
+        );
+        assert!(!known(&state, 0) && !known(&state, 1));
+        assert!(state.workers[0].gaps.asked.contains_key("s1"));
+    }
+
+    #[test]
+    fn a_booking_that_carries_no_cpu_retain_closes_no_gap() {
+        let config = gauging(|_| {});
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        let at = |seconds: u64| start + secs(seconds);
+        let said = words("s1", CONTINUES, None);
+        let on_prefill = (Booked::Prefill, Some(P));
+        asks(&mut state, &config, "s1", P, at(0));
+        // A request that says `false` whose hint has no room for a lease action, and one
+        // whose prompt has no full block: neither carries `cpu.retain`, so neither closes a
+        // gap, and neither is the booking from which the next gap is counted.
+        let carried = state.lease_booked(&config, on_prefill, said, "full", &[1], 0, at(400));
+        assert_eq!((carried.asked, seen(&state, P)), (None, vec![]));
+        let carried = state.lease_booked(&config, on_prefill, said, "short", &[], 32, at(500));
+        assert_eq!((carried.asked, seen(&state, P)), (None, vec![]));
+        // So does a request of the session that says nothing.
+        let silent = words("s1", None, None);
+        let carried = state.lease_booked(&config, on_prefill, silent, "silent", &[1], 32, at(600));
+        assert_eq!((carried.asked, seen(&state, P)), (None, vec![]));
+        // The next request that carries one closes the gap since the last that did.
+        asks(&mut state, &config, "s1", P, at(900));
+        assert_eq!(seen(&state, P), vec![900]);
+    }
 }

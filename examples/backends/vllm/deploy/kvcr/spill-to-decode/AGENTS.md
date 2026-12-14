@@ -378,8 +378,10 @@ One preset more, `hold-on-announcement`, uses `x-dynamo-session-final` with no p
 prefill worker's own host tier holds what a request that said `false` loaded from it and
 stored in it under a lease (`cpu.retain`, an action of vLLM's host tier), and the lease is
 released when the session says `true` or its announced turn has come. It takes the settings
-of `no-hints` and `ANNOUNCE_TTL_MS`, is named in `POLICIES` like a harness preset, and needs
-vLLM's retention leases, which vLLM 0.35.0 has (POLICIES.md, section 3,
+of `no-hints`, `ANNOUNCE_TTL_MS` and, optionally, `ANNOUNCE_TTL_AUTO` (1: the plugin takes
+the time of a lease from the gaps between a session's lease requests that it sees, and
+`ANNOUNCE_TTL_MS` is the least time), is named in `POLICIES` like a harness preset, and
+needs vLLM's retention leases, which vLLM 0.35.0 has (POLICIES.md, section 3,
 "Hold on announcement").
 
 What to check, beyond section 12:
