@@ -361,6 +361,8 @@ host tier, there is no pool, and nothing is copied between workers.
 | `host_lease` | `hold-on-announcement` | A request that said `false` carries `cpu.retain` at its prefill booking, with a lease name made from the session ID, the same on every request of the session. The host tier grants the lease when the request ends; a later request of the session that says `false` renews it, which keeps what it holds, adds what that request saw and starts its time anew. The lease is released at the decode booking of a request that says `true`, and at the decode booking of a request of the session that starts with the leased prompt and says nothing. The host tier takes an action from a request only, so a release rides on the next request assigned to that prefill worker, whatever its session, at most eight on one request, and never on a request of the session itself: the tier would apply it before that request has read its prompt. A request of the session that reaches the prefill worker before the release was sent, or that says `false`, takes the release back. A turn that its decode worker prefills itself cannot renew a lease: if it says `false` the lease stays as it is. |
 | `host_lease_ttl_ms` | `hold-on-announcement`, from `ANNOUNCE_TTL_MS` | How long the host tier keeps a lease after the request that last asked for it has ended; 300000 when unset, at most 3600000. It ends the lease of a session that is never heard of again, and of one whose release never reached the worker. |
 | `host_lease_ttl_auto` | `hold-on-announcement`, with `ANNOUNCE_TTL_AUTO=1` | Off unless asked for. The time of a lease follows the gaps that the plugin sees. A gap is the time between two consecutive requests of one session that are assigned to the same prefill worker and each carry `cpu.retain`, whatever became of the lease in between; one longer than the host tier keeps any lease is not counted. A request then asks for the 90th percentile of the last 64 gaps seen on its prefill worker, multiplied by 1.25: of the gaps in ascending order, the one at nine tenths of their number, rounded up. It never asks for less than `host_lease_ttl_ms`, which is also what it asks for while that worker has shown fewer than 8 gaps, and never for more than 3600000. So the switch only lengthens the configured time. A renewal carries the newest figure, and the host tier extends a lease that is live and never shortens it. The plugin's `leases` line then ends with each prefill worker's figure in seconds (`ttl_s`) and the number of gaps it rests on (`gaps`). |
+| `host_lease_room` | `hold-on-announcement`, from `ANNOUNCE_ROOM` | Off unless asked for; `"worth"` or `"book"`, and only with `host_lease`. For a prefill worker whose host tier is smaller than the prompts it is asked to hold. The plugin counts, for each prefill worker, the distinct blocks of the prompts it has asked leases for there; two prompts have a block in common only as far as they are the same from their first block on. A request that says `false` carries `cpu.retain` only if its prompt fits the tier beside them. One that does not fit is booked like a request that announced nothing: no `cpu.retain`, and no lease is remembered for it. The word names the rule by which leases give way. `"worth"`: a lease is worth the blocks of its prompt multiplied by the chance that its session comes back while it lasts. The chance is read from the last 64 lease requests that have ended on that worker: of those that were open for longer than the lease's session has been away, the share that ended in a request of their session booked there before the lease's time is over. A prompt that does not fit is worth its blocks multiplied by that chance for a lease asked for now. The leases worth least are released on the same booking, `cpu.release` before the request's `cpu.retain`, until the prompt fits; a lease older than every lease request that has ended goes first. If the next lease to go is not worth less than the prompt, if none is left that can go, or if the booking has no place for one more release, none is released and the request goes without `cpu.retain`. So it is while fewer than 8 lease requests have ended on that worker. Never released for room: a lease that a request in its prefill hop has asked for, one whose session has a request in its hop on that worker, and one whose prompt a request that has arrived at the router starts with. The lease of a session whose own request went without `cpu.retain` holds an earlier prompt of that session: it is released at that request's decode booking, unless a request of the session has asked for it meanwhile. `"book"`: nothing is weighed. The prompt is counted beside the prompt of every lease remembered on that worker, the session's own among them. If it does not fit, the leases of sessions that are away are released on the same booking, the one whose session was booked longest ago first, until it fits; never a lease that a request in its hop has asked for, or whose session has a request in its hop there. If the prompt still does not fit, the request goes without `cpu.retain`, the leases that went stay released, and its session's own lease stays as it is. A session is away when no request of it has been booked for longer than the 90th percentile of the last 64 gaps on that worker, multiplied by 1.25. They are the gaps of `host_lease_ttl_auto`, kept with or without that switch, and no session is away until 8 gaps are known. While the time of a lease is shorter than that percentile the rule stands aside: every request asks as without it. |
+| `host_blocks` | `hold-on-announcement`, from `ANNOUNCE_HOST_BLOCKS` | Only with `host_lease_room`. The blocks that a prefill worker's host tier holds, as the worker logs them when it starts. It is one figure for all prefill workers, which is what the launcher gives; the plugin also takes a worker's own figure in that worker's entry of `workers`. Unset or 0, the size is learned: the most blocks that the worker's KV events have shown in the tier, once the tier has dropped a block, and only if the router has followed the worker's event stream from its first batch. Until then, and after a batch was missed, the size is unknown and every request asks as without the rule. |
 
 The two actions are vLLM's and not KVCR's. They travel in the request's KV hint like every
 other action, numbered by the router, and the worker hands the hint to its engine as it is:
@@ -404,8 +406,109 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   the prefill worker's host tier. Beyond that the newest announcements are the ones lost.
   A harness that says `true` when a session ends, and an `ANNOUNCE_TTL_MS` that is not much
   longer than the gap between turns, keep the leases of sessions that are over from adding
-  to what the tier has to hold. They do not help when the announced prompts of the live
-  sessions alone exceed the tier. This follows from the mechanism and was not measured.
+  to what the tier has to hold. This follows from the mechanism and was not measured.
+  Neither helps when the announced prompts of the live sessions alone exceed the tier.
+  For that case the plugin has a rule that decides which prompts get a lease. It is off
+  unless asked for, and the next point describes it.
+- When the announced prompts of the live sessions exceed the prefill worker's host tier,
+  the plugin can choose which of them get a lease, where otherwise the tier drops the
+  newest. Two settings are for that case. Both are unset by default, and without the
+  first the plugin asks for every lease, as described above.
+  - `ANNOUNCE_ROOM` (the plugin's `host_lease_room`, in the table above): `worth` or
+    `book`. The plugin then counts, for each prefill worker, the prompts it has asked
+    leases for there, in distinct blocks. A request that says `false` asks for its lease
+    only if its prompt fits the tier beside them. If it does not fit, leases give way to
+    it by the rule that the word names, or the request goes without `cpu.retain` and is
+    booked like one that announced nothing. With `worth` a lease is worth the blocks of
+    its prompt multiplied by the chance that its session comes back to that worker
+    before the lease ends. The plugin reads the chance from how the last 64 lease
+    requests there ended. The leases worth least are released on the same booking until
+    the prompt fits. When the next lease to go is not worth less than the prompt, none
+    is released and the prompt goes without its lease. So it is while fewer than 8
+    lease requests have ended on that worker. With `book` nothing is weighed. Only the
+    leases of sessions that are away are released: sessions of which no request has
+    been booked for longer than the 90th percentile of the last 64 gaps between a
+    session's lease requests on that worker, multiplied by 1.25. A prompt that still
+    does not fit goes without its lease. While the time of a lease is shorter than that
+    percentile, `book` stands aside and every request asks as without the rule. So
+    give `book` an `ANNOUNCE_TTL_MS` above the gaps, or `ANNOUNCE_TTL_AUTO=1`.
+  - `ANNOUNCE_HOST_BLOCKS` (the plugin's `host_blocks`), only with `ANNOUNCE_ROOM`: the
+    blocks that the prefill worker's host tier holds. It is the N of the line `Created
+    TieringOffloadingManager with primary tier (lru, N chunks)`, which vLLM writes into
+    the prefill worker's log (`prefill.log`) when the worker starts; the word before N
+    is the tier's eviction policy. Unset or 0, the plugin learns the size from the
+    worker's KV events. It knows the size only after the tier has dropped its first
+    block, and only when the router has followed that worker's event stream from its
+    first batch. Until then the rule does nothing. It does nothing either after the
+    router has joined a worker's stream late or missed a batch of it, as after a
+    restart of the router while the workers keep running: state the size there.
+
+  Which to choose. Start with `worth`: it did best where the two were tried (below).
+  `book` is the simpler rule. It acts in two ways only: it withholds a lease, and it
+  releases the leases of sessions that have stayed away for longer than sessions do
+  between two turns. Neither is a safe default for every mix of sessions, which is why
+  both are off unless asked for.
+
+  What it costs. The rule makes no room. It chooses who goes without, where the tier
+  alone would drop the newest prompt. A session whose lease the rule releases computes
+  its prompt again at its next turn, as far as the tier has dropped it by then. So
+  does a session whose request went without a lease, and with `worth` that session
+  also gives up the lease it held for its earlier prompt. `worth` judges a lease by
+  how the last lease requests on that worker ended, so it is right only as far as the
+  live sessions behave like the ones before them.
+
+  Which size to state. State what the worker logged. In one respect a little less is
+  better than more. The rule withholds the lease, not the store: a request that goes
+  without a lease still has its prompt written into the tier, like any other. In a
+  tier that holds exactly the leased prompts, the first blocks it writes push out
+  blocks of the oldest lease, and then it overwrites its own. In a tier with some room
+  beyond the leased prompts it overwrites itself in that room, and the leased prompts
+  stay whole. Both were seen in a check on GPUs. A size stated a little under the
+  tier's keeps such room free, since the rule keeps the prompts it has asked leases
+  for within the stated size. How much room is needed depends on how much of a prompt
+  the worker writes at a time, and only that one check looked at it. But never state
+  much less. A size stated too small makes the rule withhold leases that would have
+  fit, and one stated too large only makes it act later. In a simulation the first
+  lost against the plain hold on many of the workloads, and the second only gave up
+  part of the gain. A learned size is the tier's whole size, with no room to spare.
+
+  What the plugin's log shows. A request that announced a next turn and carries no
+  `cpu.retain` has a `lease-withheld` line in the place of its `lease` line. It names
+  the blocks of the prompt (`prompt_blocks`), the distinct blocks that were counted
+  (`book_blocks`) and the tier's size (`room_blocks` with `worth`, `tier_blocks` with
+  `book`). With `worth` it also has the prompt's worth, the least worth among the
+  leases that could give way, and the number of ended lease requests the chance rests
+  on (`observations`). A `lease-release` line has the reason `room` for a lease that
+  `worth` released; where the lease gave way to a prompt, the line also has the lease's
+  worth and the prompt's. It has the reason `away` for a lease that `book` released,
+  with how long its session had been away and from when a session counts as away. The
+  `leases` line goes on with a part that starts with `room` and the rule's name. With
+  `worth` it counts the leases released by reason, the requests that went without a
+  lease (`withheld`) and the bookings whose prompt did not fit (`over`). With `book` it
+  counts the requests that went without a lease, the leases released because their
+  session was away (`away`) and the bookings at which the rule stood aside (`aside`).
+  Then it names, for each prefill worker, the tier's size and where the figure is
+  from: `configured`, `seen` for a learned size, or `unknown`. Two things to look for
+  there: a size that stays `unknown`, and an `aside` count that keeps growing. In both
+  cases the rule is doing nothing.
+
+  What was tried on GPUs. One workload of multi-turn agent sessions with short outputs,
+  one prefill and one decode worker and a few client slots, at two sizes of host
+  memory at each of which the leased prompts overflow the tier. The lease time was
+  fixed and the tier's size was stated as the worker logged it. The hold with `worth`
+  gave clearly more output than the plain hold at both sizes. It gave as much as or
+  more than a reference run in which the client itself left the announcement off the
+  requests that were known beforehand to overflow the tier. `book` gave more than the
+  plain hold too, less than `worth` at both sizes, and a little less than that
+  reference at the tighter size.
+
+  What was not tried on GPUs. The rule with outputs at their recorded length: there
+  only the reference was run, on another machine and model, and it gained over the
+  plain hold. Other mixes of sessions: in a simulation, on the workloads on which the
+  plain hold itself is steady from run to run, neither rule lost against it in the
+  median of the runs, and single runs did lose. More client slots. Several prefill
+  workers. And the comparison above had neither a learned size nor
+  `ANNOUNCE_TTL_AUTO` beside the rule. The plugin's part is covered by its unit tests.
 - The release matters as much as the lease. A harness that never says `true` leaves the
   leases of finished sessions in place until they expire, and they then hold memory against
   the sessions that are alive. `ANNOUNCE_TTL_MS` bounds that. It has to be longer than the
@@ -498,7 +601,9 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   lower the output. On the second model the default `ANNOUNCE_TTL_MS` was shorter than
   the gap between a session's turns, which had grown with the outputs: a large part of
   the leases ended before their turn and the preset kept only part of its lead. With a
-  longer time few leases ended early and the lead was whole. Two models and one
+  longer time few leases ended early and the lead was whole. The trials of
+  `ANNOUNCE_ROOM`, for a tier that the leased prompts overflow, are in the point on it
+  above. Two models and one
   workload say little about another load. `bench/compare-policies.sh` (section 6)
   measures the presets
   on yours, each with its own memory split and with 32 client slots unless `CONCURRENCY`
@@ -571,6 +676,8 @@ that you give explicitly always wins over the preset, and the launcher says so i
 | `ROOM_COUNTS_DROPS` | `move-invalidate-early` | Optional, for the same case. 1: a prefix is sent into the slots the prefill pool is freeing without waiting for the event that reports the drop. Sets `LANDING_TIMEOUT_MS` to 30000 unless it is given, and stops when it is given lower (section 2). |
 | `ANNOUNCE_TTL_MS` | the harness presets, `hold-on-announcement` | How long an announced prompt is kept for the session's next turn, in milliseconds. Default 300000. It has to follow the real gap between a session's turns (section 3). With `hold-on-announcement` it is the time of a lease, at most 3600000. |
 | `ANNOUNCE_TTL_AUTO` | `hold-on-announcement` | Optional. 1: the plugin takes the time of a lease from the gaps between a session's lease requests that it sees, and `ANNOUNCE_TTL_MS` is the least time (section 3, "Hold on announcement"). Unset or 0: every lease gets `ANNOUNCE_TTL_MS`. |
+| `ANNOUNCE_ROOM` | `hold-on-announcement` | Optional: `worth` or `book`. For a prefill worker whose host tier is smaller than the announced prompts it is asked to hold. The plugin then decides which prompts get a lease and which leases give way: by what each lease is worth (`worth`), or only the leases of sessions that are away (`book`). A session whose lease is released computes its prompt again (section 3, "Hold on announcement"). Unset or empty: no rule, and every announced prompt asks for its lease. |
+| `ANNOUNCE_HOST_BLOCKS` | `hold-on-announcement` | Optional, only with `ANNOUNCE_ROOM`. The blocks that the prefill worker's host tier holds, which the worker's log states when it starts. State that figure or a little less, and never much less: with a size stated too small, leases that would fit are withheld (section 3, "Hold on announcement"). Unset or 0: the plugin learns the size from the worker's KV events, and the rule does nothing until it is known. |
 | `NEXT_TURN_HEADER` | the two next-turn presets | The header with the next turn's size. Default `x-claude-code-next-input-tokens`. |
 | `REUSE_LIMIT_HEADER` | the harness presets | Optional. The header with the reuse limit, such as `x-claude-code-reuse-prefix-tokens`. Unset: no limit is read. |
 
@@ -595,7 +702,9 @@ A harness preset sets what `move-invalidate-early` sets, and adds to `PEER_PARAM
 plugin parameters of section 3. `hold-on-announcement` sets what `no-hints` sets, with
 `SPILL_POLICY` `peer` and `PEER_PARAMETERS`
 `{"host_lease":true,"host_lease_ttl_ms":300000,"min_fetch_blocks":1000000}`.
-With `ANNOUNCE_TTL_AUTO=1` the object also has `"host_lease_ttl_auto":true`.
+With `ANNOUNCE_TTL_AUTO=1` the object also has `"host_lease_ttl_auto":true`. With
+`ANNOUNCE_ROOM=worth` it also has `"host_lease_room":"worth"`, or `"book"` for `book`, and
+with an `ANNOUNCE_HOST_BLOCKS` of N above 0 beside it `"host_blocks":N`.
 
 **Sizing the two pools.** A preset with pools gives each worker `MEM_PER_WORKER_GIB` and
 makes what the worker's host tier leaves of it the worker's pool, so the two pools come out

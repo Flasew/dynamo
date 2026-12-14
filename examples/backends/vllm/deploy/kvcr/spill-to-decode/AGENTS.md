@@ -382,7 +382,13 @@ of `no-hints`, `ANNOUNCE_TTL_MS` and, optionally, `ANNOUNCE_TTL_AUTO` (1: the pl
 the time of a lease from the gaps between a session's lease requests that it sees, and
 `ANNOUNCE_TTL_MS` is the least time), is named in `POLICIES` like a harness preset, and
 needs vLLM's retention leases, which vLLM 0.35.0 has (POLICIES.md, section 3,
-"Hold on announcement").
+"Hold on announcement"). Two optional settings more are for a prefill worker whose host
+tier is smaller than the announced prompts: `ANNOUNCE_ROOM` (`worth` or `book`: the plugin
+decides which prompts get a lease and which leases give way) and, with it,
+`ANNOUNCE_HOST_BLOCKS` (that tier's size in blocks, which the prefill worker's log states;
+unset, the plugin learns it). Both are off unless set. Do not set `ANNOUNCE_ROOM` as a
+default: it was tried on one workload, and a session whose lease it releases computes its
+prompt again.
 
 What to check, beyond section 12:
 
