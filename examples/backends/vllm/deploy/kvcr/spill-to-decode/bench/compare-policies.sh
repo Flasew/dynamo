@@ -41,7 +41,8 @@
 #   ANNOUNCE_TTL_MS, NEXT_TURN_HEADER, REUSE_LIMIT_HEADER
 #                    for the harness presets; see ../policies/harness.sh. REUSE_LIMIT_HEADER
 #                    turns the reuse limit on in every harness preset of the run.
-#                    hold-on-announcement reads ANNOUNCE_TTL_MS only.
+#                    hold-on-announcement reads ANNOUNCE_TTL_MS only, and its own
+#                    ANNOUNCE_TTL_AUTO (../policies/hold-on-announcement.env).
 #   ARM_CLIENT_<preset>
 #                    as in run_arms.sh, with the preset's name written with _ for -: options
 #                    that make that policy's client a harness that is silent, coarse or wrong.
@@ -135,7 +136,8 @@ for policy in "${policies[@]}"; do
         QUEUE_ORDER="${QUEUE_ORDER:-}" QUEUE_HOLD_FRAC="${QUEUE_HOLD_FRAC:-}" \
         FETCH_LAYOUT="${FETCH_LAYOUT:-}" WAITING_TTL_MS="${WAITING_TTL_MS:-}" \
         LANDING_TIMEOUT_MS="${LANDING_TIMEOUT_MS:-}" ROOM_COUNTS_DROPS="${ROOM_COUNTS_DROPS:-}" \
-        ANNOUNCE_TTL_MS="${ANNOUNCE_TTL_MS:-}" NEXT_TURN_HEADER="${NEXT_TURN_HEADER:-}" \
+        ANNOUNCE_TTL_MS="${ANNOUNCE_TTL_MS:-}" ANNOUNCE_TTL_AUTO="${ANNOUNCE_TTL_AUTO:-}" \
+        NEXT_TURN_HEADER="${NEXT_TURN_HEADER:-}" \
         REUSE_LIMIT_HEADER="${REUSE_LIMIT_HEADER:-}" \
         bash -c 'set -eu; source "$0"; echo "$policy_title"
             echo "$policy_harness ${policy_next_turn_header:--} ${policy_reuse_limit_header:--}"

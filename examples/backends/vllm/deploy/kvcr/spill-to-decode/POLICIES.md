@@ -360,6 +360,7 @@ host tier, there is no pool, and nothing is copied between workers.
 | --- | --- | --- |
 | `host_lease` | `hold-on-announcement` | A request that said `false` carries `cpu.retain` at its prefill booking, with a lease name made from the session ID, the same on every request of the session. The host tier grants the lease when the request ends; a later request of the session that says `false` renews it, which keeps what it holds, adds what that request saw and starts its time anew. The lease is released at the decode booking of a request that says `true`, and at the decode booking of a request of the session that starts with the leased prompt and says nothing. The host tier takes an action from a request only, so a release rides on the next request assigned to that prefill worker, whatever its session, at most eight on one request, and never on a request of the session itself: the tier would apply it before that request has read its prompt. A request of the session that reaches the prefill worker before the release was sent, or that says `false`, takes the release back. A turn that its decode worker prefills itself cannot renew a lease: if it says `false` the lease stays as it is. |
 | `host_lease_ttl_ms` | `hold-on-announcement`, from `ANNOUNCE_TTL_MS` | How long the host tier keeps a lease after the request that last asked for it has ended; 300000 when unset, at most 3600000. It ends the lease of a session that is never heard of again, and of one whose release never reached the worker. |
+| `host_lease_ttl_auto` | `hold-on-announcement`, with `ANNOUNCE_TTL_AUTO=1` | Off unless asked for. The time of a lease follows the gaps that the plugin sees. A gap is the time between two consecutive requests of one session that are assigned to the same prefill worker and each carry `cpu.retain`, whatever became of the lease in between; one longer than the host tier keeps any lease is not counted. A request then asks for the 90th percentile of the last 64 gaps seen on its prefill worker, multiplied by 1.25: of the gaps in ascending order, the one at nine tenths of their number, rounded up. It never asks for less than `host_lease_ttl_ms`, which is also what it asks for while that worker has shown fewer than 8 gaps, and never for more than 3600000. So the switch only lengthens the configured time. A renewal carries the newest figure, and the host tier extends a lease that is live and never shortens it. The plugin's `leases` line then ends with each prefill worker's figure in seconds (`ttl_s`) and the number of gaps it rests on (`gaps`). |
 
 The two actions are vLLM's and not KVCR's. They travel in the request's KV hint like every
 other action, numbered by the router, and the worker hands the hint to its engine as it is:
@@ -423,6 +424,16 @@ lease alone; give `PEER_PARAMETERS` yourself to have both.
   `ANNOUNCE_TTL_MS` a little above the gaps between a session's turns under the load at
   hand, which the times of the plugin's `lease` lines show, and no higher than that where
   memory is short.
+- The plugin can follow that gap itself. With `ANNOUNCE_TTL_AUTO=1` (the plugin's
+  `host_lease_ttl_auto`, in the table above) a request asks for a lease a little longer
+  than the long gaps between a session's lease requests that the plugin has seen on that
+  prefill worker, and never for less than `ANNOUNCE_TTL_MS`, which stays the time while
+  few gaps are known. A gap that grows with the outputs or with the number of sessions is
+  then followed without a time set by hand. A time that was set too high stays as it is:
+  the switch only lengthens a lease. The plugin's `leases` line shows the time in use and
+  the number of gaps it rests on. The rule comes from a simulation of the hold and is
+  covered by the plugin's unit tests. It was not measured on GPUs, and it is off unless
+  asked for.
 - A release needs a later request on the same prefill worker to carry it. On an idle
   worker it waits, and the lease ends by its time.
 - The plugin does not use the next turn's size or the reuse limit here: a request that says
@@ -548,6 +559,7 @@ that you give explicitly always wins over the preset, and the launcher says so i
 | `LANDING_TIMEOUT_MS` | `move-invalidate-early` | Optional, for workers whose KV events reach the router late. How long a moved block counts as in the pool it went to before that pool has reported it, in milliseconds. Unset: the plugin's five seconds (section 2). |
 | `ROOM_COUNTS_DROPS` | `move-invalidate-early` | Optional, for the same case. 1: a prefix is sent into the slots the prefill pool is freeing without waiting for the event that reports the drop. Sets `LANDING_TIMEOUT_MS` to 30000 unless it is given, and stops when it is given lower (section 2). |
 | `ANNOUNCE_TTL_MS` | the harness presets, `hold-on-announcement` | How long an announced prompt is kept for the session's next turn, in milliseconds. Default 300000. It has to follow the real gap between a session's turns (section 3). With `hold-on-announcement` it is the time of a lease, at most 3600000. |
+| `ANNOUNCE_TTL_AUTO` | `hold-on-announcement` | Optional. 1: the plugin takes the time of a lease from the gaps between a session's lease requests that it sees, and `ANNOUNCE_TTL_MS` is the least time (section 3, "Hold on announcement"). Unset or 0: every lease gets `ANNOUNCE_TTL_MS`. |
 | `NEXT_TURN_HEADER` | the two next-turn presets | The header with the next turn's size. Default `x-claude-code-next-input-tokens`. |
 | `REUSE_LIMIT_HEADER` | the harness presets | Optional. The header with the reuse limit, such as `x-claude-code-reuse-prefix-tokens`. Unset: no limit is read. |
 
@@ -572,6 +584,7 @@ A harness preset sets what `move-invalidate-early` sets, and adds to `PEER_PARAM
 plugin parameters of section 3. `hold-on-announcement` sets what `no-hints` sets, with
 `SPILL_POLICY` `peer` and `PEER_PARAMETERS`
 `{"host_lease":true,"host_lease_ttl_ms":300000,"min_fetch_blocks":1000000}`.
+With `ANNOUNCE_TTL_AUTO=1` the object also has `"host_lease_ttl_auto":true`.
 
 **Sizing the two pools.** A preset with pools gives each worker `MEM_PER_WORKER_GIB` and
 makes what the worker's host tier leaves of it the worker's pool, so the two pools come out

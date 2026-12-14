@@ -30,7 +30,7 @@
 #                         (5) gives it more to act on.
 # The harness presets (harness-*.env) also read what policies/harness.sh describes:
 # ANNOUNCE_TTL_MS, NEXT_TURN_HEADER and REUSE_LIMIT_HEADER. hold-on-announcement.env reads
-# ANNOUNCE_TTL_MS, and says what it means there.
+# ANNOUNCE_TTL_MS and ANNOUNCE_TTL_AUTO, and says what they mean there.
 #
 # What the preset resolves to is printed on stderr, one launcher setting per line, and for a
 # preset that listens to a harness the request headers its plugin listens to.
