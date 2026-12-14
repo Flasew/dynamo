@@ -17030,6 +17030,63 @@ mod tests {
     }
 
     #[test]
+    fn a_block_that_a_host_tier_was_not_seen_to_hold_is_not_counted_when_it_leaves() {
+        let config = config(1);
+        let now = Instant::now();
+        let mut state = State::new(config.workers.len());
+        let tier = |state: &State| {
+            let worker = &state.workers[P];
+            (worker.host, worker.host_max, worker.host_evicted)
+        };
+        // Two blocks in the prefill worker's host tier, one that the worker holds on its
+        // GPU only, and one that it holds in its pool only.
+        state.store(P, &[1, 2], HOST, now);
+        state.store(P, &[3], GPU, now);
+        state.store(P, &[4], POOL, now);
+        assert_eq!(tier(&state), (2, 2, false));
+        // The worker says that the last two have left its host tier, where the plugin
+        // never saw them: the count stays what it was, and no drop is noted, so nothing
+        // is learned of the tier's size.
+        state.removed(P, &[3, 4], HOST, now);
+        assert_eq!(tier(&state), (2, 2, false));
+        let held = &state.workers[P].held;
+        assert_eq!((held.get(&3), held.get(&4)), (Some(&GPU), Some(&POOL)));
+        // With no block in the count, one that leaves unseen takes none from it.
+        state.removed(P, &[1, 2], HOST, now);
+        assert_eq!(tier(&state), (0, 2, true));
+        state.removed(P, &[3], HOST, now);
+        assert_eq!(tier(&state), (0, 2, true));
+    }
+
+    #[test]
+    fn a_batch_that_cannot_be_read_resets_what_a_host_tier_has_shown() {
+        let config = rooming("worth", 0, |_| {});
+        let now = Instant::now();
+        let mut state = State::new(config.workers.len());
+        // A tier of four blocks that is full and takes one more, on a stream that is
+        // followed from its first batch: its size is known.
+        assert_eq!(state.sequenced(P, 0), (None, false));
+        state.store(P, &[1, 2, 3, 4], HOST, now);
+        state.store(P, &[4, 5], GPU, now);
+        state.removed(P, &[1], HOST, now);
+        state.store(P, &[6], HOST, now);
+        assert_eq!(state.host_room(&config, P), (Some(4), "seen"));
+        // The next batch cannot be read. What it said of the tier is lost, so the whole
+        // inventory of the worker is forgotten, its host tier's with the rest, and the
+        // tier's figures start anew.
+        state.unread(P);
+        let seen = &state.workers[P];
+        assert!(seen.held.is_empty());
+        assert_eq!((seen.host, seen.host_max, seen.host_evicted), (0, 0, false));
+        assert_eq!(state.counters.stream_resets, 1);
+        // The stream is not followed whole from here on, also when the tier fills and
+        // drops a block again: the size stays unknown until the worker restarts.
+        state.store(P, &[2, 3, 4, 6], HOST, now);
+        state.removed(P, &[2], HOST, now);
+        assert_eq!(state.host_room(&config, P), (None, "unknown"));
+    }
+
+    #[test]
     fn a_block_is_counted_once_for_all_the_prompts_that_agree_on_everything_up_to_it() {
         // Session 1 has asked for a lease with a prompt of four blocks. A request of
         // session 2 then announces with `turn`: whether it carries `cpu.retain` on a host
@@ -17359,6 +17416,31 @@ mod tests {
             }
             assert_eq!(seen(&state, P), vec![400, 400]);
             assert_eq!(state.workers[P].gaps.asked.len(), 2);
+        }
+    }
+
+    #[test]
+    fn with_the_room_rule_a_request_that_says_nothing_takes_back_its_sessions_release_there() {
+        for rule in RULES {
+            let shared = unseen(rooming(rule, 100, |_| {}));
+            hop(&shared, "a1", ("s1", CONTINUES), prompt(1, 4));
+            // A request of the session that its decode worker prefills says that the
+            // session is over: the release of its lease is due.
+            local(&shared, "b1", ("s1", FINAL), prompt(1, 4));
+            let due = |shared: &Shared| leases(shared)[0].4;
+            assert_eq!(due(&shared), Some(Due::Ended));
+            // The session sends again all the same, a request that says nothing and is
+            // booked on the prefill worker. It is about to read its prompt there: it does
+            // not carry the release of its own session's lease, and the release is due
+            // no more, as without the rule.
+            let said = Some(("s1", None));
+            let on_prefill = shared.booked(Some("tcp://p:1"), 1, "c1", prompt(1, 5), said);
+            assert!(on_prefill.is_empty());
+            assert_eq!(due(&shared), None);
+            assert_eq!(shared.state.lock().leased.kept, 1);
+            // Nor does the next request of no session carry it.
+            assert!(carrier(&shared, "o1").is_empty());
+            assert_eq!(leases(&shared).len(), 1);
         }
     }
 
@@ -18445,6 +18527,218 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_block_that_a_lease_which_gives_way_shares_with_another_stays_counted() {
+        // Sessions 1 and 2 hold four blocks each, of which the first two are the same:
+        // six blocks in a tier of seven. Every lease request that ended was open for
+        // `secs(5)`, so both leases are older than anything seen and go before all others.
+        let mut run = Timed::new(rooming("worth", 7, |_| {}));
+        assert_eq!(
+            run.turn(0, "a1", "s1", &[11, 12, 13, 14]).asked,
+            Some(false)
+        );
+        assert_eq!(
+            run.turn(10_000, "a2", "s2", &[11, 12, 23, 24]).asked,
+            Some(false)
+        );
+        run.has_seen(&[(5, true); 8]);
+        // A prompt of four blocks of its own makes ten. Session 1's lease goes and takes
+        // with it only the two blocks that no other prompt has: eight are left, one too
+        // many, so session 2's lease goes as well.
+        let newcomer = Some(("s3", CONTINUES));
+        let carried = run.books(70_000, 'p', "a3", newcomer, &[31, 32, 33, 34]);
+        assert_eq!(
+            carries(&carried),
+            (vec![("s1", Due::Room), ("s2", Due::Room)], true)
+        );
+        assert_eq!(run.leases(), vec![("s3", None)]);
+    }
+
+    #[test]
+    fn a_lease_is_weighed_by_the_time_that_is_left_of_it() {
+        // Leases last `secs(100)` here. Session 1 asked at `secs(0)` and its request ended
+        // a second later, so its lease ends at `secs(101)`. Session 2 asked at `secs(60)`.
+        // Of the eight lease requests that ended, four ended in a use after `secs(20)` and
+        // four after `secs(150)`.
+        let short = |config: &mut Config| config.host_lease_ttl_ms = Some(100_000);
+        let mut run = Timed::new(rooming("worth", 8, short));
+        run.turn(0, "a1", "s1", &prompt(1, 4));
+        run.turn(60_000, "a2", "s2", &prompt(2, 4));
+        let seen: Vec<(u64, bool)> = [20, 150].iter().flat_map(|&s| [(s, true); 4]).collect();
+        run.has_seen(&seen);
+        // Session 3 asks at `secs(70)`. A lease that is asked for now covers the four uses
+        // after `secs(20)` of eight: its four blocks are worth 2. So are session 2's.
+        // Session 1 asked `secs(70)` ago, and only the four that came back after
+        // `secs(150)` were open for longer. Its lease ends `secs(101)` after it asked,
+        // before any of them came back: it is worth nothing and gives way, though a lease
+        // that lasted `secs(100)` from now would cover all four.
+        let newcomer = Some(("s3", CONTINUES));
+        let carried = run.books(70_000, 'p', "a3", newcomer, &prompt(3, 4));
+        assert_eq!(carries(&carried), (vec![("s1", Due::Room)], true));
+        assert_eq!(
+            carried.gone,
+            vec![Gone::Worth {
+                worth: Some(0.0),
+                newcomer_worth: 2.0,
+                age: secs(70),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_prompt_is_worth_nothing_when_no_lease_request_was_open_for_any_time() {
+        // The eight lease requests that ended were open for no time at all, so none tells
+        // of a lease that is asked for now: the prompt has no chance and is worth
+        // nothing. The leases are older than every one of them and go first all the same.
+        let mut run = weighed();
+        run.has_seen(&[(0, true); 8]);
+        let newcomer = Some(("s3", CONTINUES));
+        let carried = run.books(70_000, 'p', "a3", newcomer, &prompt(3, 4));
+        assert_eq!(carries(&carried), (vec![("s1", Due::Room)], true));
+        assert_eq!(
+            carried.gone,
+            vec![Gone::Worth {
+                worth: None,
+                newcomer_worth: 0.0,
+                age: secs(70),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_lease_that_yields_counts_again_once_its_session_is_booked_on_the_worker_again() {
+        // A tier of eight blocks, of which sessions 1 and 2 hold four each. A request of
+        // session 1 with six blocks does not fit beside session 2's lease and goes
+        // without: session 1's lease yields from here to that request's decode booking.
+        let filled = || {
+            let mut run = Timed::new(rooming("worth", 8, |_| {}));
+            run.turn(0, "a1", "s1", &prompt(1, 4));
+            run.turn(10_000, "a2", "s2", &prompt(2, 4));
+            let said = Some(("s1", CONTINUES));
+            let carried = run.books(20_000, 'p', "b1", said, &prompt(1, 6));
+            assert_eq!((carried.asked, carried.withheld.is_some()), (None, true));
+            assert_eq!(run.state.leases[0].yielding.as_deref(), Some("b1"));
+            run
+        };
+        let newcomer = Some(("s3", CONTINUES));
+        // While it yields it is not counted: four blocks fit beside session 2's four.
+        let mut run = filled();
+        let carried = run.books(21_000, 'p', "a3", newcomer, &prompt(3, 4));
+        assert_eq!((carried.asked, carried.withheld), (Some(false), None));
+        // Another request of session 1, one that says nothing, is booked on the prefill
+        // worker meanwhile and is about to read its prompt there. The lease yields no
+        // more and is counted again: twelve blocks, and the newcomer goes without.
+        let mut run = filled();
+        let silent = Some(("s1", None));
+        assert_eq!(
+            run.books(20_500, 'p', "c1", silent, &prompt(1, 4)),
+            Carried::default()
+        );
+        assert_eq!(run.state.leases[0].yielding, None);
+        let carried = run.books(21_000, 'p', "a3", newcomer, &prompt(3, 4));
+        let counted = carried.withheld.map(|withheld| withheld.book_blocks);
+        assert_eq!((carried.asked, counted), (None, Some(12)));
+    }
+
+    #[test]
+    fn a_request_that_is_booked_on_the_prefill_worker_is_expected_no_longer() {
+        let mut run = weighed();
+        run.has_seen(&[(5, true); 8]);
+        // A request of no session that starts with session 1's leased prompt arrives at
+        // the router: the lease expects it.
+        run.arrives(65_000, "b1", &prompt(1, 6));
+        assert_eq!(run.state.leases[0].expected, vec!["b1".to_string()]);
+        // It is booked on the prefill worker: it has arrived there, and no lease waits
+        // for it any longer.
+        let carried = run.books(66_000, 'p', "b1", None, &prompt(1, 6));
+        assert_eq!(carried, Carried::default());
+        assert!(run.state.leases[0].expected.is_empty());
+        assert!(run.state.arrived.is_empty());
+        // So session 1's lease, the older of the two, is the one that gives way.
+        let newcomer = Some(("s3", CONTINUES));
+        let carried = run.books(70_000, 'p', "a3", newcomer, &prompt(3, 4));
+        assert_eq!(carries(&carried), (vec![("s1", Due::Room)], true));
+    }
+
+    #[test]
+    fn a_request_that_the_router_asks_for_again_is_expected_from_the_last_query_on() {
+        // (The lease lasts an hour here, so that it outlives the wait.)
+        let hour = |config: &mut Config| config.host_lease_ttl_ms = Some(MAX_LEASE_TTL_MS);
+        let mut run = Timed::new(rooming("worth", 8, hour));
+        run.turn(0, "a1", "s1", &prompt(1, 4));
+        let expected = |run: &Timed| run.state.leases[0].expected.clone();
+        // A query that names no request notes nothing: no booking could end its wait.
+        run.arrives(60_000, "", &prompt(1, 6));
+        assert!(run.state.arrived.is_empty());
+        assert!(expected(&run).is_empty());
+        // The router asks for a request at `secs(65)` and again at `secs(100)`. The
+        // request is expected for `waiting_ttl_ms` from the second query: that long after
+        // the first it is still waited for.
+        run.arrives(65_000, "b1", &prompt(1, 6));
+        run.arrives(100_000, "b1", &prompt(1, 6));
+        let waited = run.config.waiting_ttl_ms;
+        run.books(65_000 + waited, 'd', "o1", None, &[9001]);
+        assert_eq!(expected(&run), vec!["b1".to_string()]);
+        run.books(100_000 + waited - 1, 'd', "o2", None, &[9001]);
+        assert_eq!(expected(&run), vec!["b1".to_string()]);
+        run.books(100_000 + waited, 'd', "o3", None, &[9001]);
+        assert!(expected(&run).is_empty());
+        assert!(run.state.arrived.is_empty());
+    }
+
+    #[test]
+    fn a_request_that_went_without_makes_only_the_lease_on_its_own_prefill_worker_due() {
+        // Two prefill workers whose host tiers hold eight blocks each.
+        let mut config = two_prefill(0);
+        config.host_lease = true;
+        config.host_lease_room = Some("worth".to_string());
+        config.host_blocks = 8;
+        config.validate().unwrap();
+        let mut state = State::new(config.workers.len());
+        let start = Instant::now();
+        let at = |seconds: u64| start + secs(seconds);
+        // A turn of `session` that says `false` on prefill worker `worker`: its prefill
+        // booking at `second` and the decode booking that ends its hop a second later.
+        // What its prefill booking carries.
+        let turn = |state: &mut State, worker: usize, id: &str, session: &str, len, second| {
+            let said = words(session, CONTINUES, None);
+            let turn = prompt(session[1..].parse().unwrap(), len);
+            state.hop_booked(id, &[], Some(worker), None, at(second));
+            let on = (Booked::Prefill, Some(worker));
+            let carried =
+                state.lease_booked_with(&config, on, said, id, &turn, 32, at(second), false);
+            let withheld = state.hops.get(id).is_some_and(|hop| hop.withheld);
+            assert!(state.hop_finished(id));
+            let on = (Booked::Handoff, Some(worker));
+            let ended = at(second + 1);
+            let handoff =
+                state.lease_booked_with(&config, on, said, id, &turn, 32, ended, withheld);
+            assert_eq!(handoff, Carried::default());
+            carried
+        };
+        // Session 1 holds four blocks on each worker, session 2 four more on the first.
+        assert_eq!(turn(&mut state, 0, "a1", "s1", 4, 0).asked, Some(false));
+        assert_eq!(turn(&mut state, 1, "b1", "s1", 4, 2).asked, Some(false));
+        assert_eq!(turn(&mut state, 0, "a2", "s2", 4, 4).asked, Some(false));
+        // A request of session 1 with six blocks on the first worker does not fit beside
+        // session 2's lease there and goes without. When its hop ends, the session's
+        // lease on that worker is due to go. Its lease on the second worker holds what
+        // that worker was asked for, and the request had nothing to do with it.
+        let withheld = turn(&mut state, 0, "c1", "s1", 6, 6);
+        assert_eq!((withheld.asked, withheld.withheld.is_some()), (None, true));
+        let leases = state.leases.iter();
+        let due: Vec<(&str, usize, Option<Due>)> = leases
+            .map(|lease| {
+                let why = lease.due.map(|(_, why)| why);
+                (lease.session.as_str(), lease.worker, why)
+            })
+            .collect();
+        assert_eq!(
+            due,
+            vec![("s1", 0, Some(Due::Room)), ("s1", 1, None), ("s2", 0, None)]
+        );
+    }
+
     /// The plugin's log events of one thread, as they are made: each is kept as its level,
     /// its message and its fields.
     struct Logged(Arc<Mutex<Vec<String>>>);
@@ -18988,6 +19282,33 @@ mod tests {
         assert_eq!(run.leases(), vec![("s1", None), ("s2", None)]);
         let counted = &run.state.leased;
         assert_eq!((counted.away, counted.withheld), (2, 1));
+    }
+
+    #[test]
+    fn a_session_is_away_only_after_more_than_the_time_that_sessions_stay_away() {
+        // Sessions 1 and 2 hold two blocks each, sessions 3 and 5 four each: the twelve of
+        // the tier. Session 5's one request ended its hop at `secs(94)`. A session is away
+        // here when it was last booked more than `secs(12.5)` ago.
+        let filled = || {
+            let mut run = paced(2, |_| {});
+            run.turn(93_000, "a5", "s5", &prompt(5, 4));
+            pace(&mut run, 100_000, 2);
+            run
+        };
+        let newcomer = Some(("s4", CONTINUES));
+        // A prompt of eight blocks needs the room of both. At `secs(106.5)` session 5 was
+        // last booked `secs(12.5)` ago, which is as long as sessions stay away and no
+        // longer: session 3's lease goes alone, and the request goes without.
+        let mut run = filled();
+        let carried = run.books(106_500, 'p', "a4", newcomer, &prompt(4, 8));
+        assert_eq!(carries(&carried), (vec![("s3", Due::Away)], false));
+        // A millisecond later session 5 is away as well, and the prompt fits.
+        let mut run = filled();
+        let carried = run.books(106_501, 'p', "a4", newcomer, &prompt(4, 8));
+        assert_eq!(
+            carries(&carried),
+            (vec![("s3", Due::Away), ("s5", Due::Away)], true)
+        );
     }
 
     #[test]
